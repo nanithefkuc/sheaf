@@ -307,6 +307,31 @@ pub enum Command {
         limit: Option<usize>,
     },
 
+    /// Manage isolated overlay Views (§5.2).
+    View {
+        #[command(subcommand)]
+        command: ViewCommand,
+    },
+
+    /// Run the configured `[verify]` hook (live advisory or `--scratch` frozen View, §3.6.3).
+    Verify {
+        /// Override `[verify].command` for this run.
+        #[arg(long, value_name = "CMD")]
+        command: Option<String>,
+
+        /// Timeout in seconds.
+        #[arg(long, value_name = "SECONDS")]
+        timeout: Option<u64>,
+
+        /// Run inside a fresh frozen scratch View rather than the mutable worktree.
+        #[arg(long)]
+        scratch: bool,
+
+        /// Run inside an existing named View.
+        #[arg(long, value_name = "NAME")]
+        view: Option<String>,
+    },
+
     /// Mount the FUSE view (tier F). Opt-in; requires the daemon.
     Up {
         /// Authorize cascade replacement of untracked occupants only;
@@ -378,6 +403,73 @@ pub enum BranchCommand {
     /// Delete a named branch.
     Delete {
         /// Branch name to remove.
+        name: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ViewCommand {
+    /// List active Views.
+    List {},
+
+    /// Spawn a new View from the current workspace state.
+    Spawn {
+        /// View name.
+        name: String,
+
+        /// Write a stub `.git` boundary instead of creating a linked Git worktree.
+        #[arg(long = "no-git-worktree")]
+        no_git_worktree: bool,
+    },
+
+    /// Diff a View against the main workspace.
+    Diff {
+        /// View name.
+        name: String,
+
+        /// Restrict diff to this path prefix.
+        #[arg(long, value_name = "PATH")]
+        path: Option<String>,
+    },
+
+    /// Run a command inside a View and sync resulting edits into its timeline.
+    Exec {
+        /// View name.
+        name: String,
+
+        /// Timeout in seconds.
+        #[arg(long, value_name = "SECONDS")]
+        timeout: Option<u64>,
+
+        /// Command and arguments (after `--`).
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+
+    /// Apply a View's changes back into the main workspace (§5.2).
+    Apply {
+        /// View name.
+        name: String,
+
+        /// Optional subset of paths to apply (defaults to all changed paths).
+        paths: Vec<String>,
+
+        /// Preview the Apply transaction plan without modifying disk.
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+
+        /// Force cascade/untracked replacement (never bypasses actor authorization).
+        #[arg(long)]
+        force: bool,
+
+        /// Explicitly enable or skip `[verify]` hook before applying.
+        #[arg(long)]
+        verify: Option<bool>,
+    },
+
+    /// Drop a View and remove its directory.
+    Drop {
+        /// View name.
         name: String,
     },
 }

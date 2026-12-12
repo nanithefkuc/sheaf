@@ -60,6 +60,7 @@ enum ArgType {
     Integer,
     Boolean,
     IntegerArray,
+    StringArray,
     RefOrInteger,
 }
 
@@ -78,6 +79,10 @@ impl ArgSpec {
             ArgType::IntegerArray => json!({
                 "type": "array",
                 "items": { "type": "integer", "minimum": 0 },
+            }),
+            ArgType::StringArray => json!({
+                "type": "array",
+                "items": { "type": "string" },
             }),
             ArgType::RefOrInteger => json!({
                 "oneOf": [
@@ -266,6 +271,36 @@ fn write_tools() -> Vec<Tool> {
             method: "reconcile",
             description: "Trigger synchronous worktree reconciliation on the daemon.",
             args: vec![],
+            enforce_policy: false,
+        },
+        Tool {
+            name: "sheaf_v2_view",
+            method: "view",
+            description: "Manage isolated overlay Views (list, spawn, diff, exec, apply, drop). Supports dry_run and verify hooks on apply.",
+            args: vec![
+                ArgSpec { name: "action", kind: ArgType::String, required: true },
+                ArgSpec { name: "name", kind: ArgType::String, required: false },
+                ArgSpec { name: "no_git_worktree", kind: ArgType::Boolean, required: false },
+                ArgSpec { name: "path", kind: ArgType::String, required: false },
+                ArgSpec { name: "paths", kind: ArgType::StringArray, required: false },
+                ArgSpec { name: "command", kind: ArgType::StringArray, required: false },
+                ArgSpec { name: "timeout_s", kind: ArgType::Integer, required: false },
+                ArgSpec { name: "dry_run", kind: ArgType::Boolean, required: false },
+                ArgSpec { name: "force", kind: ArgType::Boolean, required: false },
+                ArgSpec { name: "verify", kind: ArgType::Boolean, required: false },
+            ],
+            enforce_policy: true,
+        },
+        Tool {
+            name: "sheaf_v2_verify",
+            method: "verify",
+            description: "Run the configured [verify] command in the live worktree, a named View, or a fresh frozen scratch View.",
+            args: vec![
+                ArgSpec { name: "command", kind: ArgType::String, required: false },
+                ArgSpec { name: "timeout_s", kind: ArgType::Integer, required: false },
+                ArgSpec { name: "scratch", kind: ArgType::Boolean, required: false },
+                ArgSpec { name: "view", kind: ArgType::String, required: false },
+            ],
             enforce_policy: false,
         },
     ]
@@ -706,6 +741,25 @@ fn validate_arguments(tool: &Tool, arguments: &Value) -> Result<Value, String> {
                 None => {
                     return Err(format!(
                         "invalid params: `{key}` must be an array of non-negative integers"
+                    ));
+                }
+            },
+            ArgType::StringArray => match value.as_array() {
+                Some(items) => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in items {
+                        let Some(s) = item.as_str() else {
+                            return Err(format!(
+                                "invalid params: `{key}` must be an array of strings"
+                            ));
+                        };
+                        out.push(s.to_owned());
+                    }
+                    validated.insert(key.clone(), json!(out));
+                }
+                None => {
+                    return Err(format!(
+                        "invalid params: `{key}` must be an array of strings"
                     ));
                 }
             },

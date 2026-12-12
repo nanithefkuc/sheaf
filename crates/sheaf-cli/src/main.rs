@@ -17,7 +17,7 @@ use std::time::Duration;
 use clap::Parser;
 use serde_json::{Value, json};
 
-use cli::{BranchCommand, Cli, Command, DaemonCommand};
+use cli::{BranchCommand, Cli, Command, DaemonCommand, ViewCommand};
 use error::CliError;
 use protocol::Client;
 
@@ -332,6 +332,106 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             let root = root::resolve_store_root(cli.root.as_deref())?;
             let result = protocol::call_read_only(&root, "grep", Value::Object(params))?;
             report::print_result("grep", &result, cli.json)
+        }
+        Command::View { command } => match command {
+            ViewCommand::List {} => {
+                let result =
+                    client(cli.root.as_deref())?.call("view", json!({ "action": "list" }))?;
+                report::print_result("view", &result, cli.json)
+            }
+            ViewCommand::Spawn {
+                name,
+                no_git_worktree,
+            } => {
+                let mut params = serde_json::Map::new();
+                params.insert("action".to_owned(), json!("spawn"));
+                params.insert("name".to_owned(), json!(name));
+                if *no_git_worktree {
+                    params.insert("no_git_worktree".to_owned(), json!(true));
+                }
+                let result = client(cli.root.as_deref())?.call("view", Value::Object(params))?;
+                report::print_result("view", &result, cli.json)
+            }
+            ViewCommand::Diff { name, path } => {
+                let mut params = serde_json::Map::new();
+                params.insert("action".to_owned(), json!("diff"));
+                params.insert("name".to_owned(), json!(name));
+                if let Some(path) = path {
+                    params.insert("path".to_owned(), json!(path));
+                }
+                attach_caller_env(&mut params);
+                let result = client(cli.root.as_deref())?.call("view", Value::Object(params))?;
+                report::print_result("view_diff", &result, cli.json)
+            }
+            ViewCommand::Exec {
+                name,
+                timeout,
+                command,
+            } => {
+                let mut params = serde_json::Map::new();
+                params.insert("action".to_owned(), json!("exec"));
+                params.insert("name".to_owned(), json!(name));
+                params.insert("command".to_owned(), json!(command));
+                if let Some(t) = timeout {
+                    params.insert("timeout_s".to_owned(), json!(t));
+                }
+                attach_caller_env(&mut params);
+                let result = client(cli.root.as_deref())?.call("view", Value::Object(params))?;
+                report::print_result("view_exec", &result, cli.json)
+            }
+            ViewCommand::Apply {
+                name,
+                paths,
+                dry_run,
+                force,
+                verify,
+            } => {
+                let mut params = serde_json::Map::new();
+                params.insert("action".to_owned(), json!("apply"));
+                params.insert("name".to_owned(), json!(name));
+                if !paths.is_empty() {
+                    params.insert("paths".to_owned(), json!(paths));
+                }
+                if *dry_run {
+                    params.insert("dry_run".to_owned(), json!(true));
+                }
+                if *force {
+                    params.insert("force".to_owned(), json!(true));
+                }
+                if let Some(v) = verify {
+                    params.insert("verify".to_owned(), json!(v));
+                }
+                attach_caller_env(&mut params);
+                let result = client(cli.root.as_deref())?.call("view", Value::Object(params))?;
+                report::print_result("undo", &result, cli.json)
+            }
+            ViewCommand::Drop { name } => {
+                let result = client(cli.root.as_deref())?
+                    .call("view", json!({ "action": "drop", "name": name }))?;
+                report::print_result("view", &result, cli.json)
+            }
+        },
+        Command::Verify {
+            command,
+            timeout,
+            scratch,
+            view,
+        } => {
+            let mut params = serde_json::Map::new();
+            if let Some(cmd) = command {
+                params.insert("command".to_owned(), json!(cmd));
+            }
+            if let Some(t) = timeout {
+                params.insert("timeout_s".to_owned(), json!(t));
+            }
+            if *scratch {
+                params.insert("scratch".to_owned(), json!(true));
+            }
+            if let Some(v) = view {
+                params.insert("view".to_owned(), json!(v));
+            }
+            let result = client(cli.root.as_deref())?.call("verify", Value::Object(params))?;
+            report::print_result("verify", &result, cli.json)
         }
         Command::Up { force } => {
             let mut params = serde_json::Map::new();

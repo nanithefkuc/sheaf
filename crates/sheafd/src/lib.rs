@@ -31,6 +31,7 @@ pub mod refs;
 pub mod runtime;
 pub mod server;
 pub mod unmount;
+pub mod view_mgr;
 pub mod watchdog;
 pub mod views;
 

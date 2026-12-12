@@ -30,6 +30,10 @@ pub fn print_result(label: &str, value: &Value, json_mode: bool) -> Result<(), C
         "gc" => format_gc(value),
         "branch" => format_branch(value),
         "grep" => format_grep(value),
+        "view" => format_view(value),
+        "view_diff" => format_diff(value),
+        "view_exec" => format_view_exec(value),
+        "verify" => format_verify(value),
         "up" => format_up(value),
         "down" => format_down(value),
         "shutdown" => format_shutdown(value),
@@ -554,6 +558,83 @@ fn format_grep(value: &Value) -> String {
     }
     if value.get("truncated").and_then(Value::as_bool) == Some(true) {
         lines.push("(truncated)".to_owned());
+    }
+    lines.join("\n")
+}
+
+fn format_view(value: &Value) -> String {
+    match get_str(value, "action") {
+        Some("list") => {
+            let Some(views) = value.get("views").and_then(Value::as_array) else {
+                return fallback(value);
+            };
+            if views.is_empty() {
+                return "no child views".to_owned();
+            }
+            views
+                .iter()
+                .map(|v| {
+                    let id = v.get("id").cloned().unwrap_or(Value::Null);
+                    let name = get_str(v, "name").unwrap_or("?");
+                    let root = get_str(v, "root").unwrap_or("?");
+                    format!("view {id} {name}  ({root})")
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        Some("spawn") => {
+            let name = value.get("view").and_then(|v| get_str(v, "name")).unwrap_or("?");
+            let root = value.get("view").and_then(|v| get_str(v, "root")).unwrap_or("?");
+            format!("view {name:?} spawned at {root}")
+        }
+        Some("drop") => {
+            let name = get_str(value, "name").unwrap_or("?");
+            format!("view {name:?} dropped")
+        }
+        _ => fallback(value),
+    }
+}
+
+fn format_view_exec(value: &Value) -> String {
+    let view = get_str(value, "view").unwrap_or("?");
+    let code = value.get("exit_code").cloned().unwrap_or(Value::Null);
+    let ms = value.get("duration_ms").and_then(Value::as_u64).unwrap_or(0);
+    let synced = value.get("synced_commits").and_then(Value::as_u64).unwrap_or(0);
+    let mut lines = vec![format!(
+        "view {view:?} exec: exit {code} ({ms} ms, {synced} synced commit(s))"
+    )];
+    if let Some(out) = get_str(value, "stdout") {
+        if !out.is_empty() {
+            lines.push(out.trim_end_matches('\n').to_owned());
+        }
+    }
+    if let Some(err) = get_str(value, "stderr") {
+        if !err.is_empty() {
+            lines.push(format!("stderr:\n{}", err.trim_end_matches('\n')));
+        }
+    }
+    lines.join("\n")
+}
+
+fn format_verify(value: &Value) -> String {
+    let mode = get_str(value, "mode").unwrap_or("?");
+    let res = value.get("result");
+    let passed = res.and_then(|r| r.get("passed")).and_then(Value::as_bool).unwrap_or(false);
+    let code = res.and_then(|r| r.get("exit_code")).cloned().unwrap_or(Value::Null);
+    let ms = res.and_then(|r| r.get("duration_ms")).and_then(Value::as_u64).unwrap_or(0);
+    let mut lines = vec![format!(
+        "verify ({mode}): {} (exit {code}, {ms} ms)",
+        if passed { "PASSED" } else { "FAILED" }
+    )];
+    if let Some(out) = res.and_then(|r| get_str(r, "stdout")) {
+        if !out.is_empty() {
+            lines.push(out.trim_end_matches('\n').to_owned());
+        }
+    }
+    if let Some(err) = res.and_then(|r| get_str(r, "stderr")) {
+        if !err.is_empty() {
+            lines.push(format!("stderr:\n{}", err.trim_end_matches('\n')));
+        }
     }
     lines.join("\n")
 }

@@ -1058,3 +1058,84 @@ fn slice_b_time_travel_grep_live_undone_overwritten_and_offline() {
     assert_eq!(off_val["count"], json!(1), "expected 1 offline hit: {off_val}");
 }
 
+#[test]
+fn slice_c_views_lifecycle_exec_diff_apply_and_verify_hook() {
+    let repo = tmp_repo(&[("app.txt", "main-line\n")]);
+    init_repo(repo.path());
+    // Configure verify hook with on_fail = "revert" that requires "OK_MARKER" in app.txt.
+    std::fs::write(
+        repo.path().join(".sheaf/config.toml"),
+        "[verify]\ncommand = \"grep -q OK_MARKER app.txt\"\ntimeout_s = 30\non_fail = \"revert\"\n",
+    )
+    .unwrap();
+    let root_arg = repo_arg(repo.path());
+
+    assert!(run_sheaf(&[&root_arg, "daemon", "start"]).status.success());
+
+    // Spawn view.
+    let sp = run_sheaf(&[&root_arg, "--json", "view", "spawn", "agent-exp", "--no-git-worktree"]);
+    assert!(sp.status.success(), "view spawn failed: {}", stderr_str(&sp));
+
+    // Edit inside view via `view exec` (without OK_MARKER yet).
+    let ex = run_sheaf(&[
+        &root_arg, "--json", "view", "exec", "agent-exp", "--",
+        "sh", "-c", "echo view-only-line >> app.txt",
+    ]);
+    assert!(ex.status.success(), "view exec failed: {}", stderr_str(&ex));
+    // Main worktree must be untouched!
+    assert_eq!(std::fs::read_to_string(repo.path().join("app.txt")).unwrap(), "main-line\n");
+
+    // `view diff` shows unified diff with +view-only-line.
+    let vd = run_sheaf(&[&root_arg, "view", "diff", "agent-exp"]);
+    assert!(vd.status.success(), "view diff failed: {}", stderr_str(&vd));
+    assert!(stdout_str(&vd).contains("+view-only-line"), "view diff:\n{}", stdout_str(&vd));
+
+    // `grep --all-views` finds the view-only line with [VIEW: agent-exp ...].
+    let vg = run_sheaf(&[&root_arg, "--json", "grep", "--all-views", "view-only-line"]);
+    assert!(vg.status.success(), "grep --all-views failed: {}", stderr_str(&vg));
+    let vg_val: Value = serde_json::from_str(&stdout_str(&vg)).unwrap();
+    assert_eq!(vg_val["count"], json!(1), "expected view hit: {vg_val}");
+    assert!(vg_val["matches"][0]["annotation"].as_str().unwrap().contains("VIEW: agent-exp"));
+
+    // `view apply` MUST be refused because verify hook fails and on_fail = "revert"!
+    let bad_apply = run_sheaf(&[&root_arg, "--json", "view", "apply", "agent-exp"]);
+    assert!(!bad_apply.status.success(), "apply must fail when verify fails");
+    assert_eq!(std::fs::read_to_string(repo.path().join("app.txt")).unwrap(), "main-line\n");
+
+    // Now add OK_MARKER inside the view and apply!
+    let ex2 = run_sheaf(&[
+        &root_arg, "--json", "view", "exec", "agent-exp", "--",
+        "sh", "-c", "echo OK_MARKER >> app.txt",
+    ]);
+    assert!(ex2.status.success(), "view exec 2 failed: {}", stderr_str(&ex2));
+
+    // Dry-run apply first.
+    let dry = run_sheaf(&[&root_arg, "--json", "view", "apply", "agent-exp", "--dry-run"]);
+    assert!(dry.status.success(), "view apply dry-run failed: {}", stderr_str(&dry));
+    assert_eq!(std::fs::read_to_string(repo.path().join("app.txt")).unwrap(), "main-line\n");
+
+    // Real apply succeeds and updates main worktree!
+    let ok_apply = run_sheaf(&[&root_arg, "--json", "view", "apply", "agent-exp"]);
+    assert!(ok_apply.status.success(), "view apply failed: {}", stderr_str(&ok_apply));
+    let main_after = std::fs::read_to_string(repo.path().join("app.txt")).unwrap();
+    assert!(main_after.contains("view-only-line") && main_after.contains("OK_MARKER"), "main: {main_after}");
+
+    // Scratch-view verify passes on the updated main state.
+    let ver = run_sheaf(&[&root_arg, "--json", "verify", "--scratch"]);
+    assert!(ver.status.success(), "verify --scratch failed: {}", stderr_str(&ver));
+    let ver_val: Value = serde_json::from_str(&stdout_str(&ver)).unwrap();
+    assert_eq!(ver_val["mode"], json!("scratch"));
+    assert_eq!(ver_val["result"]["passed"], json!(true));
+
+    // Drop the view and verify list is empty.
+    let dr = run_sheaf(&[&root_arg, "--json", "view", "drop", "agent-exp"]);
+    assert!(dr.status.success(), "view drop failed: {}", stderr_str(&dr));
+    let ls = run_sheaf(&[&root_arg, "--json", "view", "list"]);
+    assert!(ls.status.success());
+    let ls_val: Value = serde_json::from_str(&stdout_str(&ls)).unwrap();
+    assert_eq!(ls_val["views"].as_array().unwrap().len(), 0);
+
+    assert!(run_sheaf(&[&root_arg, "daemon", "stop"]).status.success());
+}
+
+
