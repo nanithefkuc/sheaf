@@ -303,6 +303,19 @@ fn write_tools() -> Vec<Tool> {
             ],
             enforce_policy: false,
         },
+        Tool {
+            name: "sheaf_v2_commit",
+            method: "commit",
+            description: "Record a Sheaf commit frame and invoke `git commit` (supports dry_run).",
+            args: vec![
+                ArgSpec { name: "range", kind: ArgType::String, required: false },
+                ArgSpec { name: "from", kind: ArgType::RefOrInteger, required: false },
+                ArgSpec { name: "to", kind: ArgType::RefOrInteger, required: false },
+                ArgSpec { name: "git_args", kind: ArgType::StringArray, required: false },
+                ArgSpec { name: "dry_run", kind: ArgType::Boolean, required: false },
+            ],
+            enforce_policy: false,
+        },
     ]
 }
 

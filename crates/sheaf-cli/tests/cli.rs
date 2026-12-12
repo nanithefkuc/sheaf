@@ -1138,4 +1138,94 @@ fn slice_c_views_lifecycle_exec_diff_apply_and_verify_hook() {
     assert!(run_sheaf(&[&root_arg, "daemon", "stop"]).status.success());
 }
 
+#[test]
+fn slice_d_git_interop_state_machine_commit_frames_and_sheaf_commit() {
+    let repo = tmp_repo(&[("main.rs", "fn main() {}\n")]);
+    // Initialize a real Git repo with an initial commit.
+    let git = |args: &[&str]| {
+        let st = Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .status()
+            .expect("run git");
+        assert!(st.success(), "git {args:?} failed");
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.name", "Tester"]);
+    git(&["config", "user.email", "tester@example.com"]);
+    git(&["add", "main.rs"]);
+    git(&["commit", "-m", "initial commit"]);
+
+    init_repo(repo.path());
+    let root_arg = repo_arg(repo.path());
+    assert!(run_sheaf(&[&root_arg, "daemon", "start"]).status.success());
+
+    // Status reports git branch, HEAD sha, and idle state.
+    let st = run_sheaf(&[&root_arg, "--json", "status"]);
+    assert!(st.status.success());
+    let st_val: Value = serde_json::from_str(&stdout_str(&st)).unwrap();
+    assert_eq!(st_val["git"]["branch"], json!("main"));
+    assert_eq!(st_val["git"]["state"], json!("idle"));
+    assert_eq!(st_val["git"]["diverged_from_head"], json!(false));
+
+    // Edit main.rs, stage it, and run `sheaf commit --dry-run` then real `sheaf commit`.
+    std::fs::write(repo.path().join("main.rs"), "fn main() { println!(\"hi\"); }\n").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    git(&["add", "main.rs"]);
+
+    let dry = run_sheaf(&[&root_arg, "--json", "commit", "--dry-run"]);
+    assert!(dry.status.success(), "commit dry-run failed: {}", stderr_str(&dry));
+    let dry_val: Value = serde_json::from_str(&stdout_str(&dry)).unwrap();
+    assert_eq!(dry_val["dry_run"], json!(true));
+    assert!(dry_val["changed_files"].as_array().unwrap().iter().any(|p| p == "main.rs"));
+
+    // Run `sheaf commit -- -m "add greeting"` with git identity env.
+    let commit_out = Command::new(sheaf_bin())
+        .args([&root_arg, "--json", "commit", "--", "-m", "add greeting"])
+        .env("GIT_AUTHOR_NAME", "Tester")
+        .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+        .env("GIT_COMMITTER_NAME", "Tester")
+        .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run sheaf commit");
+    assert!(
+        commit_out.status.success(),
+        "sheaf commit failed: {}",
+        stderr_str(&commit_out)
+    );
+    let commit_val: Value = serde_json::from_str(&stdout_str(&commit_out)).unwrap();
+    assert_eq!(commit_val["committed"], json!(true));
+    assert_eq!(commit_val["branch"], json!("main"));
+    assert!(commit_val["frame_lsn"].as_u64().is_some());
+
+    // Log with `--git-branch main` contains the commit frame.
+    let log = run_sheaf(&[&root_arg, "--json", "log", "--git-branch", "main"]);
+    assert!(log.status.success(), "log --git-branch failed: {}", stderr_str(&log));
+    let log_val: Value = serde_json::from_str(&stdout_str(&log)).unwrap();
+    assert!(
+        log_val["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "commit_frame" && e["git_branch"] == "main"),
+        "expected commit_frame on main: {log_val}"
+    );
+
+    // Direct `git checkout -b feat` is detected by the daemon's gitdir state machine!
+    git(&["checkout", "-b", "feat"]);
+    std::thread::sleep(Duration::from_millis(250));
+    let st2 = run_sheaf(&[&root_arg, "--json", "status"]);
+    let st2_val: Value = serde_json::from_str(&stdout_str(&st2)).unwrap();
+    assert_eq!(st2_val["git"]["branch"], json!("feat"));
+
+    assert!(run_sheaf(&[&root_arg, "daemon", "stop"]).status.success());
+}
+
+
 

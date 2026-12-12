@@ -54,6 +54,10 @@ pub enum Command {
         /// Follow file history across renames (by FileId).
         #[arg(long)]
         follow: bool,
+
+        /// Filter entries by Git branch recorded on commit frames (§5.4).
+        #[arg(long = "git-branch", value_name = "BRANCH")]
+        git_branch: Option<String>,
     },
 
     /// Delta between two references, or a reference and the live state
@@ -330,6 +334,21 @@ pub enum Command {
         /// Run inside an existing named View.
         #[arg(long, value_name = "NAME")]
         view: Option<String>,
+    },
+
+    /// Record a Sheaf commit frame and invoke `git commit` (§5.4).
+    Commit {
+        /// Optional timeline range `<from>..<to>` (defaults to last commit frame..@).
+        #[arg(value_name = "RANGE")]
+        range: Option<String>,
+
+        /// Preview the commit span and changed files without running `git commit`.
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+
+        /// Arguments passed directly to `git commit` (after `--`).
+        #[arg(last = true)]
+        git_args: Vec<String>,
     },
 
     /// Mount the FUSE view (tier F). Opt-in; requires the daemon.

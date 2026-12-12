@@ -34,6 +34,7 @@ pub fn print_result(label: &str, value: &Value, json_mode: bool) -> Result<(), C
         "view_diff" => format_diff(value),
         "view_exec" => format_view_exec(value),
         "verify" => format_verify(value),
+        "commit" => format_commit(value),
         "up" => format_up(value),
         "down" => format_down(value),
         "shutdown" => format_shutdown(value),
@@ -119,6 +120,13 @@ fn format_status(value: &Value) -> String {
     }
     if let Some(conflicts) = value.get("open_conflicts") {
         lines.push(format!("conflicts: {conflicts}"));
+    }
+    if let Some(git) = value.get("git").filter(|v| v.is_object()) {
+        let branch = get_str(git, "branch").unwrap_or("detached");
+        let state = get_str(git, "state").unwrap_or("?");
+        let diverged = git.get("diverged_from_head").and_then(Value::as_bool) == Some(true);
+        let warn = if diverged { " (worktree diverges from HEAD)" } else { "" };
+        lines.push(format!("git:       {branch} [{state}]{warn}"));
     }
     match value.get("mount") {
         None | Some(Value::Null) => lines.push("mount:     none".to_owned()),
@@ -207,6 +215,13 @@ fn format_log(value: &Value) -> String {
                 let name = get_str(entry, "name").unwrap_or("?");
                 let view = entry.get("view").cloned().unwrap_or(Value::Null);
                 lines.push(format!("lsn {lsn}: branch {name} (view {view})"));
+            }
+            Some("commit_frame") => {
+                let sha = get_str(entry, "sha").unwrap_or("?");
+                let short: String = sha.chars().take(10).collect();
+                let msg = get_str(entry, "message").unwrap_or("");
+                let branch = get_str(entry, "git_branch").unwrap_or("detached");
+                lines.push(format!("lsn {lsn}: commit {short} ({branch}) {msg}"));
             }
             _ => lines.push(entry.to_string()),
         }
@@ -637,6 +652,24 @@ fn format_verify(value: &Value) -> String {
         }
     }
     lines.join("\n")
+}
+
+fn format_commit(value: &Value) -> String {
+    if value.get("dry_run").and_then(Value::as_bool) == Some(true) {
+        let from = value.get("from_lsn").cloned().unwrap_or(Value::Null);
+        let to = value.get("to_lsn").cloned().unwrap_or(Value::Null);
+        let files = value
+            .get("changed_files")
+            .and_then(Value::as_array)
+            .map(|a| a.len())
+            .unwrap_or(0);
+        return format!("commit dry-run ({from}..{to}): {files} changed file(s)");
+    }
+    let sha = get_str(value, "sha").unwrap_or("?");
+    let short: String = sha.chars().take(10).collect();
+    let branch = get_str(value, "branch").unwrap_or("detached");
+    let frame = value.get("frame_lsn").cloned().unwrap_or(Value::Null);
+    format!("committed {short} on {branch} (frame lsn {frame})")
 }
 
 fn format_up(value: &Value) -> String {

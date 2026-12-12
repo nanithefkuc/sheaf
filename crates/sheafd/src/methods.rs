@@ -62,6 +62,7 @@ struct LogParams {
     limit: Option<usize>,
     path: Option<String>,
     follow: Option<bool>,
+    git_branch: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -198,6 +199,16 @@ struct VerifyParams {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct CommitParams {
+    range: Option<String>,
+    from: Option<Value>,
+    to: Option<Value>,
+    git_args: Option<Vec<String>>,
+    dry_run: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DiscardParams {
     count: Option<usize>,
 }
@@ -269,6 +280,7 @@ impl Runtime {
             "grep" => self.method_grep(params),
             "view" => self.method_view(params),
             "verify" => self.method_verify(params),
+            "commit" => self.method_commit(params),
             other => Err(sheaf_protocol::RpcError {
                 code: codes::METHOD_NOT_FOUND.to_owned(),
                 message: format!("unknown method {other:?}"),
@@ -340,6 +352,7 @@ impl Runtime {
             "branches": timeline.branches().len(),
             "open_conflicts": conflicts,
             "open_conflicts_detail": open_conflicts_detail,
+            "git": self.git.status_json(&root, self.store().records()),
             "mount": mount,
             "holders": holders,
             "capture": {
@@ -470,9 +483,36 @@ impl Runtime {
                 "files": branch.masks.len(),
             }));
         }
+        for frame in crate::git_interop::commit_frames(self.store().records()) {
+            entries.push(json!({
+                "lsn": frame.lsn,
+                "kind": "commit_frame",
+                "sha": frame.sha,
+                "start_lsn": frame.start_lsn,
+                "end_lsn": frame.end_lsn,
+                "git_branch": frame.branch,
+                "message": frame.message,
+                "amended": frame.amended,
+            }));
+        }
         // Newest first.
         entries.sort_by_key(|entry| entry["lsn"].as_u64().unwrap_or(0));
         entries.reverse();
+        if let Some(ref req_branch) = params.git_branch {
+            let frames = crate::git_interop::commit_frames(self.store().records());
+            let spans: Vec<(Lsn, Lsn)> = frames
+                .iter()
+                .filter(|f| f.branch.as_deref() == Some(req_branch.as_str()))
+                .map(|f| (f.start_lsn, f.end_lsn.max(f.lsn)))
+                .collect();
+            entries.retain(|entry| {
+                if entry["git_branch"].as_str() == Some(req_branch.as_str()) {
+                    return true;
+                }
+                let lsn = entry["lsn"].as_u64().unwrap_or(0);
+                spans.iter().any(|&(s, e)| lsn >= s && lsn <= e)
+            });
+        }
         if let Some(ref set) = followed_files {
             entries.retain(|entry| {
                 entry["file_id"]
@@ -1616,6 +1656,71 @@ impl Runtime {
             "current": current,
             "result": res.to_json(),
         }))
+    }
+
+    // -- commit (Git interop, §5.4) ------------------------------------------------
+
+    fn method_commit(&mut self, params: &Value) -> Result<Value, sheaf_protocol::RpcError> {
+        let params: CommitParams = parse_params(params)?;
+        let dry_run = params.dry_run.unwrap_or(false);
+        if !dry_run {
+            self.mutation_barrier()?;
+        }
+        let now = refs::now_ns();
+        let frames = crate::git_interop::commit_frames(self.store().records());
+        let default_from = frames.last().map(|f| f.end_lsn).unwrap_or(0);
+        let default_to = self.store().timeline().last_lsn();
+
+        let (from_lsn, to_lsn) = if let Some(ref range) = params.range {
+            let (f, t) = refs::resolve_range(
+                range,
+                self.store().timeline(),
+                self.store().records(),
+                now,
+            )
+            .map_err(|err| invalid_params(err.to_string(), None))?;
+            (f.lsn, t.lsn)
+        } else {
+            let from = match &params.from {
+                Some(val) => refs::resolve_json_ref(
+                    val,
+                    self.store().timeline(),
+                    self.store().records(),
+                    now,
+                )
+                .map_err(|err| invalid_params(err.to_string(), None))?
+                .lsn,
+                None => default_from,
+            };
+            let to = match &params.to {
+                Some(val) => refs::resolve_json_ref(
+                    val,
+                    self.store().timeline(),
+                    self.store().records(),
+                    now,
+                )
+                .map_err(|err| invalid_params(err.to_string(), None))?
+                .lsn,
+                None => default_to,
+            };
+            (from, to)
+        };
+        let git_args = params.git_args.unwrap_or_default();
+        let root = self.root().to_path_buf();
+        let mut git = std::mem::replace(
+            &mut self.git,
+            crate::git_interop::GitObserver::open(&root),
+        );
+        let res = crate::git_interop::run_sheaf_commit(
+            self.store_mut(),
+            &mut git,
+            from_lsn,
+            to_lsn,
+            &git_args,
+            dry_run,
+        );
+        self.git = git;
+        res.map_err(|msg| invalid_params(msg, None))
     }
 
     fn resolve_caller_actor(

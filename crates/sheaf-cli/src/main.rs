@@ -47,6 +47,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             path,
             limit,
             follow,
+            git_branch,
         } => {
             let mut params = serde_json::Map::new();
             if let Some(path) = path {
@@ -57,6 +58,9 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             }
             if *follow {
                 params.insert("follow".to_owned(), json!(true));
+            }
+            if let Some(branch) = git_branch {
+                params.insert("git_branch".to_owned(), json!(branch));
             }
             let root = root::resolve_store_root(cli.root.as_deref())?;
             let result = protocol::call_read_only(&root, "log", Value::Object(params))?;
@@ -432,6 +436,24 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             }
             let result = client(cli.root.as_deref())?.call("verify", Value::Object(params))?;
             report::print_result("verify", &result, cli.json)
+        }
+        Command::Commit {
+            range,
+            dry_run,
+            git_args,
+        } => {
+            let mut params = serde_json::Map::new();
+            if let Some(range) = range {
+                params.insert("range".to_owned(), json!(range));
+            }
+            if *dry_run {
+                params.insert("dry_run".to_owned(), json!(true));
+            }
+            if !git_args.is_empty() {
+                params.insert("git_args".to_owned(), json!(git_args));
+            }
+            let result = client(cli.root.as_deref())?.call("commit", Value::Object(params))?;
+            report::print_result("commit", &result, cli.json)
         }
         Command::Up { force } => {
             let mut params = serde_json::Map::new();

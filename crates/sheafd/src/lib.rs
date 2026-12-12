@@ -24,6 +24,7 @@
 pub mod auth;
 pub mod capture;
 pub mod error;
+pub mod git_interop;
 pub mod grep;
 pub mod lock;
 pub mod methods;

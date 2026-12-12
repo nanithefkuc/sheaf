@@ -95,6 +95,9 @@ pub struct Runtime {
     reuse_window_ms: u64,
     /// Derived, WAL-rebuildable trigram index for `sheaf grep` (§5.3).
     pub(crate) trigram_index: crate::grep::TrigramIndex,
+    /// Direct `gitdir` observer & state machine (§5.4).
+    pub(crate) git: crate::git_interop::GitObserver,
+    last_git_poll: Instant,
     server: ControlServer,
     lock: WriterLock,
     shutdown: Arc<AtomicBool>,
@@ -235,6 +238,7 @@ impl Runtime {
         let idx_path = root.join(".sheaf").join("derived").join("index").join("trigrams.idx");
         let trigram_index = crate::grep::TrigramIndex::load(&idx_path, store.generation().id)
             .unwrap_or_else(|| crate::grep::TrigramIndex::new(store.generation().id));
+        let git = crate::git_interop::GitObserver::open(&root);
         let server = ControlServer::bind(&root)?;
         let mut runtime = Runtime {
             root,
@@ -246,6 +250,8 @@ impl Runtime {
             reuse: PathReuseTable::default(),
             reuse_window_ms,
             trigram_index,
+            git,
+            last_git_poll: Instant::now(),
             server,
             lock,
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -309,6 +315,11 @@ impl Runtime {
     pub fn event_loop(&mut self) -> Result<(), DaemonError> {
         let mut poll_streak = 0u32;
         while !self.shutdown.load(Ordering::SeqCst) && !signal_shutdown() {
+            // 0. Poll gitdir state machine periodically (~50ms cadence, §5.4).
+            if self.last_git_poll.elapsed() >= Duration::from_millis(50) {
+                self.last_git_poll = Instant::now();
+                self.git.poll(&mut self.store, 75);
+            }
             // 1. Serve every ready control connection on this thread.
             while let Some(stream) = self.server.try_accept()? {
                 crate::server::serve_connection(stream, &mut |request| self.dispatch(request));
