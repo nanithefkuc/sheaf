@@ -1,0 +1,116 @@
+//! The `sheafd` binary: `run` and `watchdog` subcommands.
+//!
+//! Logging: the binary initializes the stderr subscriber once with an
+//! EnvFilter (`RUST_LOG`); library crates never initialize global
+//! subscribers. Log statements use constant messages and snake_case fields,
+//! never file content.
+
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(name = "sheafd", version, about = "Sheaf daemon (v2 control protocol)")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run the daemon in the foreground against an enrolled v2 store.
+    Run {
+        /// Repository root; must contain .sheaf/FORMAT (a v2 store).
+        #[arg(long)]
+        root: PathBuf,
+        /// Capture backend. FUSE is opt-in (design §2.1, §4.2).
+        #[arg(long, value_enum, default_value = "watcher")]
+        backend: BackendArg,
+    },
+    /// Supervise a mounted daemon: lazy-unmount and restart the watcher
+    /// backend when the daemon dies.
+    Watchdog {
+        /// Repository root.
+        #[arg(long)]
+        root: PathBuf,
+        /// PID of the daemon to supervise (recycling-safe via pidfd or
+        /// /proc start identity).
+        #[arg(long)]
+        pid: u32,
+        /// The daemon's /proc start time, captured before the spawn: the
+        /// watchdog never monitors an unrelated recycled PID.
+        #[arg(long)]
+        start: u64,
+        /// Inherited pre-mount backing dirfd number (dup, inheritable):
+        /// verifies the backing identity after the daemon dies without
+        /// overmount access.
+        #[arg(long)]
+        backing_fd: Option<i32>,
+    },
+    /// Offline FUSE detach for ExecStopPost/recovery: validates the owned
+    /// marker and mount identity, then detaches without daemon protocol.
+    Unmount {
+        /// Repository root.
+        #[arg(long)]
+        root: PathBuf,
+        /// Lazy detach (kernel lazy unmount semantics).
+        #[arg(long)]
+        lazy: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum BackendArg {
+    Watcher,
+    Fuse,
+}
+
+fn main() {
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Run { root, backend } => {
+            init_logging();
+            let choice = match backend {
+                BackendArg::Watcher => sheafd::BackendChoice::Watcher,
+                BackendArg::Fuse => sheafd::BackendChoice::Fuse,
+            };
+            if let Err(err) = sheafd::run(root, choice) {
+                tracing::error!(error = %err, "daemon exited");
+                eprintln!("sheafd: {err}");
+                std::process::exit(1);
+            }
+        }
+        Command::Watchdog {
+            root,
+            pid,
+            start,
+            backing_fd,
+        } => {
+            init_logging();
+            let backing = backing_fd.map(|fd| {
+                // SAFETY: the fd was dup'd inheritable by the daemon before
+                // the fork; the child owns its own table copy.
+                unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) }
+            });
+            if let Err(err) = sheafd::watchdog(&root, pid, start, backing) {
+                eprintln!("sheafd watchdog: {err}");
+                std::process::exit(1);
+            }
+        }
+        Command::Unmount { root, lazy } => {
+            init_logging();
+            if let Err(err) = sheafd::unmount::run(&root, lazy) {
+                eprintln!("sheafd unmount: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+}
+
+/// Initializes the stderr subscriber once with an EnvFilter.
+fn init_logging() {
+    use tracing_subscriber::{fmt, EnvFilter};
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("sheafd=info,warn"));
+    fmt().with_writer(std::io::stderr).with_env_filter(filter).init();
+}

@@ -1,0 +1,930 @@
+//! Consumer-visible CLI tests: isolated temp repos and staged binary paths
+//! only. Never touches the development tree's store.
+//!
+//! Binary resolution: `SHEAF_TEST_BIN` (host staging), else the cargo-built
+//! binary. Daemon-dependent tests additionally require a staged `sheafd`
+//! (`SHEAFD_TEST_BIN` or the sibling of the `sheaf` binary).
+//!
+//! The import-failure test makes one fixture file unreadable (mode 000) so
+//! reconciliation must fail rather than drop it; it assumes a non-root test
+//! runner (root bypasses permission bits).
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+fn sheaf_bin() -> PathBuf {
+    if let Ok(path) = std::env::var("SHEAF_TEST_BIN") {
+        return PathBuf::from(path);
+    }
+    if let Ok(path) = std::env::var("CARGO_BIN_EXE_sheaf") {
+        return PathBuf::from(path);
+    }
+    panic!("stage the sheaf binary and set SHEAF_TEST_BIN, or run via cargo test");
+}
+
+fn sheafd_bin() -> PathBuf {
+    if let Ok(path) = std::env::var("SHEAFD_TEST_BIN") {
+        return PathBuf::from(path);
+    }
+    let sheaf = sheaf_bin();
+    let sibling = sheaf.parent().expect("binary path").join("sheafd");
+    assert!(
+        sibling.is_file(),
+        "stage sheafd next to the sheaf binary (or set SHEAFD_TEST_BIN); looked at {}",
+        sibling.display()
+    );
+    sibling
+}
+
+fn run_sheaf(args: &[&str]) -> Output {
+    Command::new(sheaf_bin())
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .expect("failed to run the sheaf binary")
+}
+
+fn tmp_repo(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for (name, content) in files {
+        let path = dir.path().join(name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("parent dir");
+        }
+        std::fs::write(path, content).expect("write fixture");
+    }
+    dir
+}
+
+fn repo_arg(repo: &Path) -> String {
+    format!("-C{}", repo.display())
+}
+
+fn stdout_str(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr_str(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn init_repo(repo: &Path) {
+    let output = run_sheaf(&[&repo_arg(repo), "init"]);
+    assert!(output.status.success(), "init failed: {}", stderr_str(&output));
+}
+
+fn make_v1_store(repo: &Path) {
+    let sheaf = repo.join(".sheaf");
+    std::fs::create_dir_all(&sheaf).expect("v1 .sheaf dir");
+    std::fs::write(sheaf.join("config.toml"), "format_version = 2\n").expect("v1 config");
+}
+
+/// A spawned daemon that is killed and reaped when dropped, so a failed
+/// assertion never leaks a process.
+struct DaemonGuard(Child);
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn spawn_daemon(root: &Path) -> DaemonGuard {
+    let child = Command::new(sheafd_bin())
+        .args([
+            "run",
+            "--root",
+            &root.display().to_string(),
+            "--backend",
+            "watcher",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn staged sheafd");
+    DaemonGuard(child)
+}
+
+/// Poll `sheaf status --json` until the daemon answers; returns the result.
+fn wait_for_daemon(root_arg: &str, deadline: Instant) -> Value {
+    loop {
+        let output = run_sheaf(&[root_arg, "--json", "status"]);
+        if output.status.success() {
+            return serde_json::from_str(&stdout_str(&output)).expect("status JSON");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon never became ready: {}",
+            stderr_str(&output)
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Poll `sheaf log --json` until `path` appears as an entry; returns it.
+fn wait_for_entry_path(root_arg: &str, path: &str, deadline: Instant) -> Value {
+    loop {
+        let output = run_sheaf(&[root_arg, "--json", "log"]);
+        if output.status.success() {
+            if let Ok(log) = serde_json::from_str::<Value>(&stdout_str(&output)) {
+                if let Some(entries) = log["entries"].as_array() {
+                    if let Some(entry) = entries
+                        .iter()
+                        .find(|entry| entry["path"].as_str() == Some(path))
+                    {
+                        return entry.clone();
+                    }
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "`{path}` was never captured: {}",
+            stderr_str(&output)
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Poll `sheaf log --json` until `path` has an entry newer than `after`;
+/// returns that entry's Lsn. Pre-existing entries (the import) never match.
+fn wait_for_entry(root_arg: &str, path: &str, after: u64, deadline: Instant) -> u64 {
+    loop {
+        let output = run_sheaf(&[root_arg, "--json", "log"]);
+        if output.status.success() {
+            if let Ok(log) = serde_json::from_str::<Value>(&stdout_str(&output)) {
+                let newest = log["entries"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|entry| entry["path"].as_str() == Some(path))
+                    .filter_map(|entry| entry["lsn"].as_u64())
+                    .filter(|lsn| *lsn > after)
+                    .max();
+                if let Some(lsn) = newest {
+                    return lsn;
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "`{path}` was never captured after Lsn {after}: {}",
+            stderr_str(&output)
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Sorted inventory of every file under `.sheaf/` (relative path, length);
+/// used to prove a refused init wrote nothing.
+fn sheaf_inventory(root: &Path) -> Vec<(String, u64)> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.join(".sheaf")];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read .sheaf") {
+            let entry = entry.expect("dir entry");
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                let len = entry.metadata().expect("metadata").len();
+                let relative = path
+                    .strip_prefix(root)
+                    .expect("under root")
+                    .display()
+                    .to_string();
+                out.push((relative, len));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn help_is_complete_and_v1_aliases_are_rejected() {
+    let output = run_sheaf(&["--help"]);
+    assert!(output.status.success());
+    let text = stdout_str(&output);
+    for command in [
+        "init", "status", "log", "diff", "chapter", "undo", "redo", "rewind", "recover", "doctor",
+        "up", "down", "daemon",
+    ] {
+        assert!(text.contains(command), "`sheaf --help` must list `{command}`");
+    }
+    for command in [
+        "init", "status", "log", "diff", "chapter", "undo", "redo", "rewind", "recover", "doctor",
+        "up", "down",
+    ] {
+        let output = run_sheaf(&[command, "--help"]);
+        assert!(output.status.success(), "`sheaf {command} --help` must succeed");
+    }
+    // Unknown subcommands and v1 vocabulary error out; there are no aliases.
+    for bad in ["checkpoint", "restore", "bogus-command"] {
+        let output = run_sheaf(&[bad]);
+        assert!(!output.status.success(), "`sheaf {bad}` must fail");
+        let stderr = stderr_str(&output).to_lowercase();
+        assert!(
+            stderr.contains("unrecognized") || stderr.contains("invalid"),
+            "unexpected error for `{bad}`: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn undo_redo_require_exactly_one_target() {
+    // No target, or multiple targets, are rejected before any store access.
+    let output = run_sheaf(&["undo"]);
+    assert!(!output.status.success());
+    assert!(stderr_str(&output).contains("target"));
+    let output = run_sheaf(&["redo", "--chapter", "a", "--sheets", "1"]);
+    assert!(!output.status.success());
+    assert!(stderr_str(&output).contains("target"));
+    // A single target passes validation and reaches store resolution instead.
+    let dir = tempfile::tempdir().expect("temp dir");
+    let output = run_sheaf(&[&format!("-C{}", dir.path().display()), "undo", "--sheets", "1"]);
+    assert!(!output.status.success());
+    let stderr = stderr_str(&output);
+    assert!(stderr.contains("store"), "expected store resolution error: {stderr}");
+    assert!(!stderr.contains("target"));
+}
+
+#[test]
+fn init_creates_v2_store_and_imports_tree() {
+    let repo = tmp_repo(&[("alpha.txt", "hello\n"), ("nested/beta.txt", "nested\n")]);
+    let output = run_sheaf(&[&repo_arg(repo.path()), "--json", "init"]);
+    assert!(output.status.success(), "init failed: {}", stderr_str(&output));
+    let report: Value =
+        serde_json::from_str(&stdout_str(&output)).expect("init --json report");
+    assert_eq!(report["format"]["major"], 1);
+    // The atomic import committed the tree in one batch: alpha.txt,
+    // nested/beta.txt, and the `nested` directory.
+    assert_eq!(report["import"]["files"], json!(2), "{report}");
+    assert_eq!(report["import"]["dirs"], json!(1), "{report}");
+    assert!(report["import"]["txn"].as_u64().is_some());
+    assert!(report["archived_legacy"].is_null());
+    let format = std::fs::read_to_string(repo.path().join(".sheaf/FORMAT")).expect("FORMAT");
+    assert!(format.starts_with("sheaf-v2-store\n"), "FORMAT magic: {format}");
+}
+
+#[test]
+fn init_refuses_v1_store_and_points_at_archive_legacy() {
+    let repo = tmp_repo(&[]);
+    make_v1_store(repo.path());
+
+    let output = run_sheaf(&[&repo_arg(repo.path()), "init"]);
+    assert!(!output.status.success(), "init must refuse a v1 store");
+    assert!(
+        stderr_str(&output).contains("archive-legacy"),
+        "refusal must name the opt-in: {}",
+        stderr_str(&output)
+    );
+
+    // Every other command also refuses, with a structured error in JSON mode.
+    let output = run_sheaf(&[&repo_arg(repo.path()), "--json", "status"]);
+    assert!(!output.status.success());
+    let err: Value =
+        serde_json::from_str(&stderr_str(&output)).expect("structured error on stderr");
+    assert_eq!(err["error"]["code"], "legacy_store");
+}
+
+#[test]
+fn init_archive_legacy_preserves_v1_and_never_clobbers() {
+    // Archive succeeds and leaves the v1 store untouched in .sheaf-v1/.
+    let repo = tmp_repo(&[]);
+    make_v1_store(repo.path());
+    let output = run_sheaf(&[&repo_arg(repo.path()), "init", "--archive-legacy"]);
+    assert!(
+        output.status.success(),
+        "archive-legacy init failed: {}",
+        stderr_str(&output)
+    );
+    let archived = repo.path().join(".sheaf-v1/config.toml");
+    assert_eq!(
+        std::fs::read_to_string(&archived).expect("archived config"),
+        "format_version = 2\n"
+    );
+    assert!(repo.path().join(".sheaf/FORMAT").is_file());
+
+    // With an existing archive target, init fails and nothing is clobbered.
+    let repo = tmp_repo(&[]);
+    make_v1_store(repo.path());
+    std::fs::create_dir(repo.path().join(".sheaf-v1")).expect("archive dir");
+    std::fs::write(repo.path().join(".sheaf-v1/sentinel.txt"), "keep me\n").expect("sentinel");
+    let output = run_sheaf(&[&repo_arg(repo.path()), "init", "--archive-legacy"]);
+    assert!(!output.status.success(), "must refuse to clobber the archive");
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join(".sheaf-v1/sentinel.txt")).expect("sentinel"),
+        "keep me\n"
+    );
+    assert!(repo.path().join(".sheaf/config.toml").is_file());
+    assert!(!repo.path().join(".sheaf/FORMAT").exists());
+}
+
+#[test]
+fn init_twice_is_refused_without_writes() {
+    let repo = tmp_repo(&[("a.txt", "a\n")]);
+    init_repo(repo.path());
+    let before = sheaf_inventory(repo.path());
+    let output = run_sheaf(&[&repo_arg(repo.path()), "init"]);
+    assert!(!output.status.success(), "a second init must be refused");
+    assert!(stderr_str(&output).contains("already exists"));
+    let after = sheaf_inventory(repo.path());
+    assert_eq!(before, after, "a refused init must write nothing");
+    // The store from the first init remains valid.
+    assert!(repo.path().join(".sheaf/FORMAT").is_file());
+}
+
+#[test]
+fn offline_reads_succeed_and_mutations_refuse_without_daemon() {
+    let repo = tmp_repo(&[("a.txt", "a\n")]);
+    init_repo(repo.path());
+
+    // Read-only commands serve from the store's read-only facade when the
+    // daemon is down: real data, never a deferral or a fake success.
+    let output = run_sheaf(&[&repo_arg(repo.path()), "--json", "status"]);
+    assert!(
+        output.status.success(),
+        "offline status failed: {}",
+        stderr_str(&output)
+    );
+    let status: Value =
+        serde_json::from_str(&stdout_str(&output)).expect("status JSON");
+    assert_eq!(status["backend"], json!("offline"));
+    assert_eq!(status["enrolled"], json!(true));
+
+    // Mutations still require the daemon, with an explicit diagnosis.
+    let output = run_sheaf(&[&repo_arg(repo.path()), "chapter", "x"]);
+    assert!(!output.status.success());
+    let stderr = stderr_str(&output);
+    assert!(stderr.contains("daemon"), "diagnosis must name the daemon: {stderr}");
+    assert!(stderr.contains("control-v2.sock"), "diagnosis must name the socket: {stderr}");
+
+    // JSON mode: structured error with a connection-class code.
+    let output = run_sheaf(&[&repo_arg(repo.path()), "--json", "chapter", "x"]);
+    assert!(!output.status.success());
+    let err: Value =
+        serde_json::from_str(&stderr_str(&output)).expect("structured error");
+    let code = err["error"]["code"].as_str().expect("error code");
+    assert!(
+        ["daemon_not_running", "daemon_connection", "daemon_timeout"].contains(&code),
+        "unexpected code {code}"
+    );
+}
+
+#[test]
+fn wrong_protocol_version_is_refused_without_fallback() {
+    let repo = tmp_repo(&[("a.txt", "a\n")]);
+    init_repo(repo.path());
+    let socket = repo.path().join(".sheaf/run/control-v2.sock");
+    let listener =
+        std::os::unix::net::UnixListener::bind(&socket).expect("bind fake control socket");
+    let responder = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            use std::io::Read;
+            let mut buf = [0u8; 8192];
+            let _ = stream.read(&mut buf);
+            let response = r#"{"version":1,"id":1,"result":null,"error":null}"#;
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.write_all(b"\n");
+            let _ = stream.flush();
+        }
+    });
+    let output = run_sheaf(&[&repo_arg(repo.path()), "status"]);
+    assert!(!output.status.success(), "v1 endpoint must not be served");
+    let stderr = stderr_str(&output).to_lowercase();
+    assert!(
+        stderr.contains("version") || stderr.contains("protocol"),
+        "diagnosis must explain the version refusal: {stderr}"
+    );
+    let _ = responder.join();
+}
+
+#[test]
+fn status_log_diff_roundtrip_against_staged_daemon() {
+    let repo = tmp_repo(&[("alpha.txt", "base\n")]);
+    init_repo(repo.path());
+
+    let daemon = spawn_daemon(repo.path());
+    let root_arg = repo_arg(repo.path());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = wait_for_daemon(&root_arg, deadline);
+    // Contract status fields must be present (values are the daemon's).
+    for field in ["root", "backend", "enrolled", "watching", "last_lsn"] {
+        assert!(status.get(field).is_some(), "status missing `{field}`: {status}");
+    }
+
+    // A new file must be captured by the daemon watcher.
+    std::fs::write(repo.path().join("beta.txt"), "beta\n").expect("write beta");
+    let floor = status["last_lsn"].as_u64().unwrap_or(0);
+    let beta_lsn = wait_for_entry(&root_arg, "beta.txt", floor, deadline);
+
+    // Modify a tracked file, capture its recapture, then diff between lsns.
+    std::fs::write(repo.path().join("alpha.txt"), "base changed\n").expect("write alpha");
+    let alpha_lsn = wait_for_entry(&root_arg, "alpha.txt", beta_lsn, deadline);
+    assert!(alpha_lsn > beta_lsn, "lsns must advance: {beta_lsn} {alpha_lsn}");
+
+    let output = run_sheaf(&[
+        &root_arg,
+        "--json",
+        "diff",
+        "--from",
+        &beta_lsn.to_string(),
+        "--to",
+        &alpha_lsn.to_string(),
+    ]);
+    assert!(output.status.success(), "diff failed: {}", stderr_str(&output));
+    let diff: Value = serde_json::from_str(&stdout_str(&output)).expect("diff JSON");
+    let files = diff["files"].as_array().expect("files array");
+    let alpha = files
+        .iter()
+        .find(|entry| entry["path"].as_str() == Some("alpha.txt"))
+        .unwrap_or_else(|| panic!("diff must report alpha.txt: {diff}"));
+    assert!(alpha.get("before").is_some() && alpha.get("after").is_some());
+
+    // Stop path through the protocol; the guard reaps the process.
+    let output = run_sheaf(&[&root_arg, "daemon", "stop"]);
+    assert!(output.status.success(), "daemon stop failed: {}", stderr_str(&output));
+    drop(daemon);
+}
+
+#[test]
+fn daemon_lifecycle_start_status_stop() {
+    let repo = tmp_repo(&[("a.txt", "a\n")]);
+    init_repo(repo.path());
+    let root_arg = repo_arg(repo.path());
+
+    let output = run_sheaf(&[&root_arg, "--json", "daemon", "start", "--timeout", "30"]);
+    assert!(
+        output.status.success(),
+        "daemon start failed: {}",
+        stderr_str(&output)
+    );
+    let report: Value =
+        serde_json::from_str(&stdout_str(&output)).expect("start report");
+    assert_eq!(report["ready"], json!(true));
+    assert!(report["pid"].as_u64().expect("pid") > 0);
+    assert!(report["socket"]
+        .as_str()
+        .expect("socket")
+        .ends_with("control-v2.sock"));
+
+    let output = run_sheaf(&[&root_arg, "--json", "daemon", "status"]);
+    assert!(
+        output.status.success(),
+        "daemon status failed: {}",
+        stderr_str(&output)
+    );
+
+    let output = run_sheaf(&[&root_arg, "daemon", "stop"]);
+    assert!(
+        output.status.success(),
+        "daemon stop failed: {}",
+        stderr_str(&output)
+    );
+}
+
+#[test]
+fn second_daemon_start_is_refused() {
+    let repo = tmp_repo(&[("a.txt", "a\n")]);
+    init_repo(repo.path());
+    let root_arg = repo_arg(repo.path());
+
+    let output = run_sheaf(&[&root_arg, "daemon", "start", "--timeout", "30"]);
+    assert!(
+        output.status.success(),
+        "first daemon start failed: {}",
+        stderr_str(&output)
+    );
+
+    // The single-writer authority: a second daemon must be refused.
+    let output = run_sheaf(&[&root_arg, "daemon", "start"]);
+    assert!(!output.status.success(), "a second daemon must be refused");
+    let stderr = stderr_str(&output);
+    assert!(
+        stderr.contains("already"),
+        "diagnosis must name the running daemon: {stderr}"
+    );
+
+    let output = run_sheaf(&[&root_arg, "daemon", "stop"]);
+    assert!(output.status.success());
+}
+
+#[test]
+fn init_persists_empty_directory_as_tracked_dirent() {
+    let repo = tmp_repo(&[("alpha.txt", "a\n")]);
+    std::fs::create_dir(repo.path().join("emptydir")).expect("empty dir");
+
+    let output = run_sheaf(&[&repo_arg(repo.path()), "--json", "init"]);
+    assert!(output.status.success(), "init failed: {}", stderr_str(&output));
+    let report: Value =
+        serde_json::from_str(&stdout_str(&output)).expect("init --json report");
+    // File plus directory: the atomic import committed both before counting.
+    assert_eq!(report["import"]["files"], json!(1), "{report}");
+    assert_eq!(report["import"]["dirs"], json!(1), "{report}");
+    assert!(report["import"]["txn"].as_u64().is_some());
+
+    // The directory record is durable: a daemon replays it and reports it.
+    let _daemon = spawn_daemon(repo.path());
+    let root_arg = repo_arg(repo.path());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let _ = wait_for_daemon(&root_arg, deadline);
+    let entry = wait_for_entry_path(&root_arg, "emptydir", deadline);
+    assert_eq!(entry["kind"], json!("dirop"), "empty dir must persist as a DirOp: {entry}");
+}
+
+#[test]
+fn import_failure_preserves_history_and_advises_daemon() {
+    let repo = tmp_repo(&[("a.txt", "a\n"), ("b.txt", "b\n")]);
+    let locked = repo.path().join("locked.txt");
+    std::fs::write(&locked, "secret\n").expect("write locked fixture");
+    // An unreadable image must fail reconciliation instead of being dropped.
+    std::fs::set_permissions(
+        &locked,
+        std::os::unix::fs::PermissionsExt::from_mode(0o000),
+    )
+    .expect("chmod 000");
+
+    let output = run_sheaf(&[&repo_arg(repo.path()), "--json", "init"]);
+    assert!(
+        !output.status.success(),
+        "an unreadable image must fail the import"
+    );
+    let stderr = stderr_str(&output);
+    assert!(
+        stderr.contains("daemon"),
+        "failure must point at daemon reconciliation: {stderr}"
+    );
+    let lower = stderr.to_lowercase();
+    assert!(
+        !lower.contains("remove") && !lower.contains("delete"),
+        "failure must never advise deleting observed history: {stderr}"
+    );
+    // The skeleton exists; whatever was committed is durable.
+    assert!(repo.path().join(".sheaf/FORMAT").is_file());
+
+    // Restarting the daemon completes reconciliation; history is preserved.
+    std::fs::set_permissions(
+        &locked,
+        std::os::unix::fs::PermissionsExt::from_mode(0o644),
+    )
+    .expect("restore permissions");
+    let _daemon = spawn_daemon(repo.path());
+    let root_arg = repo_arg(repo.path());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let _ = wait_for_daemon(&root_arg, deadline);
+    wait_for_entry_path(&root_arg, "locked.txt", deadline);
+    wait_for_entry_path(&root_arg, "a.txt", deadline);
+}
+
+#[test]
+fn init_writes_atomic_import_marker() {
+    let repo = tmp_repo(&[("alpha.txt", "hello\n"), ("beta.txt", "there\n")]);
+    init_repo(repo.path());
+    // The actual atomic import marker: exactly one Import record in the
+    // durable WAL, in the same batch as the Base records.
+    let store = sheaf_store::store::Store::open_read_only(
+        std::sync::Arc::new(sheaf_store::fs::RealFs),
+        repo.path(),
+    )
+    .expect("read-only open");
+    let imports = store
+        .records()
+        .iter()
+        .filter(|record| {
+            matches!(
+                record.record,
+                sheaf_store::record::Record::Import { .. }
+            )
+        })
+        .count();
+    assert_eq!(imports, 1, "exactly one Import marker per atomic import");
+    // The imported files are real tracked state, not counted-but-unstored.
+    let paths = store.timeline().path_state(0).expect("path state");
+    assert!(paths.len() >= 2, "imported files must be tracked: {paths:?}");
+}
+
+#[test]
+fn offline_reads_leave_store_untouched() {
+    let repo = tmp_repo(&[("alpha.txt", "hello\n"), ("nested/beta.txt", "nested\n")]);
+    init_repo(repo.path());
+    let root_arg = repo_arg(repo.path());
+    let before = sheaf_inventory(repo.path());
+
+    // No daemon running: read-only commands serve from the read-only facade.
+    let reads: [&[&str]; 4] = [
+        &["--json", "status"],
+        &["--json", "log"],
+        &["--json", "diff"],
+        &["--json", "doctor"],
+    ];
+    for args in reads {
+        let mut full = vec![root_arg.as_str()];
+        full.extend(args.iter());
+        let output = run_sheaf(&full);
+        assert!(
+            output.status.success(),
+            "offline {:?} failed: {}",
+            args[1],
+            stderr_str(&output)
+        );
+    }
+    // Recover of a non-retained path: explicit error, no ring writes.
+    let output = run_sheaf(&[&root_arg, "--json", "recover", "--path", "nothing-here.txt"]);
+    assert!(!output.status.success(), "recover must report not_retained");
+    let err: Value =
+        serde_json::from_str(&stderr_str(&output)).expect("structured error");
+    assert_eq!(err["error"]["code"], "not_retained");
+
+    let after = sheaf_inventory(repo.path());
+    assert_eq!(before, after, "offline reads must not write anything");
+}
+
+#[test]
+fn offline_content_and_diff_report_real_state() {
+    let repo = tmp_repo(&[("alpha.txt", "base\n")]);
+    std::fs::create_dir(repo.path().join("emptydir")).expect("empty dir");
+    init_repo(repo.path());
+    let root_arg = repo_arg(repo.path());
+
+    // Offline log: imported files and the tracked empty directory are real
+    // durable state, reported with real content fields.
+    let output = run_sheaf(&[&root_arg, "--json", "log"]);
+    assert!(
+        output.status.success(),
+        "offline log failed: {}",
+        stderr_str(&output)
+    );
+    let log: Value = serde_json::from_str(&stdout_str(&output)).expect("log JSON");
+    let entries = log["entries"].as_array().expect("entries");
+    // The import records a file as its content Sheet followed by its path
+    // Link DirOp; both are reported (newest first, so the Link leads).
+    let alpha_kinds: Vec<&str> = entries
+        .iter()
+        .filter(|entry| entry["path"].as_str() == Some("alpha.txt"))
+        .filter_map(|entry| entry["kind"].as_str())
+        .collect();
+    assert_eq!(alpha_kinds, ["dirop", "sheet"], "alpha.txt history offline: {log}");
+    let alpha = entries
+        .iter()
+        .find(|entry| entry["path"].as_str() == Some("alpha.txt") && entry["kind"] == json!("sheet"))
+        .expect("alpha.txt sheet");
+    assert!(alpha["lsn"].as_u64().is_some());
+    let emptydir = entries
+        .iter()
+        .find(|entry| {
+            entry["path"].as_str() == Some("emptydir") && entry["kind"] == json!("dirop")
+        })
+        .unwrap_or_else(|| panic!("tracked empty directory must appear offline: {log}"));
+    assert_eq!(emptydir["op"], json!("link"));
+
+    // Offline diff over the imported history: real before/after projections.
+    let output = run_sheaf(&[&root_arg, "--json", "diff"]);
+    assert!(
+        output.status.success(),
+        "offline diff failed: {}",
+        stderr_str(&output)
+    );
+    let diff: Value = serde_json::from_str(&stdout_str(&output)).expect("diff JSON");
+    let files = diff["files"].as_array().expect("files");
+    let alpha = files
+        .iter()
+        .find(|file| file["path"].as_str() == Some("alpha.txt"))
+        .unwrap_or_else(|| panic!("diff must report alpha.txt offline: {diff}"));
+    let after = &alpha["after"];
+    assert!(after.is_object(), "after image expected: {alpha}");
+    assert_eq!(after["kind"], json!("text"));
+    assert_eq!(after["size"], json!(5));
+    assert!(after.get("hash").is_some());
+}
+
+#[test]
+fn init_import_creates_no_duplicate_records() {
+    let repo = tmp_repo(&[("alpha.txt", "a\n"), ("beta.txt", "b\n")]);
+    std::fs::create_dir(repo.path().join("emptydir")).expect("empty dir");
+    init_repo(repo.path());
+
+    // One sheet per file, one dirop per tracked empty dir: the post-import
+    // reconcile re-emits the tree but identical images no-op at the
+    // consumer; no per-file import transactions.
+    let output = run_sheaf(&[&repo_arg(repo.path()), "--json", "log"]);
+    assert!(
+        output.status.success(),
+        "offline log failed: {}",
+        stderr_str(&output)
+    );
+    let log: Value = serde_json::from_str(&stdout_str(&output)).expect("log JSON");
+    let entries = log["entries"].as_array().expect("entries");
+    let sheets_for = |path: &str| {
+        entries
+            .iter()
+            .filter(|entry| entry["kind"] == json!("sheet") && entry["path"] == json!(path))
+            .count()
+    };
+    let dirops_for = |path: &str| {
+        entries
+            .iter()
+            .filter(|entry| entry["kind"] == json!("dirop") && entry["path"] == json!(path))
+            .count()
+    };
+    assert_eq!(sheets_for("alpha.txt"), 1, "duplicate sheets: {log}");
+    assert_eq!(sheets_for("beta.txt"), 1, "duplicate sheets: {log}");
+    assert_eq!(dirops_for("emptydir"), 1, "duplicate dirops: {log}");
+
+    // One atomic import batch, not per-file transactions: exactly one
+    // TxnCommit in the durable WAL. The reconcile re-emission commits
+    // nothing (identical images no-op; no empty WAL txns).
+    let store = sheaf_store::store::Store::open_read_only(
+        std::sync::Arc::new(sheaf_store::fs::RealFs),
+        repo.path(),
+    )
+    .expect("read-only open");
+    let commits = store
+        .records()
+        .iter()
+        .filter(|record| {
+            matches!(
+                record.record,
+                sheaf_store::record::Record::TxnCommit { .. }
+            )
+        })
+        .count();
+    assert_eq!(
+        commits, 1,
+        "import must be one atomic batch, not per-file transactions"
+    );
+}
+
+#[test]
+fn volatile_files_ring_and_never_track() {
+    let repo = tmp_repo(&[
+        (".gitignore", ".env\n"),
+        (".env", "SECRET=x\n"),
+        ("notes.txt~", "editor litter\n"),
+        (".git/config", "[core]\n"),
+    ]);
+    init_repo(repo.path());
+    let root_arg = repo_arg(repo.path());
+
+    // Git-ignored volatile files are never tracked as Sheets.
+    let output = run_sheaf(&[&root_arg, "--json", "log"]);
+    assert!(
+        output.status.success(),
+        "offline log failed: {}",
+        stderr_str(&output)
+    );
+    let log: Value = serde_json::from_str(&stdout_str(&output)).expect("log JSON");
+    let entries = log["entries"].as_array().expect("entries");
+    assert!(
+        !entries.iter().any(|entry| entry["path"].as_str() == Some(".env")),
+        "volatile .env must never be tracked as a sheet: {log}"
+    );
+    // Editor litter and hard-ignored trees are classified out, never
+    // tracked (ignore/volatile/litter consistency).
+    assert!(
+        !entries
+            .iter()
+            .any(|entry| entry["path"].as_str() == Some("notes.txt~")),
+        "editor litter must never be tracked: {log}"
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|entry| {
+                entry["path"]
+                    .as_str()
+                    .is_some_and(|p| p == ".git" || p.starts_with(".git/"))
+            }),
+        "hard-ignored .git tree must never be tracked: {log}"
+    );
+
+    // Its bytes are preserved in the volatile ring (the initial scan
+    // mirrored them into the ring before the import started) and readable
+    // offline.
+    let output = run_sheaf(&[&root_arg, "--json", "recover", "--path", ".env"]);
+    assert!(
+        output.status.success(),
+        "recover must report the retained volatile bytes: {}",
+        stderr_str(&output)
+    );
+    let result: Value = serde_json::from_str(&stdout_str(&output)).expect("recover JSON");
+    assert_eq!(result["source"], json!("volatile_ring"));
+    assert_eq!(result["text"], json!("SECRET=x\n"));
+    assert_eq!(result["size"], json!(9));
+}
+
+#[test]
+fn missing_ring_not_created_by_offline_recover() {
+    let repo = tmp_repo(&[("alpha.txt", "a\n")]);
+    init_repo(repo.path());
+    let root_arg = repo_arg(repo.path());
+    let ring_dir = repo.path().join(".sheaf").join("volatile").join("ring");
+
+    // Fixture surgery: remove the ring directory (skeleton-created but
+    // removable in a temp fixture). Offline recover must peek statically —
+    // never recreate the ring — and report the path as not retained.
+    std::fs::remove_dir_all(&ring_dir).expect("remove ring fixture");
+
+    let before = sheaf_inventory(repo.path());
+    let output = run_sheaf(&[&root_arg, "--json", "recover", "--path", "nothing-here.txt"]);
+    assert!(!output.status.success(), "recover must report not_retained");
+    let err: Value = serde_json::from_str(&stderr_str(&output)).expect("structured error");
+    assert_eq!(err["error"]["code"], "not_retained");
+    assert!(
+        !ring_dir.exists(),
+        "offline recover must never create the recovery ring"
+    );
+    let after = sheaf_inventory(repo.path());
+    assert_eq!(before, after, "offline recover must not write anything");
+}
+
+#[test]
+fn offline_doctor_and_recover_surface_preserved_orphan_archives() {
+    let repo = tmp_repo(&[("a.txt", "a\n")]);
+    init_repo(repo.path());
+
+    // Fabricate a crashed attempt's staging directory and preserve it the
+    // way the store itself does (§3.9): the public Staging API with a
+    // RecoveryArtifact — never a hand-rolled manifest.
+    let txn = 4242u64;
+    let staging_dir = repo.path().join(format!(".sheaf-txn-{txn}"));
+    std::fs::create_dir_all(staging_dir.join("0")).expect("slot dir");
+    std::fs::write(staging_dir.join("0").join("payload.bin"), b"payload bytes\n")
+        .expect("slot payload");
+    let staging =
+        sheaf_store::staging::Staging::new(std::sync::Arc::new(sheaf_store::fs::RealFs), repo.path());
+    let artifact = sheaf_store::staging::RecoveryArtifact {
+        txn,
+        dir: staging_dir.clone(),
+        owner: None,
+        entries: vec![staging_dir.join("0")],
+    };
+    let archive_dir = staging.preserve_orphan(&artifact).expect("preserve orphan");
+    assert!(!staging_dir.exists(), "the orphan directory is renamed away");
+
+    // Offline doctor lists the preserved archive with its real manifest.
+    let output = run_sheaf(&[&repo_arg(repo.path()), "--json", "doctor"]);
+    assert!(
+        output.status.success(),
+        "offline doctor failed: {}",
+        stderr_str(&output)
+    );
+    let doctor: Value = serde_json::from_str(&stdout_str(&output)).expect("doctor JSON");
+    let archives = doctor["orphan_archives"]
+        .as_array()
+        .expect("orphan_archives array");
+    let archive = archives
+        .iter()
+        .find(|archive| archive["txn"] == json!(txn))
+        .unwrap_or_else(|| panic!("doctor must list the orphan archive: {doctor}"));
+    assert_eq!(
+        archive["dir"].as_str().expect("archive dir"),
+        archive_dir.display().to_string()
+    );
+    assert_eq!(archive["entries"], json!(["0"]));
+    assert!(archive["archived_at_secs"].as_u64().is_some());
+
+    // Offline recover --txn N returns the archive's artifacts, read-only.
+    let before = sheaf_inventory(repo.path());
+    let output = run_sheaf(&[
+        &repo_arg(repo.path()),
+        "--json",
+        "recover",
+        "--txn",
+        &txn.to_string(),
+    ]);
+    assert!(
+        output.status.success(),
+        "offline recover --txn failed: {}",
+        stderr_str(&output)
+    );
+    let result: Value = serde_json::from_str(&stdout_str(&output)).expect("recover JSON");
+    assert_eq!(result["found"], json!(true));
+    assert_eq!(result["source"], json!("orphan_archive"));
+    let found = result["archives"].as_array().expect("archives array");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0]["dir"], archive["dir"]);
+    let slots = found[0]["artifacts"].as_array().expect("artifacts");
+    assert!(
+        slots
+            .iter()
+            .any(|slot| slot["slot"] == json!("0") && slot["kind"] == json!("dir")),
+        "the slot directory must be walked: {slots:#?}"
+    );
+    let payload = slots
+        .iter()
+        .find(|slot| slot["slot"] == json!("0/payload.bin"))
+        .unwrap_or_else(|| panic!("payload slot missing: {slots:#?}"));
+    assert_eq!(payload["kind"], json!("file"));
+    assert_eq!(payload["text"], json!("payload bytes\n"));
+    assert!(payload["hash"].as_str().is_some());
+    // Never modified: the .sheaf inventory is unchanged after the read.
+    let after = sheaf_inventory(repo.path());
+    assert_eq!(before, after, "recover of an orphan archive must not write");
+}

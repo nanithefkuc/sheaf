@@ -1,0 +1,77 @@
+# Sheaf v2 daemon unit — PROVIDED, NOT ACTIVATED.
+#
+# This file is a deliverable of the tooling worker. It is intentionally not
+# installed, enabled, or started by any script in this tree. Activation is a
+# Phase 1.5 *cutover* decision that may only happen after the two-week dogfood
+# gate has been met and an explicit `install.sh --cutover-after-dogfood` has
+# been run (design §11, §9 Phase 1.5). Do not `systemctl enable` this until
+# then, and never over an installed v1 without that acknowledgement.
+#
+# v2 reuses the `sheafd.service` unit name and the `sheaf` / `sheafd` /
+# `sheaf-mcp` binary names (design §11); the installer replaces them together.
+#
+# "Source binary" support: the binary location is a variable, not a hard-coded
+# path, so a *staged* v2 set (see install.sh --prefix) can be run without
+# touching the installed v1. Set SHEAF_PREFIX (and SHEAF_ROOT) here or via the
+# optional EnvironmentFile / a drop-in.
+
+[Unit]
+Description=Sheaf v2 daemon (staged; does not replace installed v1)
+Documentation=file:../README.md
+# Watcher backend (Tier W) is the default and needs no CAP_SYS_ADMIN (design
+# §4.1). FUSE / Tier F is opt-in and gated by the §10.3 budgets; it is not
+# enabled by this unit.
+
+[Service]
+# --- configurable binary + repo location ("source binary" support) ----------
+# Defaults point at a project-local staged prefix. Override via the EnvironmentFile
+# below or a systemd drop-in (systemctl edit sheafd).
+Environment=SHEAF_PREFIX=%h/.local/share/sheaf-staged
+Environment=SHEAF_ROOT=
+Environment=SHEAF_SUPERVISOR=systemd
+# Optional operator overrides (e.g. /etc/sheaf/sheafd.env). The leading "-"
+# makes a missing file non-fatal.
+EnvironmentFile=-/etc/sheaf/sheafd.env
+
+# SHEAF_ROOT is mandatory: sheaf is per-repository (.sheaf/run/control-v2.sock).
+# Fail loudly rather than run against an empty root.
+ExecStart=/bin/sh -c '\
+  test -n "$SHEAF_ROOT" || { echo "sheafd.service: SHEAF_ROOT must be set (EnvironmentFile or drop-in)" >&2; exit 1; }; \
+  test -x "$SHEAF_PREFIX/bin/current/sheafd" || { echo "sheafd.service: no sheafd at $SHEAF_PREFIX/bin/current/sheafd (stage v2 first)" >&2; exit 1; }; \
+  exec "$SHEAF_PREFIX/bin/current/sheafd" run --root "$SHEAF_ROOT" --backend watcher'
+
+# --- watchdog / supervisor ---------------------------------------------------
+# On daemon death the Tier F mount must be lazy-unmounted so the project drops
+# to Tier W (design §4.2). The primary crash-time mechanism is the watchdog the
+# daemon spawns after a successful mount (`sheafd watchdog --root ROOT --pid
+# PID`). This ExecStopPost is the systemd safety net and uses the dedicated
+# OFFLINE detach `sheafd unmount --root ROOT --lazy` (implemented by the daemon
+# worker): it validates the owned fuse marker and the mount identity via
+# /proc/self/mountinfo, so it only detaches an actual Sheaf-owned FUSE mount and
+# never the normal backing directory, and it is an idempotent no-op (exit 0)
+# when nothing is mounted. systemd owns restart; the independent watchdog
+# still detaches the mount but does not launch a competing daemon.
+# --lazy matches crash-time teardown for a daemon that is already gone.
+ExecStopPost=/bin/sh -c '\
+  test -n "$SHEAF_ROOT" || exit 0; \
+  exec "$SHEAF_PREFIX/bin/current/sheafd" unmount --root "$SHEAF_ROOT" --lazy'
+
+Restart=on-failure
+RestartSec=2
+
+# Tier F needs the setuid fusermount3 helper and the user's mount namespace.
+# NoNewPrivileges blocks that helper; filesystem sandboxing (ProtectSystem,
+# ProtectHome or PrivateTmp) creates a private mount namespace and hides an
+# in-place mount from the user's processes. Do not enable those for Tier F.
+NoNewPrivileges=false
+PrivateTmp=false
+# The watcher backend uses inotify: it runs without capabilities and provides
+# the directory-entry names, close-write events, and rename pairing it needs
+# (design §4.1). Unprivileged fanotify exists on modern Linux but lacks
+# mount/filesystem-wide marks, permission events, and other writers' PIDs; the
+# stronger capabilities require CAP_SYS_ADMIN. fanotify is not used here.
+
+[Install]
+WantedBy=default.target
+# NOTE: installation/activation is a cutover action, deliberately not performed
+# by this deliverable. See README.md "v1 compatibility & cutover".

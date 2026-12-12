@@ -1,0 +1,31 @@
+[package]
+name = "sheafd"
+description = "Sheaf daemon: control server, capture runtime, serialized store commits, and FUSE supervision (design §2, §4, §6)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "sheafd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sheafd"
+path = "src/main.rs"
+
+[dependencies]
+sheaf-core.workspace = true
+sheaf-store.workspace = true
+sheaf-protocol = { path = "../sheaf-protocol" }
+sheaf-capture = { path = "../sheaf-capture" }
+libc = "0.2"
+serde.workspace = true
+serde_json = "1"
+thiserror.workspace = true
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive"] }
+
+[dev-dependencies]
+tempfile.workspace = true

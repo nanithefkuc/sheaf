@@ -1,0 +1,470 @@
+//! Real FUSE integration tests for the Tier F backend.
+//!
+//! Isolated temp mountpoints, RAII cleanup (lazy unmount + holder kill on
+//! drop). Environment availability is probed explicitly: when `/dev/fuse`,
+//! `fusermount3`/`fusermount`, or mount permission is unavailable, every
+//! test prints an explicit SKIP marker and returns — a skip is never
+//! reported as a passed check.
+//!
+//! These tests mount for real and must run on a Linux host with FUSE
+//! (the verification host); they never touch this development tree.
+
+use std::io;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use sheaf_capture::fuse::{EBUSY, FuseVfsBackend, MountHandle, busy_holders, lazy_unmount};
+use sheaf_capture::{CaptureEvent, CaptureOptions, CaptureSink};
+
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+// Linux errno values (tests avoid a libc dev-dependency).
+const EPERM: i32 = 1;
+const EACCES: i32 = 13;
+const ENODEV: i32 = 19;
+const ENOSYS: i32 = 38;
+
+/// Probe the FUSE environment; `Err(reason)` means "unavailable, skip".
+fn fuse_env() -> Result<(), String> {
+    if !Path::new("/dev/fuse").exists() {
+        return Err("/dev/fuse not present (fuse module not loaded?)".to_string());
+    }
+    let mut fusermount_found = false;
+    for bin in ["fusermount3", "fusermount"] {
+        // Spawn probe only: -h exits nonzero but proves the binary exists.
+        if Command::new(bin)
+            .arg("-h")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .is_ok()
+        {
+            fusermount_found = true;
+            break;
+        }
+    }
+    if !fusermount_found {
+        return Err("neither fusermount3 nor fusermount found on PATH".to_string());
+    }
+    Ok(())
+}
+
+/// True when a mount error means "environment cannot provide FUSE here"
+/// (explicit skip) rather than a real defect (loud failure).
+fn is_environment_error(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(EPERM) | Some(EACCES) | Some(ENODEV) | Some(ENOSYS))
+}
+
+/// Isolated mountpoint with RAII cleanup: kills the holder child, lazily
+/// detaches any mount, and removes the directory.
+struct MountFixture {
+    path: PathBuf,
+    holder: Option<Child>,
+}
+
+impl MountFixture {
+    fn new(tag: &str) -> Self {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "sheaf-fuse-mount-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).unwrap_or_else(|e| panic!("fixture dir: {e}"));
+        Self { path, holder: None }
+    }
+
+    fn sub(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+
+    fn mounted(&self) -> bool {
+        path_mounted(&self.path)
+    }
+}
+
+impl Drop for MountFixture {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.holder.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        // Idempotent lazy detach safety net, then clean the directory.
+        let _ = lazy_unmount(&self.path);
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+struct LogSink {
+    log: Arc<Mutex<Vec<CaptureEvent>>>,
+}
+
+impl CaptureSink for LogSink {
+    fn capture(&mut self, event: CaptureEvent) -> io::Result<()> {
+        self.log.lock().unwrap().push(event);
+        Ok(())
+    }
+}
+
+struct MountTest {
+    fixture: MountFixture,
+    log: Arc<Mutex<Vec<CaptureEvent>>>,
+    handle: Option<MountHandle>,
+}
+
+impl MountTest {
+    /// Build a fixture and mount over it. Environment unavailability is
+    /// returned as `Err(reason)` for an explicit skip; every other failure
+    /// panics (a real defect must not look like a skip).
+    fn mount(tag: &str, force: bool) -> Result<Self, String> {
+        if let Err(reason) = fuse_env() {
+            return Err(reason);
+        }
+        let fixture = MountFixture::new(tag);
+        std::fs::write(fixture.sub("a.txt"), b"hello").unwrap();
+        std::fs::create_dir(fixture.sub("dir")).unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let options = test_options();
+        let handle = match FuseVfsBackend::mount(
+            fixture.path.clone(),
+            options,
+            Box::new(LogSink { log: log.clone() }),
+            force,
+        ) {
+            Ok(h) => h,
+            Err(e) if is_environment_error(&e) => {
+                // Environment regressed between probe and mount: explicit
+                // skip (fixture Drop cleans up).
+                return Err(format!("mount unavailable: {e}"));
+            }
+            Err(e) => panic!("mount failed unexpectedly: {e}"),
+        };
+        Ok(Self {
+            fixture,
+            log,
+            handle: Some(handle),
+        })
+    }
+
+    /// Explicit unmount through the owned handle (the frozen lifecycle).
+    fn unmount(&mut self, lazy: bool) -> io::Result<()> {
+        match self.handle.take() {
+            Some(h) => h.unmount(lazy),
+            None => lazy_unmount(&self.fixture.path),
+        }
+    }
+
+    fn events(&self) -> Vec<CaptureEvent> {
+        self.log.lock().unwrap().clone()
+    }
+}
+
+fn test_options() -> CaptureOptions {
+    let mut options = CaptureOptions::default();
+    options.settle_ms = 0;
+    options.max_open_ms = 1000;
+    options
+}
+
+fn skip(reason: &str) {
+    eprintln!("fuse integration test SKIPPED (environment unavailable): {reason}");
+}
+
+fn path_mounted(path: &Path) -> bool {
+    let Ok(info) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+    info.lines().any(|line| {
+        line.split_whitespace()
+            .nth(4)
+            .map(|mp| mp == path.to_string_lossy().as_ref())
+            .unwrap_or(false)
+    })
+}
+
+// ----------------------------------------------------------------------
+
+#[test]
+fn mount_roundtrip_and_surface() {
+    let mut test = match MountTest::mount("roundtrip", false) {
+        Err(reason) => {
+            skip(&reason);
+            return;
+        }
+        Ok(t) => t,
+    };
+    let root = test.fixture.path.clone();
+
+    // Reads/writes/readdir through the visible path.
+    assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"hello");
+    std::fs::write(root.join("a.txt"), b"v2").unwrap();
+    assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"v2");
+    let names: Vec<String> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(names.contains(&"a.txt".to_string()));
+    assert!(names.contains(&"dir".to_string()));
+
+    // Exact errno propagation.
+    let err = std::fs::read(root.join("missing.txt")).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+    // Symlink handling.
+    std::os::unix::fs::symlink("a.txt", root.join("link")).unwrap();
+    assert_eq!(
+        std::fs::read_link(root.join("link")).unwrap(),
+        Path::new("a.txt")
+    );
+
+    // mkdir/rmdir/unlink/rename through the mount.
+    std::fs::create_dir(root.join("dir2")).unwrap();
+    std::fs::remove_dir(root.join("dir2")).unwrap();
+    std::fs::rename(root.join("a.txt"), root.join("b.txt")).unwrap();
+    std::fs::write(root.join("c.txt"), b"x").unwrap();
+    std::fs::remove_file(root.join("c.txt")).unwrap();
+
+    // Exec/mode preservation.
+    let mut perms = std::fs::metadata(root.join("b.txt")).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(root.join("b.txt"), perms).unwrap();
+    let mode = std::fs::metadata(root.join("b.txt")).unwrap().permissions().mode();
+    assert_eq!(mode & 0o7777, 0o755);
+
+    // Daemon materialisation: the test process IS the mounting daemon
+    // (daemon_pid == its pid), so its writes through the visible path are
+    // recognised materialisation (§4.7) and must NOT be re-captured —
+    // otherwise one Store::commit through FUSE would wait on the sink
+    // delivery gate held by a callback awaiting that same Store thread.
+    // Write-through visibility is verified by the read-backs above and
+    // the post-unmount backing check below.
+    // The startup baseline (§4.1 import) legitimately emits one Upsert
+    // per pre-mount file (a.txt "hello") — that is the initial reconcile,
+    // not a materialisation re-capture. The assertion targets the
+    // materialisation writes themselves: the post-mount image (b"v2",
+    // also carried by the chmod capture) must never reappear.
+    assert!(
+        !test
+            .events()
+            .iter()
+            .any(|e| matches!(
+                e,
+                CaptureEvent::Upsert { path, bytes, .. }
+                    if (path == Path::new("a.txt") || path == Path::new("b.txt"))
+                        && bytes.as_slice() == b"v2"
+            )),
+        "daemon materialisation must not be re-captured: {:?}",
+        test.events()
+    );
+
+    // .git passes through safely but stays hard-ignored for capture.
+    std::fs::create_dir(root.join(".git")).unwrap();
+    std::fs::write(root.join(".git/config"), b"[core]\n").unwrap();
+    assert_eq!(std::fs::read(root.join(".git/config")).unwrap(), b"[core]\n");
+    assert!(
+        !test
+            .events()
+            .iter()
+            .any(|e| format!("{e:?}").contains(".git")),
+        ".git emitted capture events"
+    );
+
+    // Eager unmount through the owned handle (no holders present).
+    test.unmount(false).expect("eager unmount");
+    assert!(!test.fixture.mounted());
+    // Unmount delivered the whole outbox (request handlers only queue), so
+    // the negative checks above are final only now.
+    let events = test.events();
+    assert!(
+        !events.iter().any(|e| {
+            format!("{e:?}").contains(".git")
+                || matches!(
+                    e,
+                    CaptureEvent::Upsert { path, bytes, .. }
+                        if (path == Path::new("a.txt") || path == Path::new("b.txt"))
+                            && bytes.as_slice() == b"v2"
+                )
+        }),
+        "materialisation or .git captured after the final delivery: {events:?}"
+    );
+
+    // After unmount the backing tree is visible again and the write-through
+    // landed on the real files.
+    assert_eq!(std::fs::read(root.join("b.txt")).unwrap(), b"v2");
+    std::fs::write(root.join("after.txt"), b"ok").unwrap();
+    assert_eq!(std::fs::read(root.join("after.txt")).unwrap(), b"ok");
+}
+
+#[test]
+fn busy_holders_refuse_and_force_overrides() {
+    if let Err(reason) = fuse_env() {
+        skip(&reason);
+        return;
+    }
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let path = std::env::temp_dir().join(format!(
+        "sheaf-fuse-mount-holders-{}-{n}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(path.join("sub")).unwrap();
+    // Holder process with cwd inside the repo.
+    let mut holder = Command::new("sleep")
+        .arg("60")
+        .current_dir(path.join("sub"))
+        .spawn()
+        .expect("spawn holder");
+
+    // Wait for the holder to become visible to /proc scanning.
+    let mut listed = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Ok(holders) = busy_holders(&path) {
+            if holders.iter().any(|(pid, _)| *pid == holder.id()) {
+                listed = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let holders = busy_holders(&path).expect("busy_holders");
+    assert!(listed, "holder with cwd under root not listed: {holders:?}");
+    assert!(holders.iter().any(|(pid, _)| *pid == holder.id()));
+
+    // Refusal without force: exact EBUSY.
+    let err = FuseVfsBackend::mount(
+        path.clone(),
+        test_options(),
+        Box::new(LogSink {
+            log: Arc::new(Mutex::new(Vec::new())),
+        }),
+        false,
+    )
+    .expect_err("mount must refuse holders");
+    assert_eq!(err.raw_os_error(), Some(EBUSY));
+
+    // Force overrides.
+    let handle = FuseVfsBackend::mount(
+        path.clone(),
+        test_options(),
+        Box::new(LogSink {
+            log: Arc::new(Mutex::new(Vec::new())),
+        }),
+        true,
+    )
+    .expect("forced mount");
+
+    // The pre-mount holder's cwd is on the shadowed backing tree: it never
+    // pins the mount. A process entering the tree THROUGH the mount does,
+    // and an eager unmount refuses while it is present.
+    let mut mount_holder = Command::new("sleep")
+        .arg("60")
+        .current_dir(path.join("sub"))
+        .spawn()
+        .expect("spawn mount holder");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline
+        && !busy_holders(&path)
+            .map(|h| h.iter().any(|(pid, _)| *pid == mount_holder.id()))
+            .unwrap_or(false)
+    {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let holders = busy_holders(&path).expect("busy_holders while mounted");
+    assert!(
+        holders.iter().any(|(pid, _)| *pid == mount_holder.id()),
+        "a cwd inside the mount is a holder: {holders:?}"
+    );
+    assert!(
+        !holders.iter().any(|(pid, _)| *pid == holder.id()),
+        "a cwd on the shadowed backing tree does not hold the mount: {holders:?}"
+    );
+    let err = handle.unmount(false).expect_err("unmount must refuse holders");
+    assert_eq!(err.raw_os_error(), Some(EBUSY));
+
+    // The supervisor path: stateless lazy detach works despite holders.
+    assert!(lazy_unmount(&path).is_ok());
+
+    for child in [&mut holder, &mut mount_holder] {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+#[test]
+fn lazy_unmount_is_idempotent_and_safe() {
+    if let Err(reason) = fuse_env() {
+        skip(&reason);
+        return;
+    }
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let path = std::env::temp_dir().join(format!(
+        "sheaf-fuse-mount-lazy-{}-{n}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&path).unwrap();
+
+    // Never-mounted path: Ok, nothing to do.
+    assert!(lazy_unmount(&path).is_ok());
+
+    // Mount, then lazy-detach through the handle.
+    let handle = FuseVfsBackend::mount(
+        path.clone(),
+        test_options(),
+        Box::new(LogSink {
+            log: Arc::new(Mutex::new(Vec::new())),
+        }),
+        true,
+    )
+    .expect("mount");
+    assert!(handle.unmount(true).is_ok());
+    assert!(!path_mounted(&path));
+
+    // Repeated lazy detach stays Ok (the supervisor may call it more than
+    // once, e.g. after a restart race).
+    assert!(lazy_unmount(&path).is_ok());
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+#[test]
+fn mount_refuses_double_mount() {
+    if let Err(reason) = fuse_env() {
+        skip(&reason);
+        return;
+    }
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let path = std::env::temp_dir().join(format!(
+        "sheaf-fuse-mount-double-{}-{n}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&path).unwrap();
+    let handle = FuseVfsBackend::mount(
+        path.clone(),
+        test_options(),
+        Box::new(LogSink {
+            log: Arc::new(Mutex::new(Vec::new())),
+        }),
+        true,
+    )
+    .expect("first mount");
+
+    // Stacking a second sheaf mount on the same root is refused even with
+    // force (force overrides holders, never this).
+    let err = FuseVfsBackend::mount(
+        path.clone(),
+        test_options(),
+        Box::new(LogSink {
+            log: Arc::new(Mutex::new(Vec::new())),
+        }),
+        true,
+    )
+    .expect_err("double mount must be refused");
+    assert_eq!(err.raw_os_error(), Some(EBUSY));
+
+    assert!(handle.unmount(true).is_ok());
+    let _ = std::fs::remove_dir_all(&path);
+}

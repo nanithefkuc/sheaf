@@ -1,317 +1,337 @@
-//! Path classification: the three-tier answer to "is this change work?"
+//! Content classification at capture (design §3.2, rules 2–5).
 //!
-//! The binary ignore of earlier versions could only answer "drop it" — which
-//! made every new source of temporary files a new pattern to add, and made
-//! every ignored path unrecoverable. Classification splits the question:
-//!
-//! - [`PathClass::Never`] — the store itself and VCS internals. Never
-//!   observed, never recorded, not configurable. The watcher must not see
-//!   its own output.
-//! - [`PathClass::Volatile`] — not work, but not worthless either: editor
-//!   swap/atomic-save temps, build trees, machine-local litter. Observed
-//!   (when their events reach a watched directory) but kept OUT of the
-//!   append-only timeline; the daemon mirrors their latest state into the
-//!   bounded scratch ring so `sheaf recover` can bring them back.
-//! - [`PathClass::Durable`] — ordinary work, captured as history.
-//!
-//! Where the volatile tier's patterns come from, by default: the project's
-//! own ignore rule sources (`.gitignore` files, `.git/info/exclude`, git's
-//! global ignore), because git's answer to "what is not source" is the one
-//! the ecosystem already maintains — plus a small config-side list for the
-//! litter git does not know about. A `durable` override can rescue a path
-//! a volatile pattern matched; nothing can rescue a `Never` path.
+//! Rule 1 (path class: ignored/volatile paths) is a capture-side concern and
+//! lives outside this module. These rules decide the [`ContentKind`] of a path
+//! that is tracked.
 
-use std::path::{Path, PathBuf};
+use serde::{Deserialize, Serialize};
 
-use crate::config::ProjectConfig;
-use crate::ignore::{append_rule_file, gitignore_patterns, ExcludesRel, IgnoreSet};
+use crate::dirop::RelPath;
+use crate::sheet::ContentKind;
 
-/// What the watcher may do with a path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PathClass {
-    /// Never observed: the store's own directory and VCS internals.
-    Never,
-    /// Observed but excluded from the timeline; ring-buffered for recovery.
-    Volatile,
-    /// Ordinary work: captured into the append-only timeline.
-    Durable,
+/// A small glob: `*` matches any run without `/`, `?` matches one character
+/// without `/`, and `**` matches any run including `/`. A pattern with no `/`
+/// matches only the basename (§3.2 explicit patterns are file-name oriented).
+///
+/// Matching is case-sensitive; filesystem-specific case folding happens during
+/// path normalization at capture, before a [`RelPath`] is built.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub struct Pattern {
+    raw: String,
+    chars: Vec<char>,
+    basename_only: bool,
+    literal: bool,
 }
 
-/// A compiled three-tier classifier for one project root.
-#[derive(Debug, Clone)]
-pub struct Classifier {
-    /// Hard core: `.sheaf` (store dir and worktree link file) and `.git`.
-    never: IgnoreSet,
-    /// Gitignore-derived + config volatile patterns.
-    volatile: IgnoreSet,
-    /// Config `durable` overrides; matched before `volatile`.
-    durable: IgnoreSet,
+impl Pattern {
+    pub fn new(pattern: impl Into<String>) -> Self {
+        let raw = pattern.into();
+        let basename_only = !raw.contains('/');
+        let literal = !raw.contains(['*', '?']);
+        Self {
+            chars: raw.chars().collect(),
+            raw,
+            basename_only,
+            literal,
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.raw
+    }
+
+    /// `true` if `path` matches this pattern under the basename rule.
+    pub fn matches(&self, path: &RelPath) -> bool {
+        let text = if self.basename_only {
+            path.as_str()
+                .rsplit('/')
+                .next()
+                .unwrap_or_else(|| path.as_str())
+        } else {
+            path.as_str()
+        };
+        if self.literal {
+            return text == self.raw;
+        }
+        if self.chars.is_empty() {
+            return text.is_empty();
+        }
+        let text: Vec<char> = text.chars().collect();
+        glob_match(&self.chars, &text)
+    }
 }
 
-impl Classifier {
-    /// Patterns no configuration can override: the store must never observe
-    /// its own output, and `.git` internals are the VCS's own journal.
-    fn never_patterns() -> Vec<String> {
-        vec![
-            ".sheaf".into(),
-            ".sheaf/".into(),
-            ".git".into(),
-            ".git/".into(),
-        ]
+impl From<String> for Pattern {
+    fn from(raw: String) -> Self {
+        Pattern::new(raw)
     }
+}
 
-    /// Build the effective classifier for a project from its config plus
-    /// the repository's own ignore rule sources.
-    ///
-    /// The volatile tier is the union of: `[classify] volatile` (or its
-    /// defaults), the legacy `[ignore] patterns` section (read as volatile —
-    /// an explicit migration, not a second meaning), every `.gitignore`
-    /// under `root` plus `.git/info/exclude` when `[classify] gitignore` is
-    /// on (default), and each file in `extra_rule_files` treated as a
-    /// `.gitignore` at the root. Machine-global rule files stay a
-    /// daemon-level input exactly as before: their content varies per
-    /// machine, and library callers must stay deterministic.
-    pub fn for_project_with(
-        root: &Path,
-        cfg: &ProjectConfig,
-        extra_rule_files: &[PathBuf],
-    ) -> Result<Self, String> {
-        let never = IgnoreSet::from_patterns(&Self::never_patterns())?;
-        let durable = IgnoreSet::from_patterns(&cfg.classify.durable)?;
-
-        let mut volatile: Vec<String> = cfg.classify.volatile.clone();
-        // Legacy `[ignore] patterns` keep their meaning minus the hard core
-        // (which `never` already owns and wins over anyway).
-        volatile.extend(
-            cfg.ignore
-                .patterns
-                .iter()
-                .filter(|p| {
-                    let trimmed = p.trim();
-                    trimmed != ".sheaf"
-                        && trimmed != ".sheaf/"
-                        && trimmed != ".git"
-                        && trimmed != ".git/"
-                })
-                .cloned(),
-        );
-        if cfg.classify.gitignore {
-            volatile.extend(gitignore_patterns(root, &volatile));
-        }
-        for file in extra_rule_files {
-            append_rule_file(file, "", &mut volatile);
-        }
-        let volatile = IgnoreSet::from_patterns(&volatile)?;
-        Ok(Classifier {
-            never,
-            volatile,
-            durable,
-        })
+impl From<&str> for Pattern {
+    fn from(raw: &str) -> Self {
+        Pattern::new(raw)
     }
+}
 
-    /// [`Classifier::for_project_with`] with no machine-global rule files.
-    pub fn for_project(root: &Path, cfg: &ProjectConfig) -> Result<Self, String> {
-        Self::for_project_with(root, cfg, &[])
+impl From<Pattern> for String {
+    fn from(pattern: Pattern) -> Self {
+        pattern.raw
     }
+}
 
-    /// Classify one root-relative path.
-    ///
-    /// Order is the contract: `Never` first (no override rescues the store
-    /// or `.git`), then `durable` overrides (an explicit promotion must beat
-    /// a volatile pattern), then the volatile tier, and everything else is
-    /// durable work.
-    pub fn classify_rel(&self, rel: &Path) -> PathClass {
-        if self.never.is_ignored_rel(rel) {
-            return PathClass::Never;
-        }
-        if self.durable.is_ignored_rel(rel) {
-            return PathClass::Durable;
-        }
-        if self.volatile.is_ignored_rel(rel) {
-            return PathClass::Volatile;
-        }
-        PathClass::Durable
+impl std::fmt::Display for Pattern {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.raw)
     }
+}
 
-    /// Test/degraded constructor: `excluded` patterns become the volatile
-    /// tier on top of the hard `Never` core; everything else is durable.
-    /// This is the drop-in replacement for the old
-    /// `IgnoreSet::from_patterns` call shape.
-    pub fn from_volatile_patterns(excluded: &[String]) -> Result<Self, String> {
-        Ok(Classifier {
-            never: IgnoreSet::from_patterns(&Self::never_patterns())?,
-            volatile: IgnoreSet::from_patterns(excluded)?,
-            durable: IgnoreSet::empty(),
-        })
-    }
+/// Classification rules from `[classify]` (§3.2, §6.2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClassifyRules {
+    /// Stored as `Whole{TextLww}`, excluded from selective undo and hazards.
+    pub lww: Vec<Pattern>,
+    /// Force [`ContentKind::Binary`].
+    pub binary: Vec<Pattern>,
+    /// Force [`ContentKind::Text`] for valid UTF-8. Non-UTF-8 bytes fall back
+    /// to [`ContentKind::Binary`] so the `Text ⇒ UTF-8` invariant (§3.1) holds.
+    pub text: Vec<Pattern>,
+    /// Text larger than this many bytes is stored as `Whole{TextLww}`.
+    pub max_text_bytes: u64,
+}
 
-    /// Classify by the event's probe path (rename destinations, not sources).
-    pub fn classify_event_path(&self, root: &Path, path: &Path) -> PathClass {
-        match path.strip_prefix(root) {
-            Ok(rel) => self.classify_rel(rel),
-            Err(_) => PathClass::Never, // outside the project: not ours to touch
-        }
-    }
-
-    /// A classifier that classifies everything `Durable` (safe fallback for
-    /// unreadable configs: watch everything rather than silently drop work).
-    pub fn all_durable() -> Self {
-        Classifier {
-            never: IgnoreSet::from_patterns(&Self::never_patterns())
-                .expect("never patterns compile"),
-            volatile: IgnoreSet::empty(),
-            durable: IgnoreSet::empty(),
+impl Default for ClassifyRules {
+    fn default() -> Self {
+        Self {
+            lww: [
+                "Cargo.lock",
+                "package-lock.json",
+                "pnpm-lock.yaml",
+                "yarn.lock",
+                "go.sum",
+                "*.min.js",
+                "*.map",
+            ]
+            .into_iter()
+            .map(Pattern::from)
+            .collect(),
+            binary: Vec::new(),
+            text: Vec::new(),
+            max_text_bytes: 2 * 1024 * 1024,
         }
     }
 }
 
-impl ExcludesRel for Classifier {
-    /// Everything the timeline does not model: `Never ∪ Volatile`. This is
-    /// the predicate restore baselines and worktree reconciliation walk
-    /// with — a path only `durable` overrides rescue stays modelable here.
-    fn excludes_rel(&self, rel: &Path) -> bool {
-        self.classify_rel(rel) != PathClass::Durable
+impl ClassifyRules {
+    /// Rules with no patterns and the default size threshold.
+    pub fn empty() -> Self {
+        Self {
+            lww: Vec::new(),
+            binary: Vec::new(),
+            text: Vec::new(),
+            max_text_bytes: 2 * 1024 * 1024,
+        }
     }
+}
+
+/// Classify one tracked path at capture (§3.2 rules 2–5).
+///
+/// Precedence, first match wins:
+/// 1. explicit `lww`, `binary`, then `text` patterns (in that order); a
+///    `text` pattern forces `Text` only for valid UTF-8 (NUL is allowed when
+///    forced) and yields `Binary` for non-UTF-8 bytes, preserving the
+///    `Text ⇒ UTF-8` invariant;
+/// 2. oversize valid text becomes `TextLww`;
+/// 3. valid UTF-8 without NUL is `Text`, anything else is `Binary`.
+///
+/// Symlinks are structural and resolve to [`ContentKind::Symlink`] ahead of
+/// the pattern and content rules: rule 5 is categorical ("stored as
+/// `Whole{Symlink}`"), and a symlink's target bytes must never enter the Fugue
+/// tree or be materialized as a regular file.
+pub fn classify(
+    path: &RelPath,
+    bytes: &[u8],
+    is_symlink: bool,
+    rules: &ClassifyRules,
+) -> ContentKind {
+    if is_symlink {
+        return ContentKind::Symlink;
+    }
+    if rules.lww.iter().any(|pattern| pattern.matches(path)) {
+        return ContentKind::TextLww;
+    }
+    if rules.binary.iter().any(|pattern| pattern.matches(path)) {
+        return ContentKind::Binary;
+    }
+    if rules.text.iter().any(|pattern| pattern.matches(path)) {
+        return if std::str::from_utf8(bytes).is_ok() {
+            ContentKind::Text
+        } else {
+            ContentKind::Binary
+        };
+    }
+
+    let is_utf8_text = std::str::from_utf8(bytes).is_ok() && !bytes.contains(&0);
+    if !is_utf8_text {
+        return ContentKind::Binary;
+    }
+    if bytes.len() as u64 > rules.max_text_bytes {
+        return ContentKind::TextLww;
+    }
+    ContentKind::Text
+}
+
+/// Glob match over Unicode scalar values. `*` never crosses `/`; `**` may.
+/// `**/` also matches zero directory segments (so `src/**/*.rs` matches
+/// `src/a.rs` as well as `src/x/a.rs`).
+fn glob_match(pattern: &[char], text: &[char]) -> bool {
+    let n = pattern.len();
+    let m = text.len();
+    let width = m + 1;
+    let mut dp = vec![false; (n + 1) * width];
+    dp[n * width + m] = true;
+
+    for i in (0..n).rev() {
+        for j in (0..=m).rev() {
+            let matched = match pattern[i] {
+                '*' if i + 1 < n && pattern[i + 1] == '*' => {
+                    let after = i + 2;
+                    // `**` consumes zero characters. `**/` additionally matches
+                    // zero directories by consuming the slash with it.
+                    let mut yes = dp[after * width + j];
+                    if after < n && pattern[after] == '/' {
+                        yes |= dp[(after + 1) * width + j];
+                    }
+                    // Or consume one character and keep `**` active.
+                    if j < m {
+                        yes |= dp[i * width + j + 1];
+                    }
+                    yes
+                }
+                '*' => {
+                    // Zero characters, or one character that is not a `/`.
+                    let mut yes = dp[(i + 1) * width + j];
+                    if j < m && text[j] != '/' {
+                        yes |= dp[i * width + j + 1];
+                    }
+                    yes
+                }
+                '?' => j < m && text[j] != '/' && dp[(i + 1) * width + j + 1],
+                literal => j < m && text[j] == literal && dp[(i + 1) * width + j + 1],
+            };
+            dp[i * width + j] = matched;
+        }
+    }
+    dp[0]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{default_volatile_patterns, ProjectConfig};
-    use std::path::Path;
 
-    fn classifier(root: &Path, cfg: &ProjectConfig) -> Classifier {
-        Classifier::for_project(root, cfg).expect("patterns compile")
-    }
-
-    fn rel(p: &str) -> &Path {
-        Path::new(p)
+    fn p(s: &str) -> RelPath {
+        RelPath::new(s).unwrap()
     }
 
     #[test]
-    fn hard_core_is_never_regardless_of_config() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut cfg = ProjectConfig::default();
-        // Even explicit durable overrides cannot rescue the hard core.
-        cfg.classify.durable = vec![".sheaf/**".into(), "/.git".into()];
-        let c = classifier(tmp.path(), &cfg);
+    fn star_does_not_cross_slash() {
+        let pattern = Pattern::new("src/*.rs");
+        assert!(pattern.matches(&p("src/lib.rs")));
+        assert!(!pattern.matches(&p("src/nested/lib.rs")));
+    }
+
+    #[test]
+    fn starstar_crosses_slash() {
+        let pattern = Pattern::new("src/**/*.rs");
+        assert!(pattern.matches(&p("src/lib.rs")));
+        assert!(pattern.matches(&p("src/a/lib.rs")));
+        assert!(pattern.matches(&p("src/a/b/lib.rs")));
+        assert!(!pattern.matches(&p("other/lib.rs")));
+        assert!(!pattern.matches(&p("src/lib.rs.bak")));
+    }
+
+    #[test]
+    fn question_mark_is_one_char() {
+        let pattern = Pattern::new("a?c");
+        assert!(pattern.matches(&p("abc")));
+        assert!(pattern.matches(&p("aéc")));
+        assert!(!pattern.matches(&p("ac")));
+        assert!(!pattern.matches(&p("a/c")));
+    }
+
+    #[test]
+    fn basename_only_without_slash() {
+        let pattern = Pattern::new("*.min.js");
+        assert!(pattern.matches(&p("a.min.js")));
+        assert!(pattern.matches(&p("deep/dir/a.min.js")));
+        assert!(!pattern.matches(&p("deep/.min.js/x")));
+    }
+
+    #[test]
+    fn literal_contains_dots() {
+        let pattern = Pattern::new("Cargo.lock");
+        assert!(pattern.matches(&p("Cargo.lock")));
+        assert!(pattern.matches(&p("vendor/Cargo.lock")));
+        assert!(!pattern.matches(&p("CargoXlock")));
+        assert!(!pattern.matches(&p("Cargo.lockX")));
+    }
+
+    #[test]
+    fn starstar_matches_everything_including_slash() {
+        let pattern = Pattern::new("**");
+        assert!(pattern.matches(&p("anything/at/all")));
+        assert!(pattern.matches(&p("x")));
+    }
+
+    #[test]
+    fn trailing_star_matches_rest() {
+        let pattern = Pattern::new("gen/**");
+        assert!(pattern.matches(&p("gen/a.rs")));
+        assert!(!pattern.matches(&p("other/a.rs")));
+    }
+
+    #[test]
+    fn patterns_round_trip_through_string() {
+        let pattern = Pattern::new("src/**/*.rs");
+        let raw: String = pattern.clone().into();
+        assert_eq!(raw, "src/**/*.rs");
+        assert_eq!(Pattern::from(raw), pattern);
+        assert_eq!(pattern.to_string(), "src/**/*.rs");
+    }
+
+    #[test]
+    fn default_rules_match_spec() {
+        let rules = ClassifyRules::default();
+        assert_eq!(rules.max_text_bytes, 2_097_152);
+        let names: Vec<&str> = rules.lww.iter().map(Pattern::as_str).collect();
         assert_eq!(
-            c.classify_rel(rel(".sheaf/store/journal/seg-1.op")),
-            PathClass::Never
+            names,
+            [
+                "Cargo.lock",
+                "package-lock.json",
+                "pnpm-lock.yaml",
+                "yarn.lock",
+                "go.sum",
+                "*.min.js",
+                "*.map",
+            ]
         );
-        assert_eq!(c.classify_rel(rel(".git/index")), PathClass::Never);
-        assert_eq!(c.classify_rel(rel("sub/.git/config")), PathClass::Never);
-        // The managed-worktree link file is a FILE named `.sheaf`.
-        assert_eq!(c.classify_rel(rel(".sheaf")), PathClass::Never);
+        assert!(rules.binary.is_empty());
+        assert!(rules.text.is_empty());
+        assert_eq!(ClassifyRules::empty().lww, Vec::<Pattern>::new());
     }
 
     #[test]
-    fn default_volatile_tier_covers_editor_litter_and_heavy_trees() {
-        let tmp = tempfile::tempdir().unwrap();
-        let c = classifier(tmp.path(), &ProjectConfig::default());
-        for p in [
-            "notes.md.swp",
-            "src/deep/module.rs.swo",
-            "draft.txt~",
-            "app.log.bak",
-            "build.sh.tmp",
-            "conflict.rs.orig",
-        ] {
-            assert_eq!(c.classify_rel(rel(p)), PathClass::Volatile, "{p}");
-        }
-        for p in ["node_modules/dep/index.js", "target/debug/deps/x.rlib"] {
-            assert_eq!(c.classify_rel(rel(p)), PathClass::Volatile, "{p}");
-        }
-        for p in ["src/main.rs", "README.md", "deep/nested/notes.md"] {
-            assert_eq!(c.classify_rel(rel(p)), PathClass::Durable, "{p}");
-        }
-    }
-
-    #[test]
-    fn gitignore_rules_become_volatile_and_can_be_disabled() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join(".gitignore"), "*.profraw\n/dist/\n").unwrap();
-        let c = classifier(tmp.path(), &ProjectConfig::default());
+    fn default_lww_matches_basename_anywhere() {
+        let rules = ClassifyRules::default();
         assert_eq!(
-            c.classify_rel(rel("bench/default_123.profraw")),
-            PathClass::Volatile
-        );
-        assert_eq!(c.classify_rel(rel("dist/bundle.js")), PathClass::Volatile);
-
-        let mut off = ProjectConfig::default();
-        off.classify.gitignore = false;
-        let c = classifier(tmp.path(), &off);
-        assert_eq!(
-            c.classify_rel(rel("bench/default_123.profraw")),
-            PathClass::Durable
-        );
-        assert_eq!(c.classify_rel(rel("dist/bundle.js")), PathClass::Durable);
-    }
-
-    #[test]
-    fn legacy_ignore_section_reads_as_volatile() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut cfg = ProjectConfig::default();
-        cfg.ignore.patterns = vec![".omp-home/".into(), ".*.tmpdir/".into()];
-        let c = classifier(tmp.path(), &cfg);
-        assert_eq!(
-            c.classify_rel(rel(".omp-home/state/db")),
-            PathClass::Volatile
+            classify(&p("vendor/Cargo.lock"), b"text", false, &rules),
+            ContentKind::TextLww
         );
         assert_eq!(
-            c.classify_rel(rel(".12345.tmpdir/inner")),
-            PathClass::Volatile
+            classify(&p("dist/app.min.js"), b"text", false, &rules),
+            ContentKind::TextLww
         );
-        // Defaults still apply alongside the legacy list.
-        assert_eq!(c.classify_rel(rel("a.swp")), PathClass::Volatile);
-    }
-
-    #[test]
-    fn durable_override_rescues_a_volatile_path_but_not_never() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join(".gitignore"), "*.log\n").unwrap();
-        let mut cfg = ProjectConfig::default();
-        cfg.classify.durable = vec!["important.log".into()];
-        let c = classifier(tmp.path(), &cfg);
-        assert_eq!(c.classify_rel(rel("important.log")), PathClass::Durable);
-        assert_eq!(c.classify_rel(rel("other.log")), PathClass::Volatile);
-    }
-
-    #[test]
-    fn excludes_rel_is_everything_not_durable() {
-        let tmp = tempfile::tempdir().unwrap();
-        let c = classifier(tmp.path(), &ProjectConfig::default());
-        let e = &c as &dyn ExcludesRel;
-        assert!(e.excludes_rel(rel(".git/HEAD")));
-        assert!(e.excludes_rel(rel("a.swp")));
-        assert!(!e.excludes_rel(rel("src/lib.rs")));
-    }
-
-    #[test]
-    fn explicit_volatile_list_replaces_defaults_like_ignore_patterns_do() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut cfg = ProjectConfig::default();
-        cfg.classify.volatile = vec!["junk/".into()];
-        let c = classifier(tmp.path(), &cfg);
-        assert_eq!(c.classify_rel(rel("junk/x")), PathClass::Volatile);
-        // Defaults are gone: swap litter is durable unless gitignored.
-        assert_eq!(c.classify_rel(rel("a.swp")), PathClass::Durable);
-        assert!(!default_volatile_patterns().is_empty());
-    }
-
-    #[test]
-    fn all_durable_fallback_still_blinds_the_store() {
-        let c = Classifier::all_durable();
-        assert_eq!(c.classify_rel(rel(".sheaf/anything")), PathClass::Never);
-        assert_eq!(c.classify_rel(rel("src/lib.rs")), PathClass::Durable);
-    }
-
-    #[test]
-    fn uncompilable_patterns_fail_with_the_offending_pattern() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut cfg = ProjectConfig::default();
-        cfg.classify.volatile = vec!["[unclosed".into()];
-        let err = Classifier::for_project(tmp.path(), &cfg).unwrap_err();
-        assert!(err.contains("unclosed"), "{err}");
     }
 }

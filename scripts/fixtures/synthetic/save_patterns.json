@@ -1,0 +1,190 @@
+{
+  "$schema_note": "Deterministic SYNTHETIC syscall/op sequences for the Sheaf v2 Phase 1.5/2 trace corpus. These are hand-authored, NOT recordings. Every entry carries synthetic=true. Real strace recordings are written separately under scripts/fixtures/recorded/ only when strace is installed (see scripts/sheaf_e2e/harness.py::StraceRecorder). Design refs point at Sheaf Design.md §4.5 (save-pattern catalog).",
+  "corpus": "sheaf-save-patterns-v2",
+  "synthetic": true,
+  "design_ref": "Sheaf Design.md §4.5, §4.4, §3.7",
+  "patterns": [
+    {
+      "id": "p1_inplace_truncate_write",
+      "name": "In place: open(O_TRUNC) -> write -> close",
+      "design_ref": "§4.5 #1",
+      "synthetic": true,
+      "source": "hand-authored deterministic sequence (not a recording)",
+      "example_tools": ["many editors", "cp onto an existing file"],
+      "setup": [
+        {"op": "write_file", "path": "note.txt", "content": "original\n"}
+      ],
+      "ops": [
+        {"op": "truncate_write", "path": "note.txt", "content": "rewritten in place\n"}
+      ],
+      "expected": [
+        {"kind": "Upsert", "path": "note.txt"}
+      ],
+      "note": "One Sheet at last release; the truncate-then-write state is never captured (§4.4)."
+    },
+    {
+      "id": "p2_temp_rename",
+      "name": "Temp + rename(tmp, dst)",
+      "design_ref": "§4.5 #2",
+      "synthetic": true,
+      "source": "hand-authored deterministic sequence (not a recording)",
+      "example_tools": ["atomic-save editors", "formatters", "sed -i"],
+      "setup": [
+        {"op": "write_file", "path": "dst.txt", "content": "before\n"}
+      ],
+      "ops": [
+        {"op": "temp_rename", "path": "dst.txt", "tmp": ".dst.txt.tmp", "content": "after via temp\n"}
+      ],
+      "expected": [
+        {"kind": "Upsert", "path": "dst.txt"}
+      ],
+      "note": "Keep dst FileId; temp never gets a FileId; diff temp bytes against dst projection."
+    },
+    {
+      "id": "p3_backup_rename",
+      "name": "Backup-by-rename: rename(dst, dst~), then create dst",
+      "design_ref": "§4.5 #3",
+      "synthetic": true,
+      "source": "hand-authored deterministic sequence (not a recording)",
+      "example_tools": ["vim (backupcopy=no)"],
+      "setup": [
+        {"op": "write_file", "path": "file.txt", "content": "v1\n"}
+      ],
+      "ops": [
+        {"op": "backup_rename", "path": "file.txt", "backup": "file.txt~", "content": "v2\n"},
+        {"op": "unlink", "path": "file.txt~"}
+      ],
+      "expected": [
+        {"kind": "Upsert", "path": "file.txt"}
+      ],
+      "note": "Path-reuse rule keeps file.txt's FileId; file.txt~ is litter (built-in *~ pattern, §4.3), removed after the write as vim's default writebackup does (a backup that outlives litter_grace_ms is tracked by design)."
+    },
+    {
+      "id": "p4_probe_file",
+      "name": "Probe file create/unlink",
+      "design_ref": "§4.5 #4",
+      "synthetic": true,
+      "source": "hand-authored deterministic sequence (not a recording)",
+      "example_tools": ["vim 4913"],
+      "setup": [],
+      "ops": [
+        {"op": "probe", "path": "4913"}
+      ],
+      "expected": [],
+      "note": "Litter; never tracked. '4913' is a built-in editor litter pattern (§4.3)."
+    },
+    {
+      "id": "p5_lock_autosave",
+      "name": "Lock and autosave side files",
+      "design_ref": "§4.5 #5",
+      "synthetic": true,
+      "source": "hand-authored deterministic sequence (not a recording)",
+      "example_tools": ["emacs"],
+      "setup": [
+        {"op": "write_file", "path": "buffer.txt", "content": "body\n"}
+      ],
+      "ops": [
+        {"op": "lock_file", "path": ".#buffer.txt"},
+        {"op": "autosave", "path": "#buffer.txt#", "content": "auto\n"},
+        {"op": "truncate_write", "path": "buffer.txt", "content": "saved\n"},
+        {"op": "unlink", "path": "#buffer.txt#"},
+        {"op": "unlink", "path": ".#buffer.txt"}
+      ],
+      "expected": [
+        {"kind": "Upsert", "path": "buffer.txt"}
+      ],
+      "note": "Litter; never tracked: '.#*' and '#*#' are built-in litter patterns (§4.3), and emacs removes both on save, within litter_grace_ms."
+    },
+    {
+      "id": "p6_delete_recreate",
+      "name": "Unlink + create of the same path",
+      "design_ref": "§4.5 #6",
+      "synthetic": true,
+      "source": "hand-authored deterministic sequence (not a recording)",
+      "example_tools": ["git checkout", "generators"],
+      "setup": [
+        {"op": "write_file", "path": "gen.txt", "content": "old\n"}
+      ],
+      "ops": [
+        {"op": "delete_recreate", "path": "gen.txt", "content": "new\n"}
+      ],
+      "expected": [
+        {"kind": "Upsert", "path": "gen.txt"}
+      ],
+      "note": "Path-reuse rule; OpGroup candidate."
+    },
+    {
+      "id": "p7_rename_new",
+      "name": "Rename to a new path",
+      "design_ref": "§4.5 #7",
+      "synthetic": true,
+      "source": "hand-authored deterministic sequence (not a recording)",
+      "example_tools": ["mv", "IDE refactors"],
+      "setup": [
+        {"op": "write_file", "path": "a.txt", "content": "content-a\n"}
+      ],
+      "ops": [
+        {"op": "rename_new", "from": "a.txt", "to": "b.txt"}
+      ],
+      "expected": [
+        {"kind": "Rename", "from": "a.txt", "to": "b.txt"}
+      ],
+      "note": "Move DirOp, FileId kept."
+    },
+    {
+      "id": "p8_rename_overwrite",
+      "name": "Rename onto a tracked dst from a long-lived tracked src",
+      "design_ref": "§4.5 #8",
+      "synthetic": true,
+      "source": "hand-authored deterministic sequence (not a recording)",
+      "example_tools": ["mv a b over an existing b"],
+      "setup": [
+        {"op": "write_file", "path": "src.txt", "content": "src-content\n"},
+        {"op": "write_file", "path": "dst.txt", "content": "dst-content\n"}
+      ],
+      "ops": [
+        {"op": "rename_overwrite", "from": "src.txt", "to": "dst.txt"}
+      ],
+      "expected": [
+        {"kind": "Upsert", "path": "dst.txt"}
+      ],
+      "note": "Overwrite precedence (§3.7): keep dst FileId, record content/kind/mode changes there and Unlink src in one transaction."
+    },
+    {
+      "id": "p9_long_lived_writer",
+      "name": "Long-lived writer / MAP_SHARED",
+      "design_ref": "§4.5 #9",
+      "synthetic": true,
+      "source": "hand-authored deterministic sequence (not a recording)",
+      "example_tools": ["logs", "SQLite"],
+      "setup": [],
+      "ops": [
+        {"op": "long_lived_open", "path": "log.txt", "content": "streamed\n", "hold_s": 0.2, "mmap": true}
+      ],
+      "expected": [
+        {"kind": "Upsert", "path": "log.txt"}
+      ],
+      "note": "Periodic capture (max_open_ms) or classify as volatile/lww; inotify cannot see mmap changes (§4.1), so reconcile_interval_s matters."
+    },
+    {
+      "id": "symlink_exec_bit",
+      "name": "Symlink creation and executable-bit change",
+      "design_ref": "§4.5 (CaptureEvent.is_symlink/mode), §3.2",
+      "synthetic": true,
+      "source": "hand-authored deterministic sequence (not a recording)",
+      "example_tools": ["ln -s", "chmod +x", "package managers"],
+      "setup": [
+        {"op": "write_file", "path": "target.sh", "content": "#!/bin/sh\necho hi\n"}
+      ],
+      "ops": [
+        {"op": "symlink", "target": "target.sh", "linkpath": "link.sh"},
+        {"op": "chmod", "path": "target.sh", "mode": "0755"}
+      ],
+      "expected": [
+        {"kind": "Upsert", "path": "link.sh", "is_symlink": true},
+        {"kind": "Upsert", "path": "target.sh", "mode": "0755"}
+      ],
+      "note": "Symlink kind and mode bits are part of the captured image (CaptureEvent.is_symlink/mode)."
+    }
+  ]
+}

@@ -1,0 +1,400 @@
+//! Offline read-only serving for `status`, `log`, `diff`, `doctor`, and
+//! `recover`.
+//!
+//! When the daemon is unreachable (connection-class failures only — a
+//! version-mismatched or malformed responder is never fallen back on), the
+//! read-only commands serve from [`Store::open_read_only`]: the safe read-only
+//! facade that never repairs, truncates, recovers, reconciles, materializes,
+//! creates files or actors, or holds a writer. The mutable [`Store::open`] is
+//! never used here, and no daemon is ever spawned for a read.
+//!
+//! Result shapes mirror the daemon's reports exactly (same field names and
+//! value semantics as `sheafd/src/methods.rs`), so consumers see one schema;
+//! daemon-only fields (`capture`, `daemon`, `mount`, `holders`, `next_lsn`)
+//! are omitted rather than invented. Hashing and root rendering are shared
+//! with the daemon (`sheafd::error::{bytes_hash, root_json}`) and the JSON
+//! view serializers themselves (`sheafd::views`).
+
+use std::path::Path;
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use sheaf_capture::ring::RecoveryRing;
+use sheaf_core::content::{Resolved, resolve};
+use sheaf_core::dirop::RelPath;
+use sheaf_core::ids::{FileId, Lsn};
+use sheaf_core::sheet::SheetFlags;
+use sheaf_store::fs::RealFs;
+use sheaf_store::store::{ReadOnlyStore, Store};
+use sheafd::views;
+
+use crate::error::CliError;
+
+/// Bounded report limits, mirroring the daemon's report bounds.
+const DEFAULT_LOG_LIMIT: usize = 200;
+const MAX_LOG_LIMIT: usize = 10_000;
+const MAX_DIFF_FILES: usize = 2_000;
+const MAX_DIFF_TEXT_BYTES: i64 = 4 * 1024 * 1024;
+
+/// Serve one read-only method from the store's read-only facade.
+pub fn serve(root: &Path, method: &str, params: &Value) -> Result<Value, CliError> {
+    let store = Store::open_read_only(Arc::new(RealFs), root.to_path_buf()).map_err(|err| {
+        CliError::new("store", format!("read-only store open failed: {err}"))
+    })?;
+    match method {
+        "status" => status(&store, root),
+        "log" => log(&store, root, params),
+        "diff" => diff(&store, root, params),
+        "doctor" => Ok(doctor(&store, root)),
+        "recover" => recover(&store, root, params),
+        other => Err(CliError::new(
+            "internal",
+            format!("offline serving does not handle `{other}`"),
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// status
+// ---------------------------------------------------------------------------
+
+fn status(store: &ReadOnlyStore, root: &Path) -> Result<Value, CliError> {
+    let timeline = store.timeline();
+    // A read-only path-state failure is reported, never faked as empty.
+    let watching = timeline
+        .path_state(0)
+        .map_err(|err| CliError::new("store", format!("path state unavailable: {err}")))?
+        .len();
+    let chapters = timeline.chapters().len();
+    let conflicts = timeline
+        .open_conflicts(0)
+        .map_err(|err| CliError::new("store", format!("open conflicts unavailable: {err}")))?
+        .len();
+    Ok(json!({
+        "root": sheafd::error::root_json(root),
+        "backend": "offline",
+        "enrolled": true,
+        "watching": watching,
+        "last_lsn": timeline.last_lsn(),
+        "chapters": chapters,
+        "branches": timeline.branches().len(),
+        "open_conflicts": conflicts,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// log
+// ---------------------------------------------------------------------------
+
+fn log(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, CliError> {
+    let limit = match params.get("limit") {
+        None => DEFAULT_LOG_LIMIT,
+        Some(value) => {
+            let limit = value
+                .as_u64()
+                .ok_or_else(|| CliError::new("invalid_params", "log limit must be a non-negative integer"))?;
+            limit.min(MAX_LOG_LIMIT as u64) as usize
+        }
+    };
+    let filter = match params.get("path").and_then(Value::as_str) {
+        None => None,
+        Some(path) => Some(
+            RelPath::new(path)
+                .map_err(|err| CliError::new("invalid_params", format!("invalid log path: {err}")))?,
+        ),
+    };
+    let timeline = store.timeline();
+    let paths = timeline
+        .path_state(0)
+        .map_err(|err| CliError::new("store", format!("path state unavailable: {err}")))?;
+    let actors = timeline.actors();
+    let mut entries: Vec<Value> = Vec::new();
+    for file in timeline.file_ids() {
+        let path = paths.path_of(file).map(|path| path.as_str().to_owned());
+        let Some(dag) = timeline.file_dag(file) else {
+            continue;
+        };
+        for sheet in dag.iter() {
+            entries.push(json!({
+                "lsn": sheet.id,
+                "kind": "sheet",
+                "file_id": file,
+                "path": path,
+                "actor": actors.name(sheet.actor),
+                "op_group": timeline.op_group_of(sheet.id).or(sheet.op_group),
+                "flags": {
+                    "stale_write": sheet.flags.contains(SheetFlags::STALE_WRITE),
+                    "conflict": sheet.flags.contains(SheetFlags::CONFLICT),
+                },
+                "content_kind": views::content_kind_name(&sheet.payload),
+                "size": views::sheet_size(sheet),
+            }));
+        }
+    }
+    for op in timeline.dir_log().ops() {
+        entries.push(json!({
+            "lsn": op.id,
+            "kind": "dirop",
+            "file_id": op.file_id,
+            "path": views::dirop_path(op),
+            "op": views::dirop_kind_name(op),
+        }));
+    }
+    for chapter in timeline.chapters() {
+        entries.push(json!({
+            "lsn": chapter.lsn,
+            "kind": "chapter",
+            "id": chapter.id,
+            "view": chapter.view_id,
+            "label": chapter.label,
+            "scope": views::scope_json(&chapter.scope, actors),
+            "pinned": chapter.pinned,
+        }));
+    }
+    for (name, branch) in timeline.branches() {
+        entries.push(json!({
+            "lsn": branch.at,
+            "kind": "branch",
+            "name": name,
+            "view": branch.view,
+            "files": branch.masks.len(),
+        }));
+    }
+    // Newest first.
+    entries.sort_by_key(|entry| entry["lsn"].as_u64().unwrap_or(0));
+    entries.reverse();
+    if let Some(filter) = &filter {
+        let prefix = filter.as_str();
+        entries.retain(|entry| {
+            entry["path"]
+                .as_str()
+                .is_some_and(|path| path == prefix || path.starts_with(&format!("{prefix}/")))
+        });
+    }
+    let total = entries.len();
+    entries.truncate(limit);
+    Ok(json!({
+        "root": sheafd::error::root_json(root),
+        "entries": entries,
+        "total": total,
+        "truncated": total > entries.len(),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// diff
+// ---------------------------------------------------------------------------
+
+fn diff(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, CliError> {
+    let to = match params.get("to") {
+        None => store.timeline().last_lsn(),
+        Some(value) => value
+            .as_u64()
+            .ok_or_else(|| CliError::new("invalid_params", "diff `to` must be a non-negative integer"))?,
+    };
+    let from = match params.get("from") {
+        None => 0,
+        Some(value) => value
+            .as_u64()
+            .ok_or_else(|| CliError::new("invalid_params", "diff `from` must be a non-negative integer"))?,
+    };
+    if from > to {
+        return Err(CliError::with_data(
+            "invalid_params",
+            "diff from must not exceed to",
+            json!({"from": from, "to": to}),
+        ));
+    }
+    let filter = match params.get("path").and_then(Value::as_str) {
+        None => None,
+        Some(path) => Some(
+            RelPath::new(path)
+                .map_err(|err| CliError::new("invalid_params", format!("invalid diff path: {err}")))?,
+        ),
+    };
+    let timeline = store.timeline();
+    let paths = timeline
+        .path_state(0)
+        .map_err(|err| CliError::new("store", format!("path state unavailable: {err}")))?;
+    let mut files = Vec::new();
+    let mut text_budget = MAX_DIFF_TEXT_BYTES;
+    let mut truncated = false;
+    for file in timeline.file_ids() {
+        if files.len() >= MAX_DIFF_FILES {
+            truncated = true;
+            break;
+        }
+        let before = project_at(store, file, from)?;
+        let after = project_at(store, file, to)?;
+        if before.is_none() && after.is_none() {
+            continue;
+        }
+        if let Some(filter) = &filter {
+            let under = paths.path_of(file).is_some_and(|path| path.starts_with(filter));
+            if !under {
+                continue;
+            }
+        }
+        files.push(json!({
+            "path": paths.path_of(file).map(|path| json!(path.as_str())).unwrap_or(Value::Null),
+            "file_id": file,
+            "changed": before != after,
+            "before": views::image_json(before.as_ref(), &mut text_budget),
+            "after": views::image_json(after.as_ref(), &mut text_budget),
+        }));
+    }
+    Ok(json!({
+        "root": sheafd::error::root_json(root),
+        "from": from,
+        "to": to,
+        "files": files,
+        "truncated": truncated,
+    }))
+}
+
+/// The projection of `file` at `lsn` (empty mask -> absent), exactly as the
+/// daemon's diff reports it.
+fn project_at(
+    store: &ReadOnlyStore,
+    file: FileId,
+    lsn: Lsn,
+) -> Result<Option<Resolved>, CliError> {
+    let timeline = store.timeline();
+    let mask = timeline
+        .mask_at(0, file, lsn)
+        .map_err(|err| CliError::new("store", format!("mask history unavailable: {err}")))?;
+    if mask.is_empty() {
+        return Ok(None);
+    }
+    let (Some(dag), Some(tree)) = (timeline.file_dag(file), timeline.file_tree(file)) else {
+        return Ok(None);
+    };
+    let resolved = resolve(dag, tree, &mask, store.blobs())
+        .map_err(|err| CliError::new("store", format!("projection failed: {err}")))?;
+    Ok(Some(resolved))
+}
+
+// ---------------------------------------------------------------------------
+// doctor
+// ---------------------------------------------------------------------------
+
+fn doctor(store: &ReadOnlyStore, root: &Path) -> Value {
+    let report = store.doctor();
+    // The preserved orphan staging archives (§3.9): a failed scan is never
+    // hidden — an error problem entry and clean false.
+    let (orphans, orphan_error) = match store.orphan_archives() {
+        Ok(orphans) => (orphans, None),
+        Err(err) => (Vec::new(), Some(err)),
+    };
+    let mut value = views::doctor_json(root, &report, &orphans);
+    if let Some(err) = orphan_error {
+        value["clean"] = json!(false);
+        value["problems"]
+            .as_array_mut()
+            .expect("problems is always an array")
+            .push(views::orphan_archives_problem(&err));
+    }
+    value
+}
+
+// ---------------------------------------------------------------------------
+// recover (read/export only; never overwrites worktree files)
+// ---------------------------------------------------------------------------
+
+fn recover(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, CliError> {
+    let path = params.get("path").and_then(Value::as_str);
+    let txn = match params.get("txn") {
+        None => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .ok_or_else(|| CliError::new("invalid_params", "recover `txn` must be a non-negative integer"))?,
+        ),
+    };
+    match (path, txn) {
+        (Some(path), _) => recover_ring(root, path),
+        (None, Some(txn)) => recover_txn(store, root, txn),
+        (None, None) => Err(CliError::new(
+            "invalid_params",
+            "recover requires a path or a txn",
+        )),
+    }
+}
+
+fn recover_ring(root: &Path, path: &str) -> Result<Value, CliError> {
+    let rel = RelPath::new(path)
+        .map_err(|err| CliError::new("invalid_params", format!("invalid recover path: {err}")))?;
+    // The ring lives at .sheaf/volatile/ring (host-moved location).
+    // Static peek: read-only — never creates the ring, rebuilds the index,
+    // evicts, or touches last-access metadata. Absent rings and absent
+    // entries stay absent; .env data is unchanged inventory.
+    let ring_dir = root.join(".sheaf").join("volatile").join("ring");
+    match RecoveryRing::peek(&ring_dir, Path::new(rel.as_str()))
+        .map_err(|err| CliError::new("io", format!("recovery ring read failed: {err}")))?
+    {
+        Some(bytes) => Ok(json!({
+            "root": sheafd::error::root_json(root),
+            "path": path,
+            "source": "volatile_ring",
+            "size": bytes.len(),
+            "hash": sheafd::error::bytes_hash(&bytes),
+            "text": views::inline_text(&bytes),
+        })),
+        None => Err(CliError::new(
+            "not_retained",
+            format!("{path} is not retained by the recovery ring"),
+        )),
+    }
+}
+
+fn recover_txn(store: &ReadOnlyStore, root: &Path, txn: u64) -> Result<Value, CliError> {
+    let staging = root.join(format!(".sheaf-txn-{txn}"));
+    if staging.exists() {
+        let mut artifacts = Vec::new();
+        let mut truncated = false;
+        views::walk_staging(&staging, Path::new(""), 0, &mut artifacts, &mut truncated);
+        return Ok(json!({
+            "root": sheafd::error::root_json(root),
+            "txn": txn,
+            "found": true,
+            "source": "staging",
+            "artifacts": artifacts,
+            "truncated": truncated,
+        }));
+    }
+    // No live staging for this txn: the bytes may live in a preserved
+    // orphan archive (§3.9). Read-only — never modified.
+    let archives = store
+        .orphan_archives()
+        .map_err(|err| CliError::new("store", format!("orphan archive scan failed: {err}")))?;
+    let mut found = Vec::new();
+    for archive in &archives {
+        if archive.manifest.txn != txn {
+            continue;
+        }
+        let mut artifacts = Vec::new();
+        let mut truncated = false;
+        views::walk_staging(&archive.dir, Path::new(""), 0, &mut artifacts, &mut truncated);
+        found.push(json!({
+            "dir": archive.dir.display().to_string(),
+            "artifacts": artifacts,
+            "truncated": truncated,
+        }));
+    }
+    if found.is_empty() {
+        return Ok(json!({
+            "root": sheafd::error::root_json(root),
+            "txn": txn,
+            "found": false,
+            "artifacts": [],
+            "note": "no staging artifacts for this transaction",
+        }));
+    }
+    Ok(json!({
+        "root": sheafd::error::root_json(root),
+        "txn": txn,
+        "found": true,
+        "source": "orphan_archive",
+        "archives": found,
+    }))
+}
