@@ -1,0 +1,896 @@
+//! Time-travel full-text search (`sheaf grep`, design §5.3).
+//!
+//! Architecture:
+//! * Derived, WAL-rebuildable line-delta trigram index backed by Roaring
+//!   Bitmaps (`live` per View, `ever` across all historical live projections,
+//!   and `inserted` per Sheet).
+//! * Persisted optionally at `.sheaf/derived/index/trigrams.idx`, keyed by
+//!   `(generation_id, indexed_lsn)` so it is safely invalidated on generation
+//!   switches (repair/purge) and incrementally updated or scanned on lag.
+//! * Phase 1 (recall): extracts required intra-line case-folded trigrams from
+//!   the regex AST (or literal string) and intersects Roaring bitmaps to get
+//!   candidate FileIds. Lagging/dirty files or trigram-free queries fall back
+//!   to scanning, guaranteeing zero false negatives.
+//! * Phase 2 (exact verification): projects candidate files, runs `regex`,
+//!   excludes conflict-Sheet lines unless `--include-conflicts`, and annotates
+//!   matches as `[LIVE]`, `[UNDONE · ch:"…" · s_<id>]`,
+//!   `[OVERWRITTEN · deleted by s_<id>]`, or `[VIEW: <v> · s_<id>]`.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::Path;
+
+use regex::RegexBuilder;
+use regex_syntax::hir::{Hir, HirKind, Literal};
+use roaring::RoaringBitmap;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sheaf_core::blob::{BlobHash, BlobSource, hash_bytes};
+use sheaf_core::content::resolve;
+use sheaf_core::dirop::RelPath;
+use sheaf_core::ids::{FileId, Lsn, SheetId, ViewId};
+use sheaf_core::mask::Mask;
+use sheaf_core::sheet::{ContentKind, PosOp, SheetFlags, SheetPayload};
+use sheaf_core::timeline::Timeline;
+use sheaf_store::wal::WalRecord;
+
+use crate::error::root_json;
+use crate::refs;
+
+/// Default maximum grep matches returned per query.
+pub const DEFAULT_GREP_LIMIT: usize = 200;
+/// Hard ceiling on grep matches returned per query.
+pub const MAX_GREP_LIMIT: usize = 5_000;
+
+/// Query options for `sheaf grep`.
+#[derive(Clone, Debug, Default)]
+pub struct GrepQuery {
+    pub pattern: String,
+    pub fixed_strings: bool,
+    pub ignore_case: bool,
+    pub undone: bool,
+    pub history: bool,
+    pub chapter: Option<String>,
+    pub actor: Option<String>,
+    pub all_views: bool,
+    pub include_conflicts: bool,
+    pub since: Option<Value>,
+    pub path: Option<String>,
+    pub limit: Option<usize>,
+}
+
+/// One annotated grep match.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrepMatch {
+    pub file_id: FileId,
+    pub path: Option<String>,
+    pub line: usize,
+    pub column: usize,
+    pub text: String,
+    pub status: String,
+    pub annotation: String,
+    pub view: ViewId,
+    pub sheet: Option<SheetId>,
+    pub chapter: Option<String>,
+    pub actor: Option<String>,
+    pub deleted_by: Option<SheetId>,
+    pub lsn: Option<Lsn>,
+}
+
+/// Persistent / in-memory trigram index (derived state, I4).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TrigramIndex {
+    pub generation_id: u64,
+    pub indexed_lsn: Lsn,
+    /// Per-View live postings: trigram -> FileIds.
+    pub live: BTreeMap<ViewId, BTreeMap<u32, RoaringBitmap>>,
+    /// Per-(View, FileId) set of currently indexed live trigrams for fast delta updates.
+    live_file_trigrams: BTreeMap<(ViewId, FileId), Vec<u32>>,
+    /// Monotonic historical postings: trigram -> FileIds that ever contained it.
+    pub ever: BTreeMap<u32, RoaringBitmap>,
+    /// Inserted-text postings: trigram -> FileIds where any Sheet inserted it.
+    pub inserted: BTreeMap<u32, RoaringBitmap>,
+}
+
+impl TrigramIndex {
+    /// Creates an empty index bound to `generation_id`.
+    pub fn new(generation_id: u64) -> Self {
+        TrigramIndex {
+            generation_id,
+            ..Self::default()
+        }
+    }
+
+    /// Loads a persisted index if it exists, decodes cleanly, and matches `generation_id`.
+    pub fn load(path: &Path, generation_id: u64) -> Option<Self> {
+        let bytes = std::fs::read(path).ok()?;
+        let index: TrigramIndex = postcard::from_bytes(&bytes).ok()?;
+        if index.generation_id != generation_id {
+            return None;
+        }
+        Some(index)
+    }
+
+    /// Persists the index atomically to `.sheaf/derived/index/trigrams.idx`.
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let bytes = postcard::to_allocvec(self)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        let tmp = path.with_extension("idx.tmp");
+        std::fs::write(&tmp, &bytes)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    /// Builds or refreshes the index up to `timeline.last_lsn()`.
+    pub fn sync(&mut self, generation_id: u64, timeline: &Timeline, blobs: &dyn BlobSource) {
+        if self.generation_id != generation_id || self.indexed_lsn > timeline.last_lsn() {
+            *self = TrigramIndex::new(generation_id);
+        }
+        if self.indexed_lsn == timeline.last_lsn() && !self.live.is_empty() {
+            return;
+        }
+
+        let views: Vec<ViewId> = timeline.view_ids().collect();
+        let files: Vec<FileId> = timeline.file_ids().collect();
+
+        // Update live and ever sets for all views and files.
+        for &view in &views {
+            for &file in &files {
+                let Some(dag) = timeline.file_dag(file) else {
+                    continue;
+                };
+                let Some(tree) = timeline.file_tree(file) else {
+                    continue;
+                };
+                // Index inserted-text corpus for sheets newer than indexed_lsn.
+                if view == 0 {
+                    for sheet in dag.iter() {
+                        if sheet.id > self.indexed_lsn {
+                            self.index_sheet_inserted(file, sheet, blobs);
+                        }
+                    }
+                }
+                let mask = timeline.mask(view, file).unwrap_or_default();
+                if mask.is_empty() {
+                    self.update_live_file(view, file, &[]);
+                    continue;
+                }
+                if let Ok(resolved) = resolve(dag, tree, &mask, blobs) {
+                    if matches!(resolved.kind, ContentKind::Text | ContentKind::Symlink) {
+                        let tris = extract_trigrams(&resolved.bytes);
+                        self.update_live_file(view, file, &tris);
+                    } else {
+                        self.update_live_file(view, file, &[]);
+                    }
+                }
+            }
+        }
+        self.indexed_lsn = timeline.last_lsn();
+    }
+
+    fn update_live_file(&mut self, view: ViewId, file: FileId, new_tris: &[u32]) {
+        let fid = file as u32;
+        let view_map = self.live.entry(view).or_default();
+        if let Some(old_tris) = self.live_file_trigrams.get(&(view, file)) {
+            for &tri in old_tris {
+                if let Some(bm) = view_map.get_mut(&tri) {
+                    bm.remove(fid);
+                    if bm.is_empty() {
+                        view_map.remove(&tri);
+                    }
+                }
+            }
+        }
+        for &tri in new_tris {
+            view_map.entry(tri).or_default().insert(fid);
+            self.ever.entry(tri).or_default().insert(fid);
+        }
+        if new_tris.is_empty() {
+            self.live_file_trigrams.remove(&(view, file));
+        } else {
+            self.live_file_trigrams
+                .insert((view, file), new_tris.to_vec());
+        }
+    }
+
+    fn index_sheet_inserted(
+        &mut self,
+        file: FileId,
+        sheet: &sheaf_core::sheet::Sheet,
+        blobs: &dyn BlobSource,
+    ) {
+        let fid = file as u32;
+        match &sheet.payload {
+            SheetPayload::TextOps(ops) => {
+                for op in ops {
+                    if let PosOp::Insert { bytes, .. } = op {
+                        for tri in extract_trigrams(bytes) {
+                            self.inserted.entry(tri).or_default().insert(fid);
+                            self.ever.entry(tri).or_default().insert(fid);
+                        }
+                    }
+                }
+            }
+            SheetPayload::Whole {
+                blob,
+                kind: ContentKind::Text | ContentKind::Symlink,
+                ..
+            } => {
+                if let Ok(bytes) = blobs.blob(blob) {
+                    for tri in extract_trigrams(bytes.as_ref()) {
+                        self.inserted.entry(tri).or_default().insert(fid);
+                        self.ever.entry(tri).or_default().insert(fid);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Phase 1: returns candidate FileIds for `query` (or `None` to scan all).
+    fn candidates(
+        &self,
+        expr: &TrigramExpr,
+        view: ViewId,
+        historical: bool,
+        all_views: bool,
+    ) -> Option<RoaringBitmap> {
+        let eval_posting = |tri: u32| -> RoaringBitmap {
+            let mut bm = RoaringBitmap::new();
+            if historical {
+                if let Some(e) = self.ever.get(&tri) {
+                    bm |= e;
+                }
+                if let Some(ins) = self.inserted.get(&tri) {
+                    bm |= ins;
+                }
+            } else if all_views {
+                for vmap in self.live.values() {
+                    if let Some(b) = vmap.get(&tri) {
+                        bm |= b;
+                    }
+                }
+            } else if let Some(vmap) = self.live.get(&view) {
+                if let Some(b) = vmap.get(&tri) {
+                    bm |= b;
+                }
+            }
+            bm
+        };
+        eval_trigram_expr(expr, &eval_posting)
+    }
+}
+
+/// Runs a full two-phase time-travel grep over `timeline`.
+pub fn execute_grep(
+    root: &Path,
+    timeline: &Timeline,
+    records: &[WalRecord],
+    blobs: &dyn BlobSource,
+    index: &mut TrigramIndex,
+    generation_id: u64,
+    query: &GrepQuery,
+    view_names: &BTreeMap<ViewId, String>,
+) -> Result<Value, String> {
+    if query.pattern.is_empty() {
+        return Err("grep pattern must not be empty".to_owned());
+    }
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_GREP_LIMIT)
+        .min(MAX_GREP_LIMIT);
+
+    // Compile regex (Phase 2) and extract trigram query (Phase 1).
+    let regex_pattern = if query.fixed_strings {
+        regex::escape(&query.pattern)
+    } else {
+        query.pattern.clone()
+    };
+    let re = RegexBuilder::new(&regex_pattern)
+        .case_insensitive(query.ignore_case)
+        .build()
+        .map_err(|err| format!("invalid grep regex: {err}"))?;
+
+    let trigram_expr = if query.fixed_strings {
+        trigram_expr_from_literal(&query.pattern)
+    } else {
+        regex_syntax::Parser::new()
+            .parse(&query.pattern)
+            .ok()
+            .map(|hir| trigram_expr_from_hir(&hir))
+            .unwrap_or(TrigramExpr::Any)
+    };
+
+    let path_filter = match query.path.as_deref() {
+        Some(p) => Some(RelPath::new(p).map_err(|err| format!("invalid grep path: {err}"))?),
+        None => None,
+    };
+
+    let since_lsn: Option<Lsn> = match &query.since {
+        Some(val) => Some(
+            refs::resolve_json_ref(val, timeline, records, refs::now_ns())
+                .map_err(|err| err.to_string())?
+                .lsn,
+        ),
+        None => None,
+    };
+
+    // Chapter filter range, if any.
+    let chapter_span: Option<(Lsn, Lsn, String)> = match query.chapter.as_deref() {
+        Some(label) => {
+            let idx = timeline
+                .chapters()
+                .iter()
+                .rposition(|c| c.label == label)
+                .ok_or_else(|| format!("unknown chapter {label:?}"))?;
+            let ch = &timeline.chapters()[idx];
+            let end = timeline
+                .chapters()
+                .iter()
+                .skip(idx + 1)
+                .find(|next| next.view_id == ch.view_id)
+                .map(|next| next.lsn)
+                .unwrap_or(u64::MAX);
+            Some((ch.lsn, end, ch.label.clone()))
+        }
+        None => None,
+    };
+
+    // Keep index synchronized before Phase 1 recall.
+    let was_lagging = index.indexed_lsn < timeline.last_lsn();
+    index.sync(generation_id, timeline, blobs);
+
+    let search_historical = query.undone
+        || query.history
+        || query.chapter.is_some()
+        || query.actor.is_some()
+        || query.since.is_some();
+
+    let candidate_files: Vec<FileId> = match index.candidates(
+        &trigram_expr,
+        0,
+        search_historical,
+        query.all_views,
+    ) {
+        Some(bm) if !was_lagging => bm.iter().map(u64::from).collect(),
+        _ => timeline.file_ids().collect(),
+    };
+
+    let paths_main = timeline
+        .path_state(0)
+        .map_err(|err| format!("path state unavailable: {err}"))?;
+    let actors = timeline.actors();
+
+    // Build ordered list of historical Lsns per file from WAL records for historical search.
+    let mut file_history_lsns: BTreeMap<FileId, Vec<Lsn>> = BTreeMap::new();
+    if search_historical {
+        for &file in &candidate_files {
+            if let Some(dag) = timeline.file_dag(file) {
+                let mut lsns: Vec<Lsn> = dag.iter().map(|s| s.id).collect();
+                lsns.sort_unstable();
+                file_history_lsns.insert(file, lsns);
+            }
+        }
+    }
+
+    let mut matches: Vec<GrepMatch> = Vec::new();
+    let mut truncated = false;
+    let views_to_search: Vec<ViewId> = if query.all_views {
+        timeline.view_ids().collect()
+    } else {
+        vec![0]
+    };
+
+    for file in candidate_files {
+        if matches.len() >= limit {
+            truncated = true;
+            break;
+        }
+        let Some(dag) = timeline.file_dag(file) else {
+            continue;
+        };
+        let Some(tree) = timeline.file_tree(file) else {
+            continue;
+        };
+        let path_str = paths_main.path_of(file).map(|p| p.as_str().to_owned());
+        if let Some(ref filter) = path_filter {
+            let under = paths_main
+                .path_of(file)
+                .is_some_and(|p| p.starts_with(filter));
+            if !under {
+                continue;
+            }
+        }
+
+        // Collect live matches first (across requested views).
+        let mut live_line_keys: HashSet<(ViewId, usize, String)> = HashSet::new();
+        let mut seen_hashes: HashSet<BlobHash> = HashSet::new();
+
+        for &view in &views_to_search {
+            let raw_mask = timeline.mask(view, file).unwrap_or_default();
+            if raw_mask.is_empty() {
+                continue;
+            }
+            let mask = if query.include_conflicts {
+                raw_mask.clone()
+            } else {
+                filter_out_conflict_sheets(&raw_mask, dag)
+            };
+            if mask.is_empty() {
+                continue;
+            }
+            let Ok(resolved) = resolve(dag, tree, &mask, blobs) else {
+                continue;
+            };
+            if !matches!(resolved.kind, ContentKind::Text | ContentKind::Symlink) {
+                continue;
+            }
+            let Ok(text) = std::str::from_utf8(&resolved.bytes) else {
+                continue;
+            };
+            seen_hashes.insert(hash_bytes(&resolved.bytes));
+
+            if query.undone && view == 0 {
+                // Record live lines so undone search doesn't duplicate live hits.
+                for (line_no, line_str) in text.lines().enumerate() {
+                    if re.is_match(line_str) {
+                        live_line_keys.insert((view, line_no + 1, line_str.to_owned()));
+                    }
+                }
+                continue;
+            }
+
+            let view_paths = if view == 0 {
+                None
+            } else {
+                timeline.path_state(view).ok()
+            };
+            let display_path = view_paths
+                .as_ref()
+                .and_then(|vp| vp.path_of(file).map(|p| p.as_str().to_owned()))
+                .or_else(|| path_str.clone());
+
+            let newest_sheet = mask.max();
+            let sheet_actor = newest_sheet
+                .and_then(|sid| dag.get(sid))
+                .and_then(|s| actors.name(s.actor))
+                .map(str::to_owned);
+
+            // Apply actor / chapter filters if specified.
+            if let Some(ref req_actor) = query.actor {
+                if sheet_actor.as_deref() != Some(req_actor.as_str()) {
+                    continue;
+                }
+            }
+            if let Some((ch_start, ch_end, _)) = &chapter_span {
+                if !newest_sheet.is_some_and(|sid| sid >= *ch_start && sid < *ch_end) {
+                    continue;
+                }
+            }
+            if let Some(min_lsn) = since_lsn {
+                if !newest_sheet.is_some_and(|sid| sid >= min_lsn) {
+                    continue;
+                }
+            }
+
+            let (status, annotation) = if view == 0 {
+                ("live".to_owned(), "[LIVE]".to_owned())
+            } else {
+                let vname = view_names
+                    .get(&view)
+                    .cloned()
+                    .unwrap_or_else(|| format!("view-{view}"));
+                let sid_str = newest_sheet
+                    .map(|s| format!(" · s_{s}"))
+                    .unwrap_or_default();
+                ("view".to_owned(), format!("[VIEW: {vname}{sid_str}]"))
+            };
+
+            for (idx, line_str) in text.lines().enumerate() {
+                if let Some(m) = re.find(line_str) {
+                    let line_no = idx + 1;
+                    live_line_keys.insert((view, line_no, line_str.to_owned()));
+                    matches.push(GrepMatch {
+                        file_id: file,
+                        path: display_path.clone(),
+                        line: line_no,
+                        column: m.start() + 1,
+                        text: line_str.to_owned(),
+                        status: status.clone(),
+                        annotation: annotation.clone(),
+                        view,
+                        sheet: newest_sheet,
+                        chapter: newest_sheet.and_then(|sid| enclosing_chapter(timeline, 0, sid)),
+                        actor: sheet_actor.clone(),
+                        deleted_by: None,
+                        lsn: newest_sheet,
+                    });
+                    if matches.len() >= limit {
+                        truncated = true;
+                        break;
+                    }
+                }
+            }
+            if truncated {
+                break;
+            }
+        }
+
+        if truncated || !search_historical {
+            continue;
+        }
+
+        // Historical / Undone / Overwritten search across retained states & sheets.
+        let live_mask = timeline.mask(0, file).unwrap_or_default();
+        let lsns = file_history_lsns.get(&file).cloned().unwrap_or_default();
+
+        // Check every historical mask at each sheet Lsn (deduplicated by projection hash)
+        // AND every individual sheet whose mask isn't currently live (catches undone sheets!).
+        let mut candidate_masks: Vec<(Lsn, SheetId, Mask)> = Vec::new();
+        for &lsn in &lsns {
+            if let Some(min_lsn) = since_lsn {
+                if lsn < min_lsn {
+                    continue;
+                }
+            }
+            if let Ok(hist_mask) = timeline.mask_at(0, file, lsn) {
+                if !hist_mask.is_empty() {
+                    candidate_masks.push((lsn, lsn, hist_mask));
+                }
+            }
+            // Also include the sheet's own post-edit mask (`parents ∪ {id}`) so
+            // undone or branch-only sheets are always verifiable.
+            if let Some(sheet) = dag.get(lsn) {
+                let mut post_mask = sheet.parents.clone();
+                post_mask.insert(sheet.id);
+                candidate_masks.push((sheet.id, sheet.id, post_mask));
+            }
+        }
+
+        for (at_lsn, sheet_id, raw_mask) in candidate_masks {
+            if matches.len() >= limit {
+                truncated = true;
+                break;
+            }
+            let Some(sheet) = dag.get(sheet_id) else {
+                continue;
+            };
+            if !query.include_conflicts && sheet.flags.contains(SheetFlags::CONFLICT) {
+                continue;
+            }
+            let sheet_actor = actors.name(sheet.actor).map(str::to_owned);
+            if let Some(ref req_actor) = query.actor {
+                if sheet_actor.as_deref() != Some(req_actor.as_str()) {
+                    continue;
+                }
+            }
+            if let Some((ch_start, ch_end, _)) = &chapter_span {
+                if sheet_id < *ch_start || sheet_id >= *ch_end {
+                    continue;
+                }
+            }
+
+            let mask = if query.include_conflicts {
+                raw_mask
+            } else {
+                filter_out_conflict_sheets(&raw_mask, dag)
+            };
+            if mask.is_empty() {
+                continue;
+            }
+            let Ok(resolved) = resolve(dag, tree, &mask, blobs) else {
+                continue;
+            };
+            if !matches!(resolved.kind, ContentKind::Text | ContentKind::Symlink) {
+                continue;
+            }
+            let digest = hash_bytes(&resolved.bytes);
+            if !seen_hashes.insert(digest) {
+                continue;
+            }
+            let Ok(text) = std::str::from_utf8(&resolved.bytes) else {
+                continue;
+            };
+
+            let is_undone = !live_mask.contains(sheet_id);
+            let ch_label = enclosing_chapter(timeline, 0, sheet_id);
+            let deleted_by = if !is_undone {
+                // Present in live mask, so if the matched line is no longer in live
+                // text, a later live sheet overwrote/deleted it.
+                live_mask.iter().filter(|&id| id > sheet_id).next()
+            } else {
+                None
+            };
+
+            for (idx, line_str) in text.lines().enumerate() {
+                let Some(m) = re.find(line_str) else {
+                    continue;
+                };
+                let line_no = idx + 1;
+                if live_line_keys.contains(&(0, line_no, line_str.to_owned())) {
+                    continue;
+                }
+                let (status, annotation) = if is_undone {
+                    let ch_part = ch_label
+                        .as_deref()
+                        .map(|l| format!(" · ch:{l:?}"))
+                        .unwrap_or_default();
+                    (
+                        "undone".to_owned(),
+                        format!("[UNDONE{ch_part} · s_{sheet_id}]"),
+                    )
+                } else {
+                    let del_part = deleted_by
+                        .map(|d| format!(" · deleted by s_{d}"))
+                        .unwrap_or_else(|| format!(" · s_{sheet_id}"));
+                    ("overwritten".to_owned(), format!("[OVERWRITTEN{del_part}]"))
+                };
+                if query.undone && status != "undone" && status != "overwritten" {
+                    continue;
+                }
+                live_line_keys.insert((0, line_no, line_str.to_owned()));
+                matches.push(GrepMatch {
+                    file_id: file,
+                    path: path_str.clone(),
+                    line: line_no,
+                    column: m.start() + 1,
+                    text: line_str.to_owned(),
+                    status,
+                    annotation,
+                    view: 0,
+                    sheet: Some(sheet_id),
+                    chapter: ch_label.clone(),
+                    actor: sheet_actor.clone(),
+                    deleted_by,
+                    lsn: Some(at_lsn),
+                });
+                if matches.len() >= limit {
+                    truncated = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    let match_values: Vec<Value> = matches
+        .iter()
+        .map(|m| {
+            json!({
+                "file_id": m.file_id,
+                "path": m.path,
+                "line": m.line,
+                "column": m.column,
+                "text": m.text,
+                "status": m.status,
+                "annotation": m.annotation,
+                "view": m.view,
+                "sheet": m.sheet,
+                "chapter": m.chapter,
+                "actor": m.actor,
+                "deleted_by": m.deleted_by,
+                "lsn": m.lsn,
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "root": root_json(root),
+        "pattern": query.pattern,
+        "matches": match_values,
+        "count": match_values.len(),
+        "truncated": truncated,
+        "indexed_lsn": index.indexed_lsn,
+    }))
+}
+
+fn filter_out_conflict_sheets(mask: &Mask, dag: &sheaf_core::dag::FileDag) -> Mask {
+    mask.iter()
+        .filter(|&sid| {
+            dag.get(sid)
+                .map(|s| !s.flags.contains(SheetFlags::CONFLICT))
+                .unwrap_or(true)
+        })
+        .collect()
+}
+
+fn enclosing_chapter(timeline: &Timeline, view: ViewId, lsn: Lsn) -> Option<String> {
+    timeline
+        .chapters()
+        .iter()
+        .rev()
+        .find(|ch| ch.view_id == view && ch.lsn <= lsn)
+        .map(|ch| ch.label.clone())
+}
+
+// ---------------------------------------------------------------------------
+// Trigram extraction & Phase-1 regex AST planner
+// ---------------------------------------------------------------------------
+
+/// Extracts deduplicated case-folded intra-line trigrams from `bytes`.
+/// Trigrams never span `\n`.
+pub fn extract_trigrams(bytes: &[u8]) -> Vec<u32> {
+    let mut set = BTreeSet::new();
+    match std::str::from_utf8(bytes) {
+        Ok(text) => {
+            for line in text.split('\n') {
+                let folded = line.to_lowercase();
+                let b = folded.as_bytes();
+                for win in b.windows(3) {
+                    set.insert(pack_trigram(win[0], win[1], win[2]));
+                }
+            }
+        }
+        Err(_) => {
+            for line in bytes.split(|&b| b == b'\n') {
+                let folded: Vec<u8> = line.iter().map(|b| b.to_ascii_lowercase()).collect();
+                for win in folded.windows(3) {
+                    set.insert(pack_trigram(win[0], win[1], win[2]));
+                }
+            }
+        }
+    }
+    set.into_iter().collect()
+}
+
+#[inline]
+fn pack_trigram(a: u8, b: u8, c: u8) -> u32 {
+    (u32::from(a) << 16) | (u32::from(b) << 8) | u32::from(c)
+}
+
+#[derive(Clone, Debug)]
+enum TrigramExpr {
+    Any,
+    All(Vec<u32>),
+    And(Vec<TrigramExpr>),
+    Or(Vec<TrigramExpr>),
+}
+
+fn trigram_expr_from_literal(lit: &str) -> TrigramExpr {
+    let tris = extract_trigrams(lit.as_bytes());
+    if tris.is_empty() {
+        TrigramExpr::Any
+    } else {
+        TrigramExpr::All(tris)
+    }
+}
+
+fn trigram_expr_from_hir(hir: &Hir) -> TrigramExpr {
+    match hir.kind() {
+        HirKind::Literal(Literal(bytes)) => {
+            let tris = extract_trigrams(bytes);
+            if tris.is_empty() {
+                TrigramExpr::Any
+            } else {
+                TrigramExpr::All(tris)
+            }
+        }
+        HirKind::Concat(items) => {
+            // Collect consecutive literal runs first so adjacent literals combine
+            // into longer trigrams, and AND all sub-expressions.
+            let mut parts: Vec<TrigramExpr> = Vec::new();
+            let mut lit_buf: Vec<u8> = Vec::new();
+            for item in items {
+                if let HirKind::Literal(Literal(bytes)) = item.kind() {
+                    lit_buf.extend_from_slice(bytes);
+                } else {
+                    if !lit_buf.is_empty() {
+                        let tris = extract_trigrams(&lit_buf);
+                        if !tris.is_empty() {
+                            parts.push(TrigramExpr::All(tris));
+                        }
+                        lit_buf.clear();
+                    }
+                    let sub = trigram_expr_from_hir(item);
+                    if !matches!(sub, TrigramExpr::Any) {
+                        parts.push(sub);
+                    }
+                }
+            }
+            if !lit_buf.is_empty() {
+                let tris = extract_trigrams(&lit_buf);
+                if !tris.is_empty() {
+                    parts.push(TrigramExpr::All(tris));
+                }
+            }
+            match parts.len() {
+                0 => TrigramExpr::Any,
+                1 => parts.into_iter().next().unwrap(),
+                _ => TrigramExpr::And(parts),
+            }
+        }
+        HirKind::Alternation(branches) => {
+            let mut subs = Vec::with_capacity(branches.len());
+            for branch in branches {
+                let sub = trigram_expr_from_hir(branch);
+                if matches!(sub, TrigramExpr::Any) {
+                    return TrigramExpr::Any;
+                }
+                subs.push(sub);
+            }
+            if subs.is_empty() {
+                TrigramExpr::Any
+            } else {
+                TrigramExpr::Or(subs)
+            }
+        }
+        HirKind::Capture(cap) => trigram_expr_from_hir(&cap.sub),
+        HirKind::Repetition(rep) if rep.min >= 1 => trigram_expr_from_hir(&rep.sub),
+        _ => TrigramExpr::Any,
+    }
+}
+
+fn eval_trigram_expr(
+    expr: &TrigramExpr,
+    posting: &impl Fn(u32) -> RoaringBitmap,
+) -> Option<RoaringBitmap> {
+    match expr {
+        TrigramExpr::Any => None,
+        TrigramExpr::All(tris) => {
+            let mut iter = tris.iter();
+            let first = *iter.next()?;
+            let mut acc = posting(first);
+            for &tri in iter {
+                acc &= posting(tri);
+                if acc.is_empty() {
+                    break;
+                }
+            }
+            Some(acc)
+        }
+        TrigramExpr::And(subs) => {
+            let mut acc: Option<RoaringBitmap> = None;
+            for sub in subs {
+                if let Some(bm) = eval_trigram_expr(sub, posting) {
+                    acc = Some(match acc {
+                        None => bm,
+                        Some(mut prev) => {
+                            prev &= bm;
+                            prev
+                        }
+                    });
+                }
+            }
+            acc
+        }
+        TrigramExpr::Or(subs) => {
+            let mut acc = RoaringBitmap::new();
+            for sub in subs {
+                let bm = eval_trigram_expr(sub, posting)?;
+                acc |= bm;
+            }
+            Some(acc)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trigrams_never_cross_newlines_and_fold_case() {
+        let tris = extract_trigrams(b"Ab\nCdE");
+        assert_eq!(tris, vec![pack_trigram(b'c', b'd', b'e')]);
+    }
+
+    #[test]
+    fn regex_ast_extracts_and_and_or_trigrams() {
+        let hir = regex_syntax::Parser::new().parse("foo.*bar").unwrap();
+        let expr = trigram_expr_from_hir(&hir);
+        let mut idx = TrigramIndex::new(1);
+        idx.update_live_file(0, 1, &extract_trigrams(b"foo something bar"));
+        idx.update_live_file(0, 2, &extract_trigrams(b"foo only"));
+        let cand = idx.candidates(&expr, 0, false, false).unwrap();
+        assert!(cand.contains(1));
+        assert!(!cand.contains(2));
+
+        let alt = regex_syntax::Parser::new().parse("(alpha|omega)").unwrap();
+        let alt_expr = trigram_expr_from_hir(&alt);
+        idx.update_live_file(0, 3, &extract_trigrams(b"omega value"));
+        let cand_alt = idx.candidates(&alt_expr, 0, false, false).unwrap();
+        assert!(cand_alt.contains(3));
+        assert!(!cand_alt.contains(2));
+    }
+}

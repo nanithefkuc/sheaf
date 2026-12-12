@@ -257,6 +257,56 @@ pub enum Command {
         command: BranchCommand,
     },
 
+    /// Time-travel full-text search across live, undone, overwritten, and View states (§5.3).
+    Grep {
+        /// Regular expression (or literal with `-F`/`--fixed-strings`).
+        pattern: String,
+
+        /// Treat pattern as a literal string rather than a regex.
+        #[arg(short = 'F', long = "fixed-strings")]
+        fixed_strings: bool,
+
+        /// Case-insensitive matching.
+        #[arg(short = 'i', long = "ignore-case")]
+        ignore_case: bool,
+
+        /// Search only undone / overwritten historical matches.
+        #[arg(long)]
+        undone: bool,
+
+        /// Search both live and all retained historical states.
+        #[arg(long)]
+        history: bool,
+
+        /// Restrict to Sheets inside this Chapter span.
+        #[arg(long, value_name = "LABEL")]
+        chapter: Option<String>,
+
+        /// Restrict to Sheets authored by this actor.
+        #[arg(long, value_name = "ACTOR")]
+        actor: Option<String>,
+
+        /// Search across all active Views.
+        #[arg(long = "all-views")]
+        all_views: bool,
+
+        /// Include conflict-marker Sheet lines (excluded by default).
+        #[arg(long = "include-conflicts")]
+        include_conflicts: bool,
+
+        /// Bound historical search to states at or after this timeline ref.
+        #[arg(long, value_name = "REF")]
+        since: Option<String>,
+
+        /// Restrict to this repository-relative path prefix.
+        #[arg(long, value_name = "PATH")]
+        path: Option<String>,
+
+        /// Maximum number of matches to return.
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+    },
+
     /// Mount the FUSE view (tier F). Opt-in; requires the daemon.
     Up {
         /// Authorize cascade replacement of untracked occupants only;

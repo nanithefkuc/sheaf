@@ -24,6 +24,7 @@
 pub mod auth;
 pub mod capture;
 pub mod error;
+pub mod grep;
 pub mod lock;
 pub mod methods;
 pub mod refs;

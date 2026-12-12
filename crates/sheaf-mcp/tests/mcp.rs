@@ -211,6 +211,7 @@ fn tools_list_is_versioned_and_read_only() {
         "sheaf_v2_diff",
         "sheaf_v2_doctor",
         "sheaf_v2_recover",
+        "sheaf_v2_grep",
     ];
     expected.sort();
     let mut got = names.clone();
@@ -366,6 +367,7 @@ fn tool_calls_return_real_daemon_responses() {
     for (id, name, arguments) in [
         (2, "sheaf_v2_log", json!({ "limit": 5 })),
         (3, "sheaf_v2_doctor", json!({})),
+        (4, "sheaf_v2_grep", json!({ "pattern": "base" })),
     ] {
         send(
             &mut server,

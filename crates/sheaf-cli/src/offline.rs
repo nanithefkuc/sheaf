@@ -50,6 +50,7 @@ pub fn serve(root: &Path, method: &str, params: &Value) -> Result<Value, CliErro
         "doctor" => Ok(doctor(&store, root)),
         "recover" => recover(&store, root, params),
         "branch" => branch_list(&store, root, params),
+        "grep" => grep(&store, root, params),
         other => Err(CliError::new(
             "internal",
             format!("offline serving does not handle `{other}`"),
@@ -107,6 +108,56 @@ fn branch_list(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Val
         "action": "list",
         "branches": branches,
     }))
+}
+
+fn grep(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, CliError> {
+    let pattern = params
+        .get("pattern")
+        .and_then(Value::as_str)
+        .ok_or_else(|| CliError::new("invalid_params", "grep requires a string `pattern`"))?
+        .to_owned();
+    let query = sheafd::grep::GrepQuery {
+        pattern,
+        fixed_strings: params.get("fixed_strings").and_then(Value::as_bool).unwrap_or(false),
+        ignore_case: params.get("ignore_case").and_then(Value::as_bool).unwrap_or(false),
+        undone: params.get("undone").and_then(Value::as_bool).unwrap_or(false),
+        history: params.get("history").and_then(Value::as_bool).unwrap_or(false),
+        chapter: params.get("chapter").and_then(Value::as_str).map(str::to_owned),
+        actor: params.get("actor").and_then(Value::as_str).map(str::to_owned),
+        all_views: params.get("all_views").and_then(Value::as_bool).unwrap_or(false),
+        include_conflicts: params.get("include_conflicts").and_then(Value::as_bool).unwrap_or(false),
+        since: params.get("since").cloned(),
+        path: params.get("path").and_then(Value::as_str).map(str::to_owned),
+        limit: params.get("limit").and_then(Value::as_u64).map(|n| n as usize),
+    };
+    let mut view_names = std::collections::BTreeMap::new();
+    view_names.insert(0, "main".to_owned());
+    for entry in store.records() {
+        match &entry.record {
+            sheaf_store::record::Record::ViewSpawn { view, name, .. } => {
+                view_names.insert(*view, name.clone());
+            }
+            sheaf_store::record::Record::ViewDrop { view, .. } => {
+                view_names.remove(view);
+            }
+            _ => {}
+        }
+    }
+    let idx_path = root.join(".sheaf").join("derived").join("index").join("trigrams.idx");
+    let gen_id = store.generation().id;
+    let mut index = sheafd::grep::TrigramIndex::load(&idx_path, gen_id)
+        .unwrap_or_else(|| sheafd::grep::TrigramIndex::new(gen_id));
+    sheafd::grep::execute_grep(
+        root,
+        store.timeline(),
+        store.records(),
+        store.blobs(),
+        &mut index,
+        gen_id,
+        &query,
+        &view_names,
+    )
+    .map_err(|msg| CliError::new("invalid_params", msg))
 }
 
 // ---------------------------------------------------------------------------

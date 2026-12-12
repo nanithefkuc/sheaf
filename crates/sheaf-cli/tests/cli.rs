@@ -994,3 +994,67 @@ fn slice_a_cli_refs_unified_diff_dry_run_branch_compact_gc() {
     let stop = run_sheaf(&[&root_arg, "daemon", "stop"]);
     assert!(stop.status.success(), "daemon stop failed: {}", stderr_str(&stop));
 }
+
+#[test]
+fn slice_b_time_travel_grep_live_undone_overwritten_and_offline() {
+    let repo = tmp_repo(&[("notes.txt", "alpha_token\nkeep_me\n")]);
+    init_repo(repo.path());
+    let root_arg = repo_arg(repo.path());
+
+    let start = run_sheaf(&[&root_arg, "--json", "daemon", "start"]);
+    assert!(start.status.success(), "daemon start failed: {}", stderr_str(&start));
+
+    // Stamp chapter before adding an experimental token that we will undo.
+    assert!(run_sheaf(&[&root_arg, "chapter", "exp-ch"]).status.success());
+    std::fs::write(repo.path().join("notes.txt"), "alpha_token\nkeep_me\nsecret_experiment_42\n").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+
+    // Live grep finds `secret_experiment_42` with [LIVE].
+    let live = run_sheaf(&[&root_arg, "--json", "grep", "secret_experiment_\\d+"]);
+    assert!(live.status.success(), "live grep failed: {}", stderr_str(&live));
+    let live_val: Value = serde_json::from_str(&stdout_str(&live)).unwrap();
+    assert_eq!(live_val["count"], json!(1), "expected 1 live hit: {live_val}");
+    assert_eq!(live_val["matches"][0]["status"], json!("live"));
+    assert_eq!(live_val["matches"][0]["annotation"], json!("[LIVE]"));
+
+    // Undo the chapter so `secret_experiment_42` is no longer live.
+    let undo = run_sheaf(&[&root_arg, "--json", "undo", "--chapter", "exp-ch"]);
+    assert!(undo.status.success(), "undo failed: {}", stderr_str(&undo));
+
+    // Plain live grep must NOT return the undone line.
+    let live_after = run_sheaf(&[&root_arg, "--json", "grep", "secret_experiment_42"]);
+    assert!(live_after.status.success());
+    let live_after_val: Value = serde_json::from_str(&stdout_str(&live_after)).unwrap();
+    assert_eq!(live_after_val["count"], json!(0), "undone line must not appear in live grep: {live_after_val}");
+
+    // `grep --undone` finds it annotated as [UNDONE ...].
+    let undone = run_sheaf(&[&root_arg, "--json", "grep", "--undone", "secret_experiment_42"]);
+    assert!(undone.status.success(), "undone grep failed: {}", stderr_str(&undone));
+    let undone_val: Value = serde_json::from_str(&stdout_str(&undone)).unwrap();
+    assert!(undone_val["count"].as_u64().unwrap() >= 1, "expected undone hit: {undone_val}");
+    assert_eq!(undone_val["matches"][0]["status"], json!("undone"));
+    assert!(undone_val["matches"][0]["annotation"].as_str().unwrap().contains("UNDONE"));
+
+    // Overwrite `alpha_token` -> `omega_token`, then check `grep --history alpha_token` finds [OVERWRITTEN].
+    std::fs::write(repo.path().join("notes.txt"), "omega_token\nkeep_me\n").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let hist = run_sheaf(&[&root_arg, "--json", "grep", "--history", "-i", "ALPHA_TOKEN"]);
+    assert!(hist.status.success(), "history grep failed: {}", stderr_str(&hist));
+    let hist_val: Value = serde_json::from_str(&stdout_str(&hist)).unwrap();
+    assert!(
+        hist_val["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["status"] == "overwritten"),
+        "expected overwritten match: {hist_val}"
+    );
+
+    // Stop daemon and verify offline grep works identically!
+    assert!(run_sheaf(&[&root_arg, "daemon", "stop"]).status.success());
+    let offline = run_sheaf(&[&root_arg, "--json", "grep", "-F", "omega_token"]);
+    assert!(offline.status.success(), "offline grep failed: {}", stderr_str(&offline));
+    let off_val: Value = serde_json::from_str(&stdout_str(&offline)).unwrap();
+    assert_eq!(off_val["count"], json!(1), "expected 1 offline hit: {off_val}");
+}
+

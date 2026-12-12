@@ -280,6 +280,59 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 report::print_result("branch", &result, cli.json)
             }
         },
+        Command::Grep {
+            pattern,
+            fixed_strings,
+            ignore_case,
+            undone,
+            history,
+            chapter,
+            actor,
+            all_views,
+            include_conflicts,
+            since,
+            path,
+            limit,
+        } => {
+            let mut params = serde_json::Map::new();
+            params.insert("pattern".to_owned(), json!(pattern));
+            if *fixed_strings {
+                params.insert("fixed_strings".to_owned(), json!(true));
+            }
+            if *ignore_case {
+                params.insert("ignore_case".to_owned(), json!(true));
+            }
+            if *undone {
+                params.insert("undone".to_owned(), json!(true));
+            }
+            if *history {
+                params.insert("history".to_owned(), json!(true));
+            }
+            if let Some(chapter) = chapter {
+                params.insert("chapter".to_owned(), json!(chapter));
+            }
+            if let Some(actor) = actor {
+                params.insert("actor".to_owned(), json!(actor));
+            }
+            if *all_views {
+                params.insert("all_views".to_owned(), json!(true));
+            }
+            if *include_conflicts {
+                params.insert("include_conflicts".to_owned(), json!(true));
+            }
+            if let Some(since) = since {
+                params.insert("since".to_owned(), ref_param_value(since));
+            }
+            if let Some(path) = path {
+                params.insert("path".to_owned(), json!(path));
+            }
+            if let Some(limit) = limit {
+                params.insert("limit".to_owned(), json!(limit));
+            }
+            let root = root::resolve_store_root(cli.root.as_deref())?;
+            let result = protocol::call_read_only(&root, "grep", Value::Object(params))?;
+            report::print_result("grep", &result, cli.json)
+        }
         Command::Up { force } => {
             let mut params = serde_json::Map::new();
             if *force {

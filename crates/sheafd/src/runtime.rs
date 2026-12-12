@@ -93,6 +93,8 @@ pub struct Runtime {
     reuse: PathReuseTable,
     /// The configured `[identity].reuse_window_ms` (`0` disables reuse).
     reuse_window_ms: u64,
+    /// Derived, WAL-rebuildable trigram index for `sheaf grep` (§5.3).
+    pub(crate) trigram_index: crate::grep::TrigramIndex,
     server: ControlServer,
     lock: WriterLock,
     shutdown: Arc<AtomicBool>,
@@ -230,6 +232,9 @@ impl Runtime {
         // worktree in ONE batch; failure is Err (never a per-file fallback
         // startup — one-batch import is atomic).
         import_fresh_skeleton(&root, &mut store, &classifier)?;
+        let idx_path = root.join(".sheaf").join("derived").join("index").join("trigrams.idx");
+        let trigram_index = crate::grep::TrigramIndex::load(&idx_path, store.generation().id)
+            .unwrap_or_else(|| crate::grep::TrigramIndex::new(store.generation().id));
         let server = ControlServer::bind(&root)?;
         let mut runtime = Runtime {
             root,
@@ -240,6 +245,7 @@ impl Runtime {
             opgroups,
             reuse: PathReuseTable::default(),
             reuse_window_ms,
+            trigram_index,
             server,
             lock,
             shutdown: Arc::new(AtomicBool::new(false)),

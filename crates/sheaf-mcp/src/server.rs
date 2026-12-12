@@ -146,6 +146,26 @@ fn read_only_tools() -> Vec<Tool> {
             ],
             enforce_policy: false,
         },
+        Tool {
+            name: "sheaf_v2_grep",
+            method: "grep",
+            description: "Read-only sheaf v2 tool: time-travel full-text regex/literal search across live, undone, overwritten, and View states.",
+            args: vec![
+                ArgSpec { name: "pattern", kind: ArgType::String, required: true },
+                ArgSpec { name: "fixed_strings", kind: ArgType::Boolean, required: false },
+                ArgSpec { name: "ignore_case", kind: ArgType::Boolean, required: false },
+                ArgSpec { name: "undone", kind: ArgType::Boolean, required: false },
+                ArgSpec { name: "history", kind: ArgType::Boolean, required: false },
+                ArgSpec { name: "chapter", kind: ArgType::String, required: false },
+                ArgSpec { name: "actor", kind: ArgType::String, required: false },
+                ArgSpec { name: "all_views", kind: ArgType::Boolean, required: false },
+                ArgSpec { name: "include_conflicts", kind: ArgType::Boolean, required: false },
+                ArgSpec { name: "since", kind: ArgType::RefOrInteger, required: false },
+                ArgSpec { name: "path", kind: ArgType::String, required: false },
+                ArgSpec { name: "limit", kind: ArgType::Integer, required: false },
+            ],
+            enforce_policy: false,
+        },
     ]
 }
 

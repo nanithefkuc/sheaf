@@ -154,6 +154,23 @@ struct BranchParams {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct GrepParams {
+    pattern: String,
+    fixed_strings: Option<bool>,
+    ignore_case: Option<bool>,
+    undone: Option<bool>,
+    history: Option<bool>,
+    chapter: Option<String>,
+    actor: Option<String>,
+    all_views: Option<bool>,
+    include_conflicts: Option<bool>,
+    since: Option<Value>,
+    path: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DiscardParams {
     count: Option<usize>,
 }
@@ -222,6 +239,7 @@ impl Runtime {
             "compact" => self.method_compact(params),
             "gc" => self.method_gc(params),
             "branch" => self.method_branch(params),
+            "grep" => self.method_grep(params),
             other => Err(sheaf_protocol::RpcError {
                 code: codes::METHOD_NOT_FOUND.to_owned(),
                 message: format!("unknown method {other:?}"),
@@ -1191,6 +1209,65 @@ impl Runtime {
                 None,
             )),
         }
+    }
+
+    // -- grep ----------------------------------------------------------------------
+
+    fn method_grep(&mut self, params: &Value) -> Result<Value, sheaf_protocol::RpcError> {
+        let params: GrepParams = parse_params(params)?;
+        let query = crate::grep::GrepQuery {
+            pattern: params.pattern,
+            fixed_strings: params.fixed_strings.unwrap_or(false),
+            ignore_case: params.ignore_case.unwrap_or(false),
+            undone: params.undone.unwrap_or(false),
+            history: params.history.unwrap_or(false),
+            chapter: params.chapter,
+            actor: params.actor,
+            all_views: params.all_views.unwrap_or(false),
+            include_conflicts: params.include_conflicts.unwrap_or(false),
+            since: params.since,
+            path: params.path,
+            limit: params.limit,
+        };
+        let view_names = self.view_name_map();
+        let gen_id = self.store().generation().id;
+        let root = self.root().to_path_buf();
+        let prev_lsn = self.trigram_index.indexed_lsn;
+        let mut index = std::mem::take(&mut self.trigram_index);
+        let result = crate::grep::execute_grep(
+            &root,
+            self.store().timeline(),
+            self.store().records(),
+            self.store().blobs(),
+            &mut index,
+            gen_id,
+            &query,
+            &view_names,
+        );
+        if index.indexed_lsn != prev_lsn {
+            let idx_path = root.join(".sheaf").join("derived").join("index").join("trigrams.idx");
+            let _ = index.save(&idx_path);
+        }
+        self.trigram_index = index;
+        result.map_err(|msg| invalid_params(msg, None))
+    }
+
+    /// Reconstructs ViewId -> name mapping from WAL `ViewSpawn` / `ViewDrop` records.
+    pub(crate) fn view_name_map(&self) -> std::collections::BTreeMap<sheaf_core::ids::ViewId, String> {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(0, "main".to_owned());
+        for entry in self.store().records() {
+            match &entry.record {
+                sheaf_store::record::Record::ViewSpawn { view, name, .. } => {
+                    map.insert(*view, name.clone());
+                }
+                sheaf_store::record::Record::ViewDrop { view, .. } => {
+                    map.remove(view);
+                }
+                _ => {}
+            }
+        }
+        map
     }
 
     fn resolve_caller_actor(

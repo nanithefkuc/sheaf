@@ -29,6 +29,7 @@ pub fn print_result(label: &str, value: &Value, json_mode: bool) -> Result<(), C
         "compact" => format_compact(value),
         "gc" => format_gc(value),
         "branch" => format_branch(value),
+        "grep" => format_grep(value),
         "up" => format_up(value),
         "down" => format_down(value),
         "shutdown" => format_shutdown(value),
@@ -534,6 +535,27 @@ fn format_branch(value: &Value) -> String {
         }
         _ => fallback(value),
     }
+}
+
+fn format_grep(value: &Value) -> String {
+    let Some(matches) = value.get("matches").and_then(Value::as_array) else {
+        return fallback(value);
+    };
+    if matches.is_empty() {
+        return "no matches".to_owned();
+    }
+    let mut lines = Vec::with_capacity(matches.len() + 1);
+    for m in matches {
+        let path = get_str(m, "path").unwrap_or("<unlinked>");
+        let line = m.get("line").and_then(Value::as_u64).unwrap_or(0);
+        let ann = get_str(m, "annotation").unwrap_or("");
+        let text = get_str(m, "text").unwrap_or("");
+        lines.push(format!("{path}:{line}: {ann} {text}"));
+    }
+    if value.get("truncated").and_then(Value::as_bool) == Some(true) {
+        lines.push("(truncated)".to_owned());
+    }
+    lines.join("\n")
 }
 
 fn format_up(value: &Value) -> String {
