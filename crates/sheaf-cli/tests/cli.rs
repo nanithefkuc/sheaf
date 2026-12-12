@@ -928,3 +928,69 @@ fn offline_doctor_and_recover_surface_preserved_orphan_archives() {
     let after = sheaf_inventory(repo.path());
     assert_eq!(before, after, "recover of an orphan archive must not write");
 }
+
+#[test]
+fn slice_a_cli_refs_unified_diff_dry_run_branch_compact_gc() {
+    let repo = tmp_repo(&[("hello.txt", "line1\nline2\n")]);
+    init_repo(repo.path());
+    let root_arg = repo_arg(repo.path());
+
+    // Start daemon via CLI.
+    let start = run_sheaf(&[&root_arg, "--json", "daemon", "start"]);
+    assert!(start.status.success(), "daemon start failed: {}", stderr_str(&start));
+
+    // Stamp chapter start.
+    let ch = run_sheaf(&[&root_arg, "--json", "chapter", "start", "--pin"]);
+    assert!(ch.status.success(), "chapter failed: {}", stderr_str(&ch));
+
+    // Edit file twice so we have multiple transactions to diff/compact.
+    std::fs::write(repo.path().join("hello.txt"), "line1\nline2\nline3\n").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    std::fs::write(repo.path().join("hello.txt"), "line1\nline2-mod\nline3\nline4\n").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+
+    // Log shows [ON] badge in human output and `on: true` in JSON.
+    let log_human = run_sheaf(&[&root_arg, "log", "hello.txt", "--follow"]);
+    assert!(log_human.status.success(), "log failed: {}", stderr_str(&log_human));
+    let log_text = stdout_str(&log_human);
+    assert!(log_text.contains("[ON]"), "expected [ON] badge in log:\n{log_text}");
+
+    // Diff with timeline refs (`chapter:start` to `@`) renders unified diff!
+    let diff_human = run_sheaf(&[&root_arg, "diff", "chapter:start", "@"]);
+    assert!(diff_human.status.success(), "diff failed: {}", stderr_str(&diff_human));
+    let diff_text = stdout_str(&diff_human);
+    assert!(diff_text.contains("--- a/hello.txt"), "expected unified diff header:\n{diff_text}");
+    assert!(diff_text.contains("+line4"), "expected +line4 in unified diff:\n{diff_text}");
+
+    // Rewind dry-run using timeline ref does not modify disk.
+    let rewind_dry = run_sheaf(&[&root_arg, "--json", "rewind", "chapter:start", "--dry-run"]);
+    assert!(rewind_dry.status.success(), "rewind dry-run failed: {}", stderr_str(&rewind_dry));
+    let dry_val: Value = serde_json::from_str(&stdout_str(&rewind_dry)).unwrap();
+    assert_eq!(dry_val["dry_run"], json!(true));
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("hello.txt")).unwrap(),
+        "line1\nline2-mod\nline3\nline4\n"
+    );
+
+    // Branch create + list + delete.
+    let br_create = run_sheaf(&[&root_arg, "--json", "branch", "create", "exp", "--at", "chapter:start"]);
+    assert!(br_create.status.success(), "branch create failed: {}", stderr_str(&br_create));
+    let br_list = run_sheaf(&[&root_arg, "--json", "branch", "list"]);
+    assert!(br_list.status.success(), "branch list failed: {}", stderr_str(&br_list));
+    let br_val: Value = serde_json::from_str(&stdout_str(&br_list)).unwrap();
+    assert!(br_val["branches"].as_array().unwrap().iter().any(|b| b["name"] == "exp"));
+    let br_del = run_sheaf(&[&root_arg, "--json", "branch", "delete", "exp"]);
+    assert!(br_del.status.success(), "branch delete failed: {}", stderr_str(&br_del));
+
+    // Compact dry-run & real GC dry-run.
+    let comp = run_sheaf(&[&root_arg, "--json", "compact", "chapter:start..@", "--dry-run"]);
+    assert!(comp.status.success(), "compact dry-run failed: {}", stderr_str(&comp));
+    let gc = run_sheaf(&[&root_arg, "--json", "gc", "--dry-run", "--horizon-days", "0"]);
+    assert!(gc.status.success(), "gc dry-run failed: {}", stderr_str(&gc));
+    let gc_val: Value = serde_json::from_str(&stdout_str(&gc)).unwrap();
+    assert_eq!(gc_val["dry_run"], json!(true));
+
+    // Stop daemon cleanly.
+    let stop = run_sheaf(&[&root_arg, "daemon", "stop"]);
+    assert!(stop.status.success(), "daemon stop failed: {}", stderr_str(&stop));
+}

@@ -1,7 +1,16 @@
-//! MCP stdio JSON-RPC 2.0 server. Strictly read-only: the tool set is the
-//! five v2 read methods (`status`, `log`, `diff`, `doctor`, `recover`), and
-//! the protocol method is fixed by the tool name — arguments can never
-//! select or inject a method.
+//! MCP stdio JSON-RPC 2.0 server (design §7).
+//!
+//! Read tools are always enabled. Mutating tools require
+//! `SHEAF_MCP_ALLOW_WRITE=1` in the server's environment; without it the
+//! server exposes only the read-only tool set and rejects mutations by
+//! construction.
+//!
+//! When write mode is enabled, the server establishes a session key
+//! (`SHEAF_SESSION` or `agent/mcp-<pid>`) and actor (`SHEAF_ACTOR` or
+//! `agent/mcp`), registers the session with `sheafd`, and attaches
+//! `caller_actor`, `session`, and `enforce_agent_policy: true` to every
+//! history-mutating request so `[agents].may_undo_actors` is enforced on the
+//! final plan (never bypassed by `force`).
 //!
 //! stdout carries JSON-RPC messages only. All diagnostics go to stderr via
 //! tracing. Notifications never receive a response; malformed input produces
@@ -19,59 +28,235 @@ pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 /// Largest accepted input line; longer lines are rejected explicitly.
 pub const MAX_INPUT_LINE_BYTES: usize = 1 << 20;
 
-/// One read-only tool: a fixed name, the protocol method it maps to, and the
-/// exact argument schema. `additionalProperties: false` plus server-side
-/// validation reject anything else, including injected `method` fields.
+#[derive(Clone, Debug)]
+struct ServerConfig {
+    allow_write: bool,
+    actor: String,
+    session: String,
+}
+
+impl ServerConfig {
+    fn from_env() -> Self {
+        let allow_write = std::env::var("SHEAF_MCP_ALLOW_WRITE").as_deref() == Ok("1");
+        let actor = std::env::var("SHEAF_ACTOR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "agent/mcp".to_owned());
+        let session = std::env::var("SHEAF_SESSION")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("agent/mcp-{}", std::process::id()));
+        ServerConfig {
+            allow_write,
+            actor,
+            session,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArgType {
+    String,
+    Integer,
+    Boolean,
+    IntegerArray,
+    RefOrInteger,
+}
+
+struct ArgSpec {
+    name: &'static str,
+    kind: ArgType,
+    required: bool,
+}
+
+impl ArgSpec {
+    fn schema(&self) -> Value {
+        match self.kind {
+            ArgType::String => json!({ "type": "string" }),
+            ArgType::Integer => json!({ "type": "integer", "minimum": 0 }),
+            ArgType::Boolean => json!({ "type": "boolean" }),
+            ArgType::IntegerArray => json!({
+                "type": "array",
+                "items": { "type": "integer", "minimum": 0 },
+            }),
+            ArgType::RefOrInteger => json!({
+                "oneOf": [
+                    { "type": "integer", "minimum": 0 },
+                    { "type": "string" }
+                ]
+            }),
+        }
+    }
+}
+
 struct Tool {
     name: &'static str,
     method: &'static str,
     description: &'static str,
-    properties: Vec<(&'static str, Value)>,
+    args: Vec<ArgSpec>,
+    /// Whether this tool enforces agent actor policy on the final plan.
+    enforce_policy: bool,
 }
 
-fn tool_definitions() -> Vec<Tool> {
+fn read_only_tools() -> Vec<Tool> {
     vec![
         Tool {
             name: "sheaf_v2_status",
             method: "status",
             description: "Read-only sheaf v2 tool: store and daemon status (protocol method `status`).",
-            properties: vec![],
+            args: vec![],
+            enforce_policy: false,
         },
         Tool {
             name: "sheaf_v2_log",
             method: "log",
-            description: "Read-only sheaf v2 tool: recorded history entries (protocol method `log`).",
-            properties: vec![
-                ("path", json!({ "type": "string" })),
-                ("limit", json!({ "type": "integer", "minimum": 0 })),
+            description: "Read-only sheaf v2 tool: recorded history entries with [ON]/[OFF] state, actors, and diff stats.",
+            args: vec![
+                ArgSpec { name: "path", kind: ArgType::String, required: false },
+                ArgSpec { name: "limit", kind: ArgType::Integer, required: false },
+                ArgSpec { name: "follow", kind: ArgType::Boolean, required: false },
             ],
+            enforce_policy: false,
         },
         Tool {
             name: "sheaf_v2_diff",
             method: "diff",
-            description: "Read-only sheaf v2 tool: delta between Lsn references or a reference and the live state (protocol method `diff`).",
-            properties: vec![
-                ("path", json!({ "type": "string" })),
-                ("from", json!({ "type": "integer", "minimum": 0 })),
-                ("to", json!({ "type": "integer", "minimum": 0 })),
+            description: "Read-only sheaf v2 tool: unified diff and projections between two timeline refs or Lsns.",
+            args: vec![
+                ArgSpec { name: "path", kind: ArgType::String, required: false },
+                ArgSpec { name: "from", kind: ArgType::RefOrInteger, required: false },
+                ArgSpec { name: "to", kind: ArgType::RefOrInteger, required: false },
             ],
+            enforce_policy: false,
         },
         Tool {
             name: "sheaf_v2_doctor",
             method: "doctor",
             description: "Read-only sheaf v2 tool: integrity sweep report (protocol method `doctor`).",
-            properties: vec![],
+            args: vec![],
+            enforce_policy: false,
         },
         Tool {
             name: "sheaf_v2_recover",
             method: "recover",
-            description: "Read-only sheaf v2 tool: export recoverable artifacts, never overwriting worktree files (protocol method `recover`).",
-            properties: vec![
-                ("path", json!({ "type": "string" })),
-                ("txn", json!({ "type": "integer", "minimum": 0 })),
+            description: "Read-only sheaf v2 tool: export recoverable artifacts, never overwriting worktree files.",
+            args: vec![
+                ArgSpec { name: "path", kind: ArgType::String, required: false },
+                ArgSpec { name: "txn", kind: ArgType::Integer, required: false },
             ],
+            enforce_policy: false,
         },
     ]
+}
+
+fn write_tools() -> Vec<Tool> {
+    vec![
+        Tool {
+            name: "sheaf_v2_chapter",
+            method: "chapter",
+            description: "Stamp a named Chapter boundary (optionally scoped and/or pinned).",
+            args: vec![
+                ArgSpec { name: "label", kind: ArgType::String, required: true },
+                ArgSpec { name: "scope", kind: ArgType::String, required: false },
+                ArgSpec { name: "pinned", kind: ArgType::Boolean, required: false },
+            ],
+            enforce_policy: false,
+        },
+        Tool {
+            name: "sheaf_v2_undo",
+            method: "undo",
+            description: "Non-linear undo: turn target Sheets OFF while preserving later edits. Supports dry_run and enforces [agents].may_undo_actors.",
+            args: vec![
+                ArgSpec { name: "chapter", kind: ArgType::String, required: false },
+                ArgSpec { name: "sheets", kind: ArgType::IntegerArray, required: false },
+                ArgSpec { name: "op_group", kind: ArgType::Integer, required: false },
+                ArgSpec { name: "path", kind: ArgType::String, required: false },
+                ArgSpec { name: "all_actors", kind: ArgType::Boolean, required: false },
+                ArgSpec { name: "force", kind: ArgType::Boolean, required: false },
+                ArgSpec { name: "dry_run", kind: ArgType::Boolean, required: false },
+            ],
+            enforce_policy: true,
+        },
+        Tool {
+            name: "sheaf_v2_redo",
+            method: "redo",
+            description: "Non-linear redo: turn target Sheets back ON. Supports dry_run and enforces [agents].may_undo_actors.",
+            args: vec![
+                ArgSpec { name: "chapter", kind: ArgType::String, required: false },
+                ArgSpec { name: "sheets", kind: ArgType::IntegerArray, required: false },
+                ArgSpec { name: "op_group", kind: ArgType::Integer, required: false },
+                ArgSpec { name: "path", kind: ArgType::String, required: false },
+                ArgSpec { name: "all_actors", kind: ArgType::Boolean, required: false },
+                ArgSpec { name: "force", kind: ArgType::Boolean, required: false },
+                ArgSpec { name: "dry_run", kind: ArgType::Boolean, required: false },
+            ],
+            enforce_policy: true,
+        },
+        Tool {
+            name: "sheaf_v2_rewind",
+            method: "rewind",
+            description: "Linear rewind to a historical timeline reference or Lsn. Supports dry_run and enforces [agents].may_undo_actors.",
+            args: vec![
+                ArgSpec { name: "target", kind: ArgType::RefOrInteger, required: false },
+                ArgSpec { name: "lsn", kind: ArgType::Integer, required: false },
+                ArgSpec { name: "path", kind: ArgType::String, required: false },
+                ArgSpec { name: "replace_untracked", kind: ArgType::Boolean, required: false },
+                ArgSpec { name: "dry_run", kind: ArgType::Boolean, required: false },
+            ],
+            enforce_policy: true,
+        },
+        Tool {
+            name: "sheaf_v2_compact",
+            method: "compact",
+            description: "Compact (squash) historical Sheets in a range. Supports dry_run and enforces [agents].may_undo_actors.",
+            args: vec![
+                ArgSpec { name: "range", kind: ArgType::String, required: false },
+                ArgSpec { name: "from", kind: ArgType::RefOrInteger, required: false },
+                ArgSpec { name: "to", kind: ArgType::RefOrInteger, required: false },
+                ArgSpec { name: "path", kind: ArgType::String, required: false },
+                ArgSpec { name: "merge_chapters", kind: ArgType::Boolean, required: false },
+                ArgSpec { name: "dry_run", kind: ArgType::Boolean, required: false },
+            ],
+            enforce_policy: true,
+        },
+        Tool {
+            name: "sheaf_v2_gc",
+            method: "gc",
+            description: "Run retention and garbage collection (or dry_run preview).",
+            args: vec![
+                ArgSpec { name: "dry_run", kind: ArgType::Boolean, required: false },
+                ArgSpec { name: "horizon_days", kind: ArgType::Integer, required: false },
+            ],
+            enforce_policy: false,
+        },
+        Tool {
+            name: "sheaf_v2_branch",
+            method: "branch",
+            description: "List, create, rename, or delete named branch snapshots.",
+            args: vec![
+                ArgSpec { name: "action", kind: ArgType::String, required: true },
+                ArgSpec { name: "name", kind: ArgType::String, required: false },
+                ArgSpec { name: "new_name", kind: ArgType::String, required: false },
+                ArgSpec { name: "at", kind: ArgType::RefOrInteger, required: false },
+            ],
+            enforce_policy: false,
+        },
+        Tool {
+            name: "sheaf_v2_reconcile",
+            method: "reconcile",
+            description: "Trigger synchronous worktree reconciliation on the daemon.",
+            args: vec![],
+            enforce_policy: false,
+        },
+    ]
+}
+
+fn tool_definitions(config: &ServerConfig) -> Vec<Tool> {
+    let mut tools = read_only_tools();
+    if config.allow_write {
+        tools.extend(write_tools());
+    }
+    tools
 }
 
 enum MessageIn {
@@ -83,11 +268,13 @@ enum MessageIn {
 
 /// Serve stdin/stdout until EOF or a write failure (client gone).
 pub fn run(root: &Path) -> io::Result<()> {
+    let config = ServerConfig::from_env();
     let stdin = io::stdin();
     let mut reader = io::BufReader::new(stdin.lock());
     let stdout = io::stdout();
     let mut stdout = stdout.lock();
     let next_id = AtomicU64::new(0);
+    let mut session_registered = false;
     loop {
         match read_message(&mut reader)? {
             MessageIn::Eof => return Ok(()),
@@ -111,9 +298,41 @@ pub fn run(root: &Path) -> io::Result<()> {
                     None,
                 )?;
             }
-            MessageIn::Line(line) => dispatch(&mut stdout, &line, root, &next_id)?,
+            MessageIn::Line(line) => dispatch(
+                &mut stdout,
+                &line,
+                root,
+                &config,
+                &next_id,
+                &mut session_registered,
+            )?,
         }
         stdout.flush()?;
+    }
+}
+
+fn ensure_session_registered(
+    root: &Path,
+    config: &ServerConfig,
+    next_id: &AtomicU64,
+    registered: &mut bool,
+) {
+    if !config.allow_write || *registered {
+        return;
+    }
+    let request = Request {
+        version: PROTOCOL_VERSION,
+        id: next_id.fetch_add(1, Ordering::Relaxed) + 1,
+        method: "register_session".to_owned(),
+        params: json!({
+            "session": config.session,
+            "actor": config.actor,
+        }),
+    };
+    if let Ok(resp) = call(root, &request) {
+        if resp.error.is_none() {
+            *registered = true;
+        }
     }
 }
 
@@ -141,7 +360,6 @@ fn read_message(reader: &mut impl Read) -> io::Result<MessageIn> {
         }
         buf.push(byte[0]);
         if buf.len() > MAX_INPUT_LINE_BYTES {
-            // Drain the rest of the oversized line so framing stays aligned.
             loop {
                 let read = reader.read(&mut byte)?;
                 if read == 0 || byte[0] == b'\n' {
@@ -171,7 +389,9 @@ fn dispatch(
     stdout: &mut impl Write,
     line: &str,
     root: &Path,
+    config: &ServerConfig,
     next_id: &AtomicU64,
+    session_registered: &mut bool,
 ) -> io::Result<()> {
     let message: Value = match serde_json::from_str(line) {
         Ok(value) => value,
@@ -219,8 +439,6 @@ fn dispatch(
             return Ok(());
         }
     };
-    // A message without an `id` member is a notification: it never receives a
-    // response, valid or not.
     let Some(id) = object.get("id").cloned() else {
         if !method.starts_with("notifications/") && method != "initialized" {
             tracing::debug!(%method, "unknown_notification_method");
@@ -229,10 +447,21 @@ fn dispatch(
     };
     let params = object.get("params").cloned().unwrap_or_else(|| json!({}));
     match method {
-        "initialize" => send_result(stdout, &id, &initialize_result(root)),
+        "initialize" => {
+            ensure_session_registered(root, config, next_id, session_registered);
+            send_result(stdout, &id, &initialize_result(root, config))
+        }
         "ping" => send_result(stdout, &id, &json!({})),
-        "tools/list" => send_result(stdout, &id, &tools_list_result()),
-        "tools/call" => tools_call(stdout, &id, &params, root, next_id),
+        "tools/list" => send_result(stdout, &id, &tools_list_result(config)),
+        "tools/call" => tools_call(
+            stdout,
+            &id,
+            &params,
+            root,
+            config,
+            next_id,
+            session_registered,
+        ),
         _ => send_error(
             stdout,
             &id,
@@ -243,35 +472,49 @@ fn dispatch(
     }
 }
 
-fn initialize_result(root: &Path) -> Value {
+fn initialize_result(root: &Path, config: &ServerConfig) -> Value {
+    let mut sheaf = json!({
+        "protocol_version": PROTOCOL_VERSION,
+        "tool_set": if config.allow_write { "v2_read_write" } else { "v2_read_only" },
+        "allow_write": config.allow_write,
+        "root": root.display().to_string(),
+    });
+    if config.allow_write {
+        sheaf["actor"] = json!(config.actor);
+        sheaf["session"] = json!(config.session);
+    }
     json!({
         "protocolVersion": MCP_PROTOCOL_VERSION,
         "capabilities": { "tools": { "listChanged": false } },
         "serverInfo": { "name": "sheaf-mcp", "version": env!("CARGO_PKG_VERSION") },
-        "sheaf": {
-            "protocol_version": PROTOCOL_VERSION,
-            "tool_set": "v2_read_only",
-            "root": root.display().to_string(),
-        },
+        "sheaf": sheaf,
     })
 }
 
-fn tools_list_result() -> Value {
-    let tools: Vec<Value> = tool_definitions()
+fn tools_list_result(config: &ServerConfig) -> Value {
+    let tools: Vec<Value> = tool_definitions(config)
         .into_iter()
         .map(|tool| {
             let mut properties = serde_json::Map::new();
-            for (name, schema) in &tool.properties {
-                properties.insert((*name).to_owned(), schema.clone());
+            let mut required = Vec::new();
+            for arg in &tool.args {
+                properties.insert(arg.name.to_owned(), arg.schema());
+                if arg.required {
+                    required.push(json!(arg.name));
+                }
+            }
+            let mut input_schema = json!({
+                "type": "object",
+                "properties": Value::Object(properties),
+                "additionalProperties": false,
+            });
+            if !required.is_empty() {
+                input_schema["required"] = Value::Array(required);
             }
             json!({
                 "name": tool.name,
                 "description": tool.description,
-                "inputSchema": {
-                    "type": "object",
-                    "properties": Value::Object(properties),
-                    "additionalProperties": false,
-                },
+                "inputSchema": input_schema,
             })
         })
         .collect();
@@ -283,7 +526,9 @@ fn tools_call(
     id: &Value,
     params: &Value,
     root: &Path,
+    config: &ServerConfig,
     next_id: &AtomicU64,
+    session_registered: &mut bool,
 ) -> io::Result<()> {
     let name = match params.get("name").and_then(Value::as_str) {
         Some(name) => name.to_owned(),
@@ -310,26 +555,41 @@ fn tools_call(
             );
         }
     };
-    let definitions = tool_definitions();
+    let definitions = tool_definitions(config);
     let tool = match definitions.iter().find(|tool| tool.name == name) {
         Some(tool) => tool,
         None => {
             let allowed: Vec<&str> = definitions.iter().map(|tool| tool.name).collect();
+            let mode_note = if config.allow_write {
+                "unknown tool"
+            } else {
+                "this server is strictly read-only (set SHEAF_MCP_ALLOW_WRITE=1 to enable write tools)"
+            };
             return send_error(
                 stdout,
                 id,
                 -32602,
-                &format!("unknown tool `{name}`; this server is strictly read-only"),
+                &format!("unknown tool `{name}`; {mode_note}"),
                 Some(json!({ "allowed": allowed })),
             );
         }
     };
-    let validated = match validate_arguments(tool, &arguments) {
+    let mut validated = match validate_arguments(tool, &arguments) {
         Ok(validated) => validated,
         Err(message) => return send_error(stdout, id, -32602, &message, None),
     };
-    // The protocol method comes from the tool name only; validated arguments
-    // are data for that fixed method. Mutation is unreachable by construction.
+
+    if config.allow_write {
+        ensure_session_registered(root, config, next_id, session_registered);
+    }
+    if tool.enforce_policy {
+        if let Some(map) = validated.as_object_mut() {
+            map.insert("caller_actor".to_owned(), json!(config.actor));
+            map.insert("session".to_owned(), json!(config.session));
+            map.insert("enforce_agent_policy".to_owned(), json!(true));
+        }
+    }
+
     let request = Request {
         version: PROTOCOL_VERSION,
         id: next_id.fetch_add(1, Ordering::Relaxed) + 1,
@@ -367,40 +627,78 @@ fn validate_arguments(tool: &Tool, arguments: &Value) -> Result<Value, String> {
     let object = arguments
         .as_object()
         .ok_or_else(|| "invalid params: `arguments` must be a JSON object".to_owned())?;
+    for spec in &tool.args {
+        if spec.required && !object.contains_key(spec.name) {
+            return Err(format!(
+                "invalid params: missing required argument `{}` for tool `{}`",
+                spec.name, tool.name
+            ));
+        }
+    }
     let mut validated = serde_json::Map::new();
     for (key, value) in object {
-        let schema = tool
-            .properties
+        let spec = tool
+            .args
             .iter()
-            .find(|(name, _)| *name == key.as_str())
-            .map(|(_, schema)| schema)
+            .find(|a| a.name == key.as_str())
             .ok_or_else(|| {
                 format!(
-                    "invalid params: unknown argument `{key}` for tool `{}`; this server accepts only the declared read-only arguments",
+                    "invalid params: unknown argument `{key}` for tool `{}`",
                     tool.name
                 )
             })?;
-        match schema.get("type").and_then(Value::as_str).unwrap_or("string") {
-            "string" => match value.as_str() {
+        match spec.kind {
+            ArgType::String => match value.as_str() {
                 Some(text) => {
                     validated.insert(key.clone(), json!(text));
                 }
                 None => return Err(format!("invalid params: `{key}` must be a string")),
             },
-            "integer" => match value.as_u64() {
+            ArgType::Integer => match value.as_u64() {
                 Some(number) => {
                     validated.insert(key.clone(), json!(number));
                 }
                 None => {
                     return Err(format!(
                         "invalid params: `{key}` must be a non-negative integer"
-                    ))
+                    ));
                 }
             },
-            other => {
-                return Err(format!(
-                    "internal error: unsupported argument schema type `{other}`"
-                ));
+            ArgType::Boolean => match value.as_bool() {
+                Some(flag) => {
+                    validated.insert(key.clone(), json!(flag));
+                }
+                None => return Err(format!("invalid params: `{key}` must be a boolean")),
+            },
+            ArgType::IntegerArray => match value.as_array() {
+                Some(items) => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in items {
+                        let Some(n) = item.as_u64() else {
+                            return Err(format!(
+                                "invalid params: `{key}` must be an array of non-negative integers"
+                            ));
+                        };
+                        out.push(n);
+                    }
+                    validated.insert(key.clone(), json!(out));
+                }
+                None => {
+                    return Err(format!(
+                        "invalid params: `{key}` must be an array of non-negative integers"
+                    ));
+                }
+            },
+            ArgType::RefOrInteger => {
+                if let Some(number) = value.as_u64() {
+                    validated.insert(key.clone(), json!(number));
+                } else if let Some(text) = value.as_str() {
+                    validated.insert(key.clone(), json!(text));
+                } else {
+                    return Err(format!(
+                        "invalid params: `{key}` must be a non-negative integer or timeline reference string"
+                    ));
+                }
             }
         }
     }

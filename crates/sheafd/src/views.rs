@@ -14,9 +14,10 @@ use sheaf_core::blob::hash_hex;
 use sheaf_core::chapter::ActorScope;
 use sheaf_core::content::Resolved;
 use sheaf_core::dirop::{DirOp, DirOpKind};
-use sheaf_core::sheet::{ContentKind, Sheet, SheetPayload};
+use sheaf_core::sheet::{ContentKind, PosOp, Sheet, SheetPayload};
 use sheaf_core::txn::TxnKind;
 use sheaf_store::staging::{OrphanArchive, StagingError};
+use sheaf_store::store::GcReport;
 use sheaf_store::verify::{Severity, VerifyProblem, VerifyProblemKind, VerifyReport};
 
 use crate::error::{bytes_hash, root_json};
@@ -56,6 +57,191 @@ pub fn sheet_size(sheet: &Sheet) -> Value {
         SheetPayload::Whole { size, .. } => json!(size),
         _ => Value::Null,
     }
+}
+
+/// Diff stats for a Sheet (`log` display, §5.1).
+pub fn sheet_diff_stats(sheet: &Sheet) -> Value {
+    match &sheet.payload {
+        SheetPayload::TextOps(ops) => {
+            let mut inserted_bytes = 0usize;
+            let mut deleted_bytes = 0usize;
+            let mut inserted_lines = 0usize;
+            for op in ops {
+                match op {
+                    PosOp::Insert { bytes, .. } => {
+                        inserted_bytes += bytes.len();
+                        inserted_lines += bytes.iter().filter(|&&b| b == b'\n').count();
+                    }
+                    PosOp::Delete { byte_len, .. } => {
+                        deleted_bytes += *byte_len;
+                    }
+                }
+            }
+            json!({
+                "ops": ops.len(),
+                "inserted_bytes": inserted_bytes,
+                "deleted_bytes": deleted_bytes,
+                "inserted_lines": inserted_lines,
+            })
+        }
+        SheetPayload::Whole { size, .. } => json!({ "whole_bytes": size }),
+        SheetPayload::Meta { mode } => json!({ "mode": mode }),
+    }
+}
+
+/// Computes a unified diff (3 lines of context) for UTF-8 text projections.
+/// Returns `None` if identical, binary, or exceeding `budget`.
+pub fn unified_diff(
+    path: &str,
+    before: Option<&Resolved>,
+    after: Option<&Resolved>,
+    budget: &mut i64,
+) -> Option<String> {
+    if before == after {
+        return None;
+    }
+    let before_text = match before {
+        None => "",
+        Some(img) if matches!(img.kind, ContentKind::Text | ContentKind::Symlink) => {
+            std::str::from_utf8(&img.bytes).ok()?
+        }
+        Some(_) => return None,
+    };
+    let after_text = match after {
+        None => "",
+        Some(img) if matches!(img.kind, ContentKind::Text | ContentKind::Symlink) => {
+            std::str::from_utf8(&img.bytes).ok()?
+        }
+        Some(_) => return None,
+    };
+    if before_text == after_text {
+        return None;
+    }
+
+    let input = imara_diff::InternedInput::new(before_text, after_text);
+    let diff = imara_diff::Diff::compute(imara_diff::Algorithm::Histogram, &input);
+    let before_lines: Vec<&str> = before_text.split_inclusive('\n').collect();
+    let after_lines: Vec<&str> = after_text.split_inclusive('\n').collect();
+
+    let ctx: usize = 3;
+    // Collect raw hunks and merge overlapping context windows.
+    let raw_hunks: Vec<(usize, usize, usize, usize)> = diff
+        .hunks()
+        .map(|h| {
+            (
+                h.before.start as usize,
+                h.before.end as usize,
+                h.after.start as usize,
+                h.after.end as usize,
+            )
+        })
+        .collect();
+    if raw_hunks.is_empty() {
+        return None;
+    }
+
+    let mut out = String::new();
+    let old_label = if before.is_none() {
+        "/dev/null".to_owned()
+    } else {
+        format!("a/{path}")
+    };
+    let new_label = if after.is_none() {
+        "/dev/null".to_owned()
+    } else {
+        format!("b/{path}")
+    };
+    out.push_str(&format!("--- {old_label}\n+++ {new_label}\n"));
+
+    let mut idx = 0;
+    while idx < raw_hunks.len() {
+        let mut group_end = idx;
+        while group_end + 1 < raw_hunks.len() {
+            let cur_b_end = raw_hunks[group_end].1;
+            let next_b_start = raw_hunks[group_end + 1].0;
+            if cur_b_end + 2 * ctx >= next_b_start {
+                group_end += 1;
+            } else {
+                break;
+            }
+        }
+        let first = raw_hunks[idx];
+        let last = raw_hunks[group_end];
+        let b_start = first.0.saturating_sub(ctx);
+        let a_start = first.2.saturating_sub(ctx);
+        let b_end = (last.1 + ctx).min(before_lines.len());
+        let a_end = (last.3 + ctx).min(after_lines.len());
+        let b_count = b_end - b_start;
+        let a_count = a_end - a_start;
+        let b_disp = if b_count == 0 { b_start } else { b_start + 1 };
+        let a_disp = if a_count == 0 { a_start } else { a_start + 1 };
+        out.push_str(&format!(
+            "@@ -{b_disp},{b_count} +{a_disp},{a_count} @@\n"
+        ));
+
+        let mut b_cur = b_start;
+        for &(hb_start, hb_end, ha_start, ha_end) in &raw_hunks[idx..=group_end] {
+            while b_cur < hb_start {
+                push_diff_line(&mut out, ' ', before_lines[b_cur]);
+                b_cur += 1;
+            }
+            for &line in &before_lines[hb_start..hb_end] {
+                push_diff_line(&mut out, '-', line);
+            }
+            for &line in &after_lines[ha_start..ha_end] {
+                push_diff_line(&mut out, '+', line);
+            }
+            b_cur = hb_end;
+        }
+        while b_cur < b_end {
+            push_diff_line(&mut out, ' ', before_lines[b_cur]);
+            b_cur += 1;
+        }
+        idx = group_end + 1;
+    }
+
+    if out.len() as i64 > *budget {
+        return None;
+    }
+    *budget -= out.len() as i64;
+    Some(out)
+}
+
+fn push_diff_line(out: &mut String, prefix: char, line: &str) {
+    out.push(prefix);
+    out.push_str(line);
+    if !line.ends_with('\n') {
+        out.push_str("\n\\ No newline at end of file\n");
+    }
+}
+
+pub fn gc_report_json(root: &Path, report: &GcReport) -> Value {
+    json!({
+        "root": root_json(root),
+        "dry_run": report.dry_run,
+        "horizon_days": report.horizon_days,
+        "horizon_lsn": report.horizon_lsn,
+        "pinned_chapters": report.pinned_chapters.iter().map(|c| json!({
+            "id": c.id,
+            "label": c.label,
+            "lsn": c.lsn,
+        })).collect::<Vec<_>>(),
+        "files": report.files.iter().map(|f| json!({
+            "file_id": f.file_id,
+            "path": f.path,
+            "horizon_sheets": f.horizon_sheets,
+            "dropped_sheets": f.dropped_sheets,
+            "status": f.status,
+            "reason": f.reason,
+        })).collect::<Vec<_>>(),
+        "total_horizon_sheets": report.total_horizon_sheets,
+        "total_dropped_sheets": report.total_dropped_sheets,
+        "regeneses_applied": report.regeneses_applied,
+        "unreachable_blobs": report.unreachable_blobs,
+        "blobs_removed": report.blobs_removed,
+        "snapshot_lsn": report.snapshot_lsn,
+        "segments_removed": report.segments_removed,
+    })
 }
 
 pub fn dirop_path(op: &DirOp) -> Value {

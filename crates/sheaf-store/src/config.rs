@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sheaf_core::classify::ClassifyRules;
+use sheaf_core::hazard::ConflictPolicy;
+use sheaf_core::timeline::StaleWritePolicy;
 
 use crate::fs::Fs;
 use crate::wal::{DEFAULT_MAX_BATCH_BYTES, WalOptions};
@@ -44,6 +46,126 @@ pub struct StoreConfig {
     pub materialize: MaterializeConfig,
     pub capture: CaptureConfig,
     pub identity: IdentityConfig,
+    pub conflict: ConflictConfig,
+    pub retention: RetentionConfig,
+    pub agents: AgentsConfig,
+    pub verify: VerifyConfig,
+    pub secrets: SecretsConfig,
+    pub views: ViewsConfig,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ConflictConfig {
+    /// `"strict"`, `"conflict_markers"`, or `"cascade"`.
+    pub policy: String,
+    pub cross_line_boundary_safe: bool,
+    pub cascade_limit: u64,
+    /// `"merge_or_writer_wins"`, `"writer_wins"`, or `"conflict_markers"`.
+    pub stale_write: String,
+}
+
+impl Default for ConflictConfig {
+    fn default() -> Self {
+        ConflictConfig {
+            policy: "strict".to_owned(),
+            cross_line_boundary_safe: true,
+            cascade_limit: 20,
+            stale_write: "merge_or_writer_wins".to_owned(),
+        }
+    }
+}
+
+impl ConflictConfig {
+    pub fn conflict_policy(&self) -> ConflictPolicy {
+        match self.policy.as_str() {
+            "conflict_markers" => ConflictPolicy::ConflictMarkers,
+            "cascade" => ConflictPolicy::Cascade,
+            _ => ConflictPolicy::Strict,
+        }
+    }
+
+    pub fn stale_write_policy(&self) -> StaleWritePolicy {
+        match self.stale_write.as_str() {
+            "writer_wins" => StaleWritePolicy::WriterWins,
+            "conflict_markers" => StaleWritePolicy::ConflictMarkers,
+            _ => StaleWritePolicy::MergeOrWriterWins,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RetentionConfig {
+    /// Retention horizon in days; `None` means infinite retention (§6.2).
+    pub horizon_days: Option<u64>,
+    pub compact_within_chapters_older_than_days: u64,
+}
+
+impl Default for RetentionConfig {
+    fn default() -> Self {
+        RetentionConfig {
+            horizon_days: None,
+            compact_within_chapters_older_than_days: 30,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentsConfig {
+    /// Actors an agent is permitted to undo/redo/rewind/compact (§7).
+    /// `"self"` matches the calling agent's own actor; `"*"` or `"all"` allows all.
+    pub may_undo_actors: Vec<String>,
+}
+
+impl Default for AgentsConfig {
+    fn default() -> Self {
+        AgentsConfig {
+            may_undo_actors: vec!["self".to_owned()],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VerifyConfig {
+    pub command: String,
+    pub timeout_s: u64,
+    /// `"report"` or `"revert"` (§3.6.3).
+    pub on_fail: String,
+}
+
+impl Default for VerifyConfig {
+    fn default() -> Self {
+        VerifyConfig {
+            command: String::new(),
+            timeout_s: 120,
+            on_fail: "report".to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct SecretsConfig {
+    pub scan: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ViewsConfig {
+    pub root: String,
+    pub shared_readonly: Vec<String>,
+}
+
+impl Default for ViewsConfig {
+    fn default() -> Self {
+        ViewsConfig {
+            root: ".sheaf/views/{view}".to_owned(),
+            shared_readonly: vec!["node_modules/".to_owned()],
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -214,6 +336,157 @@ impl StoreConfig {
             )?;
             reject_unknown_keys(&path, "identity", section, &["reuse_window_ms"])?;
         }
+        if let Some(section) = table.get("conflict") {
+            let section = as_table(&path, "conflict", section)?;
+            if let Some(val) = section.get("policy") {
+                let s = val
+                    .as_str()
+                    .ok_or_else(|| invalid(&path, "conflict", "policy", "expected a string"))?;
+                match s {
+                    "strict" | "conflict_markers" | "cascade" => config.conflict.policy = s.to_owned(),
+                    other => {
+                        return Err(invalid(
+                            &path,
+                            "conflict",
+                            "policy",
+                            format!("unknown conflict policy {other:?}"),
+                        ));
+                    }
+                }
+            }
+            if let Some(val) = section.get("cross_line_boundary_safe") {
+                config.conflict.cross_line_boundary_safe = val.as_bool().ok_or_else(|| {
+                    invalid(&path, "conflict", "cross_line_boundary_safe", "expected a boolean")
+                })?;
+            }
+            config.conflict.cascade_limit = unsigned_field(
+                &path,
+                "conflict",
+                "cascade_limit",
+                section,
+                config.conflict.cascade_limit,
+                u64::MAX,
+            )?;
+            if let Some(val) = section.get("stale_write") {
+                let s = val
+                    .as_str()
+                    .ok_or_else(|| invalid(&path, "conflict", "stale_write", "expected a string"))?;
+                match s {
+                    "merge_or_writer_wins" | "writer_wins" | "conflict_markers" => {
+                        config.conflict.stale_write = s.to_owned();
+                    }
+                    other => {
+                        return Err(invalid(
+                            &path,
+                            "conflict",
+                            "stale_write",
+                            format!("unknown stale_write policy {other:?}"),
+                        ));
+                    }
+                }
+            }
+            reject_unknown_keys(
+                &path,
+                "conflict",
+                section,
+                &["policy", "cross_line_boundary_safe", "cascade_limit", "stale_write"],
+            )?;
+        }
+        if let Some(section) = table.get("retention") {
+            let section = as_table(&path, "retention", section)?;
+            if let Some(val) = section.get("horizon_days") {
+                config.retention.horizon_days = Some(unsigned_value(
+                    &path,
+                    "retention",
+                    "horizon_days",
+                    val,
+                    u64::MAX,
+                )?);
+            }
+            config.retention.compact_within_chapters_older_than_days = unsigned_field(
+                &path,
+                "retention",
+                "compact_within_chapters_older_than_days",
+                section,
+                config.retention.compact_within_chapters_older_than_days,
+                u64::MAX,
+            )?;
+            reject_unknown_keys(
+                &path,
+                "retention",
+                section,
+                &["horizon_days", "compact_within_chapters_older_than_days"],
+            )?;
+        }
+        if let Some(section) = table.get("agents") {
+            let section = as_table(&path, "agents", section)?;
+            if let Some(val) = section.get("may_undo_actors") {
+                config.agents.may_undo_actors = string_array_value(
+                    &path,
+                    "agents",
+                    "may_undo_actors",
+                    val,
+                )?;
+            }
+            reject_unknown_keys(&path, "agents", section, &["may_undo_actors"])?;
+        }
+        if let Some(section) = table.get("verify") {
+            let section = as_table(&path, "verify", section)?;
+            if let Some(val) = section.get("command") {
+                config.verify.command = val
+                    .as_str()
+                    .ok_or_else(|| invalid(&path, "verify", "command", "expected a string"))?
+                    .to_owned();
+            }
+            config.verify.timeout_s = unsigned_field(
+                &path,
+                "verify",
+                "timeout_s",
+                section,
+                config.verify.timeout_s,
+                u64::MAX,
+            )?;
+            if let Some(val) = section.get("on_fail") {
+                let s = val
+                    .as_str()
+                    .ok_or_else(|| invalid(&path, "verify", "on_fail", "expected a string"))?;
+                match s {
+                    "report" | "revert" => config.verify.on_fail = s.to_owned(),
+                    other => {
+                        return Err(invalid(
+                            &path,
+                            "verify",
+                            "on_fail",
+                            format!("unknown verify.on_fail {other:?}; expected \"report\" or \"revert\""),
+                        ));
+                    }
+                }
+            }
+            reject_unknown_keys(&path, "verify", section, &["command", "timeout_s", "on_fail"])?;
+        }
+        if let Some(section) = table.get("secrets") {
+            let section = as_table(&path, "secrets", section)?;
+            if let Some(val) = section.get("scan") {
+                config.secrets.scan = val
+                    .as_bool()
+                    .ok_or_else(|| invalid(&path, "secrets", "scan", "expected a boolean"))?;
+            }
+            reject_unknown_keys(&path, "secrets", section, &["scan"])?;
+        }
+        if let Some(section) = table.get("views") {
+            let section = as_table(&path, "views", section)?;
+            if let Some(val) = section.get("root") {
+                config.views.root = val
+                    .as_str()
+                    .ok_or_else(|| invalid(&path, "views", "root", "expected a string"))?
+                    .to_owned();
+            }
+            if let Some(val) = section.get("shared_readonly") {
+                config.views.shared_readonly =
+                    string_array_value(&path, "views", "shared_readonly", val)?;
+            }
+            reject_unknown_keys(&path, "views", section, &["root", "shared_readonly"])?;
+        }
         Ok(config)
     }
 
@@ -368,6 +641,25 @@ fn reject_unknown_keys(
     Ok(())
 }
 
+fn string_array_value(
+    path: &Path,
+    section: &str,
+    key: &str,
+    value: &toml::Value,
+) -> Result<Vec<String>, ConfigError> {
+    let arr = value
+        .as_array()
+        .ok_or_else(|| invalid(path, section, key, "expected an array of strings"))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item
+            .as_str()
+            .ok_or_else(|| invalid(path, section, key, "expected an array of strings"))?;
+        out.push(s.to_owned());
+    }
+    Ok(out)
+}
+
 fn invalid(
     path: &Path,
     section: &str,
@@ -450,7 +742,7 @@ max_text_bytes = 4194304
 settle_ms = 50
 max_text_bytes = 1024
 
-[retention]
+[unrelated_section]
 horizon = 3
 "#,
             ),

@@ -21,11 +21,13 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use sheaf_capture::ring::RecoveryRing;
 use sheaf_core::content::{Resolved, resolve};
-use sheaf_core::dirop::RelPath;
+use sheaf_core::dirop::{DirOpKind, RelPath};
 use sheaf_core::ids::{FileId, Lsn};
 use sheaf_core::sheet::SheetFlags;
 use sheaf_store::fs::RealFs;
 use sheaf_store::store::{ReadOnlyStore, Store};
+use sheafd::lock::WriterLock;
+use sheafd::refs;
 use sheafd::views;
 
 use crate::error::CliError;
@@ -47,11 +49,64 @@ pub fn serve(root: &Path, method: &str, params: &Value) -> Result<Value, CliErro
         "diff" => diff(&store, root, params),
         "doctor" => Ok(doctor(&store, root)),
         "recover" => recover(&store, root, params),
+        "branch" => branch_list(&store, root, params),
         other => Err(CliError::new(
             "internal",
             format!("offline serving does not handle `{other}`"),
         )),
     }
+}
+
+/// Offline `sheaf doctor --repair`: takes the store's exclusive writer lock
+/// (refusing if a daemon is running) and runs [`Store::repair`] (§6.1).
+pub fn repair(root: &Path) -> Result<Value, CliError> {
+    let _lock = WriterLock::acquire(&root.join(".sheaf").join("run")).map_err(|err| {
+        CliError::new(
+            "already_running",
+            format!("cannot repair while a daemon or another writer holds the store lock: {err}"),
+        )
+    })?;
+    let report = Store::repair(Arc::new(RealFs), root.to_path_buf()).map_err(|err| {
+        CliError::new("repair", format!("store repair failed: {err}"))
+    })?;
+    Ok(json!({
+        "root": sheafd::error::root_json(root),
+        "repaired": true,
+        "old_generation": report.old_generation,
+        "new_generation": report.new_generation,
+        "valid_cut": report.valid_cut,
+        "allocation_bound": report.allocation_bound,
+        "next_lsn": report.next_lsn,
+        "records_replayed": report.records_replayed,
+        "blobs_copied": report.blobs_copied,
+    }))
+}
+
+fn branch_list(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, CliError> {
+    if params.get("action").and_then(Value::as_str) != Some("list") {
+        return Err(CliError::new(
+            "daemon_unreachable",
+            "mutating branch actions require a running daemon (`sheaf daemon start`)",
+        ));
+    }
+    let branches: Vec<Value> = store
+        .timeline()
+        .branches()
+        .iter()
+        .map(|(name, b)| {
+            json!({
+                "name": name,
+                "view": b.view,
+                "at": b.at,
+                "files": b.masks.len(),
+            })
+        })
+        .collect();
+    Ok(json!({
+        "root": sheafd::error::root_json(root),
+        "action": "list",
+        "branches": branches,
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -96,6 +151,7 @@ fn log(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, CliE
             limit.min(MAX_LOG_LIMIT as u64) as usize
         }
     };
+    let follow = params.get("follow").and_then(Value::as_bool).unwrap_or(false);
     let filter = match params.get("path").and_then(Value::as_str) {
         None => None,
         Some(path) => Some(
@@ -107,10 +163,37 @@ fn log(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, CliE
     let paths = timeline
         .path_state(0)
         .map_err(|err| CliError::new("store", format!("path state unavailable: {err}")))?;
+    let dir_mask = timeline
+        .dir_mask(0)
+        .map_err(|err| CliError::new("store", format!("dir mask unavailable: {err}")))?;
     let actors = timeline.actors();
+    let followed_files: Option<std::collections::BTreeSet<FileId>> = if follow {
+        filter.as_ref().map(|f| {
+            let mut set = std::collections::BTreeSet::new();
+            for (fid, entry) in paths.iter() {
+                if entry.path.starts_with(f) {
+                    set.insert(fid);
+                }
+            }
+            for op in timeline.dir_log().ops() {
+                let matches = match &op.kind {
+                    DirOpKind::Link { path, .. } => path.starts_with(f),
+                    DirOpKind::Move { from, to } => from.starts_with(f) || to.starts_with(f),
+                    DirOpKind::Unlink => false,
+                };
+                if matches {
+                    set.insert(op.file_id);
+                }
+            }
+            set
+        })
+    } else {
+        None
+    };
     let mut entries: Vec<Value> = Vec::new();
     for file in timeline.file_ids() {
         let path = paths.path_of(file).map(|path| path.as_str().to_owned());
+        let live_mask = timeline.mask(0, file).unwrap_or_default();
         let Some(dag) = timeline.file_dag(file) else {
             continue;
         };
@@ -120,7 +203,9 @@ fn log(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, CliE
                 "kind": "sheet",
                 "file_id": file,
                 "path": path,
+                "on": live_mask.contains(sheet.id),
                 "actor": actors.name(sheet.actor),
+                "timestamp_ns": sheet.timestamp_ns,
                 "op_group": timeline.op_group_of(sheet.id).or(sheet.op_group),
                 "flags": {
                     "stale_write": sheet.flags.contains(SheetFlags::STALE_WRITE),
@@ -128,6 +213,7 @@ fn log(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, CliE
                 },
                 "content_kind": views::content_kind_name(&sheet.payload),
                 "size": views::sheet_size(sheet),
+                "diff_stats": views::sheet_diff_stats(sheet),
             }));
         }
     }
@@ -138,6 +224,7 @@ fn log(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, CliE
             "file_id": op.file_id,
             "path": views::dirop_path(op),
             "op": views::dirop_kind_name(op),
+            "on": dir_mask.contains(op.id),
         }));
     }
     for chapter in timeline.chapters() {
@@ -163,7 +250,13 @@ fn log(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, CliE
     // Newest first.
     entries.sort_by_key(|entry| entry["lsn"].as_u64().unwrap_or(0));
     entries.reverse();
-    if let Some(filter) = &filter {
+    if let Some(ref set) = followed_files {
+        entries.retain(|entry| {
+            entry["file_id"]
+                .as_u64()
+                .is_some_and(|fid| set.contains(&fid))
+        });
+    } else if let Some(filter) = &filter {
         let prefix = filter.as_str();
         entries.retain(|entry| {
             entry["path"]
@@ -186,17 +279,20 @@ fn log(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, CliE
 // ---------------------------------------------------------------------------
 
 fn diff(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, CliError> {
+    let timeline = store.timeline();
+    let records = store.records();
+    let now = refs::now_ns();
     let to = match params.get("to") {
-        None => store.timeline().last_lsn(),
-        Some(value) => value
-            .as_u64()
-            .ok_or_else(|| CliError::new("invalid_params", "diff `to` must be a non-negative integer"))?,
+        None => timeline.last_lsn(),
+        Some(value) => refs::resolve_json_ref(value, timeline, records, now)
+            .map_err(|err| CliError::new("invalid_params", err.to_string()))?
+            .lsn,
     };
     let from = match params.get("from") {
         None => 0,
-        Some(value) => value
-            .as_u64()
-            .ok_or_else(|| CliError::new("invalid_params", "diff `from` must be a non-negative integer"))?,
+        Some(value) => refs::resolve_json_ref(value, timeline, records, now)
+            .map_err(|err| CliError::new("invalid_params", err.to_string()))?
+            .lsn,
     };
     if from > to {
         return Err(CliError::with_data(
@@ -212,12 +308,12 @@ fn diff(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, Cli
                 .map_err(|err| CliError::new("invalid_params", format!("invalid diff path: {err}")))?,
         ),
     };
-    let timeline = store.timeline();
     let paths = timeline
         .path_state(0)
         .map_err(|err| CliError::new("store", format!("path state unavailable: {err}")))?;
     let mut files = Vec::new();
     let mut text_budget = MAX_DIFF_TEXT_BYTES;
+    let mut diff_budget = MAX_DIFF_TEXT_BYTES;
     let mut truncated = false;
     for file in timeline.file_ids() {
         if files.len() >= MAX_DIFF_FILES {
@@ -229,18 +325,31 @@ fn diff(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, Cli
         if before.is_none() && after.is_none() {
             continue;
         }
+        let path_str = paths.path_of(file).map(|path| path.as_str());
         if let Some(filter) = &filter {
             let under = paths.path_of(file).is_some_and(|path| path.starts_with(filter));
             if !under {
                 continue;
             }
         }
+        let changed = before != after;
+        let unified = if changed {
+            views::unified_diff(
+                path_str.unwrap_or("<unlinked>"),
+                before.as_ref(),
+                after.as_ref(),
+                &mut diff_budget,
+            )
+        } else {
+            None
+        };
         files.push(json!({
-            "path": paths.path_of(file).map(|path| json!(path.as_str())).unwrap_or(Value::Null),
+            "path": path_str.map(|p| json!(p)).unwrap_or(Value::Null),
             "file_id": file,
-            "changed": before != after,
+            "changed": changed,
             "before": views::image_json(before.as_ref(), &mut text_budget),
             "after": views::image_json(after.as_ref(), &mut text_budget),
+            "unified_diff": unified,
         }));
     }
     Ok(json!({

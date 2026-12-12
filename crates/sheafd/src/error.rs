@@ -78,11 +78,14 @@ pub fn daemon_error_to_rpc(err: DaemonError) -> RpcError {
     }
 }
 
-/// Maps a [`PlanError`] into a structured RPC error. A policy refusal carries
-/// every hazard across all files (§3.9 step 1, I5).
-pub fn plan_error_to_rpc(err: PlanError) -> RpcError {
+/// Maps a [`PlanError`] into a structured RPC error, enriching hazards with
+/// paths and actors from `timeline` (§7).
+pub fn plan_error_to_rpc_with_timeline(
+    err: PlanError,
+    timeline: &sheaf_core::timeline::Timeline,
+) -> RpcError {
     match err {
-        PlanError::Refused(refusal) => refusal_to_rpc(*refusal),
+        PlanError::Refused(refusal) => refusal_to_rpc_with_timeline(*refusal, Some(timeline)),
         PlanError::Timeline(err) => timeline_error_to_rpc(err),
         other => RpcError {
             code: codes::INTERNAL.to_owned(),
@@ -92,7 +95,24 @@ pub fn plan_error_to_rpc(err: PlanError) -> RpcError {
     }
 }
 
-fn refusal_to_rpc(refusal: Refusal) -> RpcError {
+/// Maps a [`PlanError`] into a structured RPC error. A policy refusal carries
+/// every hazard across all files (§3.9 step 1, I5).
+pub fn plan_error_to_rpc(err: PlanError) -> RpcError {
+    match err {
+        PlanError::Refused(refusal) => refusal_to_rpc_with_timeline(*refusal, None),
+        PlanError::Timeline(err) => timeline_error_to_rpc(err),
+        other => RpcError {
+            code: codes::INTERNAL.to_owned(),
+            message: format!("transaction planning failed: {other}"),
+            data: None,
+        },
+    }
+}
+
+fn refusal_to_rpc_with_timeline(
+    refusal: Refusal,
+    timeline: Option<&sheaf_core::timeline::Timeline>,
+) -> RpcError {
     RpcError {
         code: codes::REJECTED.to_owned(),
         message: format!(
@@ -102,7 +122,11 @@ fn refusal_to_rpc(refusal: Refusal) -> RpcError {
         ),
         data: Some(json!({
             "policy": policy_name(refusal.policy),
-            "hazards": refusal.hazards.iter().map(hazard_json).collect::<Vec<_>>(),
+            "hazards": refusal
+                .hazards
+                .iter()
+                .map(|h| hazard_json_with_timeline(h, timeline))
+                .collect::<Vec<_>>(),
         })),
     }
 }
@@ -117,6 +141,37 @@ fn policy_name(policy: ConflictPolicy) -> &'static str {
 
 /// One hazard as a structured JSON object (§7: `{path, line_range, kind, sheets, actors}`).
 pub fn hazard_json(hazard: &Hazard) -> Value {
+    hazard_json_with_timeline(hazard, None)
+}
+
+pub fn hazard_json_with_timeline(
+    hazard: &Hazard,
+    timeline: Option<&sheaf_core::timeline::Timeline>,
+) -> Value {
+    let resolve_path = |file: u64| -> Value {
+        timeline
+            .and_then(|tl| tl.path_state(0).ok())
+            .and_then(|ps| ps.path_of(file).map(|p| json!(p.as_str())))
+            .unwrap_or(Value::Null)
+    };
+    let resolve_actors = |sheets: &[u64]| -> Vec<String> {
+        let Some(tl) = timeline else {
+            return Vec::new();
+        };
+        let mut names = std::collections::BTreeSet::new();
+        for &sid in sheets {
+            if let Some(file) = tl.sheet_file(sid) {
+                if let Some(dag) = tl.file_dag(file) {
+                    if let Some(sheet) = dag.get(sid) {
+                        if let Some(name) = tl.actors().name(sheet.actor) {
+                            names.insert(name.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        names.into_iter().collect()
+    };
     match hazard {
         Hazard::OrphanedEdit {
             file,
@@ -124,49 +179,82 @@ pub fn hazard_json(hazard: &Hazard) -> Value {
             undone,
             kind,
             lines,
-        } => json!({
-            "kind": "orphaned_edit",
-            "file": file,
-            "sheet": sheet,
-            "undone": undone,
-            "orphan_kind": format!("{kind:?}"),
-            "lines": [lines.start, lines.end],
-        }),
+        } => {
+            let sheets = [*sheet, *undone];
+            json!({
+                "kind": "orphaned_edit",
+                "file": file,
+                "path": resolve_path(*file),
+                "sheet": sheet,
+                "undone": undone,
+                "sheets": sheets,
+                "actors": resolve_actors(&sheets),
+                "orphan_kind": format!("{kind:?}"),
+                "lines": [lines.start, lines.end],
+                "line_range": [lines.start, lines.end],
+            })
+        }
         Hazard::ResurrectionCollision {
             file,
             undone,
             colliding,
             lines,
-        } => json!({
-            "kind": "resurrection_collision",
-            "file": file,
-            "undone": undone,
-            "colliding": colliding,
-            "lines": [lines.start, lines.end],
-        }),
-        Hazard::ConcurrentOverlap { file, a, b, lines } => json!({
-            "kind": "concurrent_overlap",
-            "file": file,
-            "sheets": [a, b],
-            "lines": [lines.start, lines.end],
-        }),
+        } => {
+            let sheets = [*undone, *colliding];
+            json!({
+                "kind": "resurrection_collision",
+                "file": file,
+                "path": resolve_path(*file),
+                "undone": undone,
+                "colliding": colliding,
+                "sheets": sheets,
+                "actors": resolve_actors(&sheets),
+                "lines": [lines.start, lines.end],
+                "line_range": [lines.start, lines.end],
+            })
+        }
+        Hazard::ConcurrentOverlap { file, a, b, lines } => {
+            let sheets = [*a, *b];
+            json!({
+                "kind": "concurrent_overlap",
+                "file": file,
+                "path": resolve_path(*file),
+                "sheets": sheets,
+                "actors": resolve_actors(&sheets),
+                "lines": [lines.start, lines.end],
+                "line_range": [lines.start, lines.end],
+            })
+        }
         Hazard::PathCollision { path, files } => json!({
             "kind": "path_collision",
             "path": path.as_str(),
             "files": files,
+            "sheets": [],
+            "actors": [],
         }),
         Hazard::PathDependency { file, dirop, kind } => json!({
             "kind": "path_dependency",
             "file": file,
+            "path": resolve_path(*file),
             "dirop": dirop,
+            "sheets": [],
+            "actors": [],
             "dependency_kind": format!("{kind:?}"),
         }),
     }
 }
 
 /// Maps planning input errors: unknown ids and untracked paths are caller
-/// errors (`invalid_params`); anything else is internal.
+/// errors (`invalid_params`); expired historical references map to
+/// `expired_reference`; anything else is internal.
 fn timeline_error_to_rpc(err: TimelineError) -> RpcError {
+    if matches!(err, TimelineError::ExpiredReference { .. }) {
+        return RpcError {
+            code: codes::EXPIRED_REFERENCE.to_owned(),
+            message: format!("transaction planning failed: {err}"),
+            data: None,
+        };
+    }
     let caller_error = match &err {
         TimelineError::UnknownSheet(_)
         | TimelineError::UnknownDirOp(_)

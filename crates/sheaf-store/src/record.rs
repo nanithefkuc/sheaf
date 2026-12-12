@@ -61,6 +61,16 @@ pub enum RecordKind {
     /// A confirmed OpGroup's authoritative explicit membership (Phase 2).
     /// The group id is the record's own Lsn, allocated before publication.
     OpGroup = 15,
+    /// Removes a named branch (Phase 3, §5.1).
+    BranchDelete = 16,
+    /// Spawns a child View (Phase 3, §5.2).
+    ViewSpawn = 17,
+    /// Drops a non-primary View (Phase 3, §5.2).
+    ViewDrop = 18,
+    /// Records a Git commit frame pairing a commit SHA with its Lsn span (Phase 3, §5.4).
+    CommitFrame = 19,
+    /// Secret-free purge marker written at the start of a purged generation (Phase 3, §8.3).
+    Purge = 20,
 }
 
 /// Whether a reader must understand a kind.
@@ -75,7 +85,7 @@ pub enum KindClass {
 pub const FLAG_SKIPPABLE: u16 = 0x0001;
 
 impl RecordKind {
-    pub const ALL: [RecordKind; 15] = [
+    pub const ALL: [RecordKind; 20] = [
         RecordKind::Sheet,
         RecordKind::MaskTransition,
         RecordKind::DirMaskTransition,
@@ -91,6 +101,11 @@ impl RecordKind {
         RecordKind::Repair,
         RecordKind::Branch,
         RecordKind::OpGroup,
+        RecordKind::BranchDelete,
+        RecordKind::ViewSpawn,
+        RecordKind::ViewDrop,
+        RecordKind::CommitFrame,
+        RecordKind::Purge,
     ];
 
     pub const fn code(self) -> u16 {
@@ -114,6 +129,11 @@ impl RecordKind {
             13 => Some(RecordKind::Repair),
             14 => Some(RecordKind::Branch),
             15 => Some(RecordKind::OpGroup),
+            16 => Some(RecordKind::BranchDelete),
+            17 => Some(RecordKind::ViewSpawn),
+            18 => Some(RecordKind::ViewDrop),
+            19 => Some(RecordKind::CommitFrame),
+            20 => Some(RecordKind::Purge),
             _ => None,
         }
     }
@@ -153,6 +173,11 @@ impl RecordKind {
             RecordKind::Repair => "repair",
             RecordKind::Branch => "branch",
             RecordKind::OpGroup => "op-group",
+            RecordKind::BranchDelete => "branch-delete",
+            RecordKind::ViewSpawn => "view-spawn",
+            RecordKind::ViewDrop => "view-drop",
+            RecordKind::CommitFrame => "commit-frame",
+            RecordKind::Purge => "purge",
         }
     }
 }
@@ -324,6 +349,35 @@ pub enum Record {
     /// record; replay registers it with
     /// [`sheaf_core::timeline::Timeline::apply_op_group`].
     OpGroup { group: OpGroupId, sheets: Vec<SheetId> },
+    /// Deletes a named branch (Phase 3, §5.1).
+    BranchDelete { name: String },
+    /// Spawns a child View from `parent` at `at_lsn` (Phase 3, §5.2).
+    ViewSpawn {
+        view: ViewId,
+        name: String,
+        parent: ViewId,
+        at_lsn: Lsn,
+        root: String,
+    },
+    /// Drops a non-primary View (Phase 3, §5.2).
+    ViewDrop { view: ViewId, name: String },
+    /// Pairs a Git commit SHA with the Lsn span since the previous commit frame (§5.4).
+    CommitFrame {
+        sha: String,
+        start_lsn: Lsn,
+        end_lsn: Lsn,
+        branch: Option<String>,
+        message: String,
+        amended: bool,
+    },
+    /// Secret-free purge marker written as the first suffix record of a purged generation (§8.3).
+    Purge {
+        cut_lsn: Lsn,
+        redacted_files: u64,
+        redacted_sheets: u64,
+        redacted_blobs: u64,
+        rule_count: u64,
+    },
 }
 
 /// `Record`'s equality is structural, and every payload leaf is `Eq`:
@@ -351,6 +405,11 @@ impl Record {
             Record::Repair { .. } => RecordKind::Repair,
             Record::Branch { .. } => RecordKind::Branch,
             Record::OpGroup { .. } => RecordKind::OpGroup,
+            Record::BranchDelete { .. } => RecordKind::BranchDelete,
+            Record::ViewSpawn { .. } => RecordKind::ViewSpawn,
+            Record::ViewDrop { .. } => RecordKind::ViewDrop,
+            Record::CommitFrame { .. } => RecordKind::CommitFrame,
+            Record::Purge { .. } => RecordKind::Purge,
         }
     }
 
@@ -518,6 +577,54 @@ impl RecordCodec {
                     sheets: sheets.clone(),
                 })?
             }
+            Record::BranchDelete { name } => encode_value(&BranchDeleteWire {
+                name: name.clone(),
+            })?,
+            Record::ViewSpawn {
+                view,
+                name,
+                parent,
+                at_lsn,
+                root,
+            } => encode_value(&ViewSpawnWire {
+                view: *view,
+                name: name.clone(),
+                parent: *parent,
+                at_lsn: *at_lsn,
+                root: root.clone(),
+            })?,
+            Record::ViewDrop { view, name } => encode_value(&ViewDropWire {
+                view: *view,
+                name: name.clone(),
+            })?,
+            Record::CommitFrame {
+                sha,
+                start_lsn,
+                end_lsn,
+                branch,
+                message,
+                amended,
+            } => encode_value(&CommitFrameWire {
+                sha: sha.clone(),
+                start_lsn: *start_lsn,
+                end_lsn: *end_lsn,
+                branch: branch.clone(),
+                message: message.clone(),
+                amended: *amended,
+            })?,
+            Record::Purge {
+                cut_lsn,
+                redacted_files,
+                redacted_sheets,
+                redacted_blobs,
+                rule_count,
+            } => encode_value(&PurgeWire {
+                cut_lsn: *cut_lsn,
+                redacted_files: *redacted_files,
+                redacted_sheets: *redacted_sheets,
+                redacted_blobs: *redacted_blobs,
+                rule_count: *rule_count,
+            })?,
         };
         if payload.len() > u32::MAX as usize {
             return Err(RecordError::PayloadTooLarge { len: payload.len() });
@@ -638,6 +745,48 @@ impl RecordCodec {
                 Record::OpGroup {
                     group: wire.group,
                     sheets: wire.sheets,
+                }
+            }
+            RecordKind::BranchDelete => {
+                let wire: BranchDeleteWire = decode("branch-delete", payload)?;
+                Record::BranchDelete { name: wire.name }
+            }
+            RecordKind::ViewSpawn => {
+                let wire: ViewSpawnWire = decode("view-spawn", payload)?;
+                Record::ViewSpawn {
+                    view: wire.view,
+                    name: wire.name,
+                    parent: wire.parent,
+                    at_lsn: wire.at_lsn,
+                    root: wire.root,
+                }
+            }
+            RecordKind::ViewDrop => {
+                let wire: ViewDropWire = decode("view-drop", payload)?;
+                Record::ViewDrop {
+                    view: wire.view,
+                    name: wire.name,
+                }
+            }
+            RecordKind::CommitFrame => {
+                let wire: CommitFrameWire = decode("commit-frame", payload)?;
+                Record::CommitFrame {
+                    sha: wire.sha,
+                    start_lsn: wire.start_lsn,
+                    end_lsn: wire.end_lsn,
+                    branch: wire.branch,
+                    message: wire.message,
+                    amended: wire.amended,
+                }
+            }
+            RecordKind::Purge => {
+                let wire: PurgeWire = decode("purge", payload)?;
+                Record::Purge {
+                    cut_lsn: wire.cut_lsn,
+                    redacted_files: wire.redacted_files,
+                    redacted_sheets: wire.redacted_sheets,
+                    redacted_blobs: wire.redacted_blobs,
+                    rule_count: wire.rule_count,
                 }
             }
         };
@@ -841,6 +990,45 @@ struct RepairWire {
 struct OpGroupWire {
     group: OpGroupId,
     sheets: Vec<SheetId>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct BranchDeleteWire {
+    name: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ViewSpawnWire {
+    view: ViewId,
+    name: String,
+    parent: ViewId,
+    at_lsn: Lsn,
+    root: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ViewDropWire {
+    view: ViewId,
+    name: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CommitFrameWire {
+    sha: String,
+    start_lsn: Lsn,
+    end_lsn: Lsn,
+    branch: Option<String>,
+    message: String,
+    amended: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PurgeWire {
+    cut_lsn: Lsn,
+    redacted_files: u64,
+    redacted_sheets: u64,
+    redacted_blobs: u64,
+    rule_count: u64,
 }
 
 #[cfg(test)]

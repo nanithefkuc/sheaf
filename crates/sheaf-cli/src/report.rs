@@ -22,9 +22,13 @@ pub fn print_result(label: &str, value: &Value, json_mode: bool) -> Result<(), C
         "log" => format_log(value),
         "diff" => format_diff(value),
         "doctor" => format_doctor(value),
+        "doctor_repair" => format_doctor_repair(value),
         "recover" => format_recover(value),
         "chapter" => format_chapter(value),
         "undo" | "redo" | "rewind" => format_mutation(value),
+        "compact" => format_compact(value),
+        "gc" => format_gc(value),
+        "branch" => format_branch(value),
         "up" => format_up(value),
         "down" => format_down(value),
         "shutdown" => format_shutdown(value),
@@ -154,13 +158,36 @@ fn format_log(value: &Value) -> String {
             Some("sheet") => {
                 let path = get_str(entry, "path").unwrap_or("-");
                 let actor = get_str(entry, "actor").unwrap_or("-");
-                let size = entry.get("size").cloned().unwrap_or(Value::Null);
-                lines.push(format!("lsn {lsn}: sheet {path} (actor {actor}, {size} bytes)"));
+                let badge = match entry.get("on").and_then(Value::as_bool) {
+                    Some(true) => "[ON] ",
+                    Some(false) => "[OFF]",
+                    None => "",
+                };
+                let stats = match entry.get("diff_stats") {
+                    Some(st) if st.get("inserted_bytes").is_some() => {
+                        let ins = st["inserted_bytes"].as_u64().unwrap_or(0);
+                        let del = st["deleted_bytes"].as_u64().unwrap_or(0);
+                        format!(" +{ins}B/-{del}B")
+                    }
+                    Some(st) if st.get("whole_bytes").is_some() => {
+                        let sz = st["whole_bytes"].as_u64().unwrap_or(0);
+                        format!(" {sz}B")
+                    }
+                    _ => String::new(),
+                };
+                lines.push(format!(
+                    "lsn {lsn}: {badge} sheet {path} (actor {actor}{stats})"
+                ));
             }
             Some("dirop") => {
                 let path = get_str(entry, "path").unwrap_or("-");
                 let op = get_str(entry, "op").unwrap_or("?");
-                lines.push(format!("lsn {lsn}: dirop {path} ({op})"));
+                let badge = match entry.get("on").and_then(Value::as_bool) {
+                    Some(true) => "[ON] ",
+                    Some(false) => "[OFF]",
+                    None => "",
+                };
+                lines.push(format!("lsn {lsn}: {badge} dirop {path} ({op})"));
             }
             Some("chapter") => {
                 let label = get_str(entry, "label").unwrap_or("?");
@@ -204,12 +231,16 @@ fn format_diff(value: &Value) -> String {
             lines.push(format!("{path}: unchanged"));
             continue;
         }
-        lines.push(format!("{path}:"));
-        lines.push(format!(
-            "  before: {}",
-            describe_image(file.get("before"), "absent")
-        ));
-        lines.push(format!("  after:  {}", describe_image(file.get("after"), "absent")));
+        if let Some(unified) = get_str(file, "unified_diff") {
+            lines.push(unified.trim_end_matches('\n').to_owned());
+        } else {
+            lines.push(format!("{path}:"));
+            lines.push(format!(
+                "  before: {}",
+                describe_image(file.get("before"), "absent")
+            ));
+            lines.push(format!("  after:  {}", describe_image(file.get("after"), "absent")));
+        }
     }
     if value.get("truncated").and_then(Value::as_bool) == Some(true) {
         lines.push("(truncated)".to_owned());
@@ -354,6 +385,26 @@ fn format_chapter(value: &Value) -> String {
 }
 
 fn format_mutation(value: &Value) -> String {
+    if value.get("dry_run").and_then(Value::as_bool) == Some(true) {
+        let mut lines = Vec::new();
+        let kind = get_str(value, "kind").unwrap_or("mutation");
+        let empty = value.get("empty").and_then(Value::as_bool).unwrap_or(false);
+        lines.push(format!("dry-run ({kind}): {}", if empty { "no changes" } else { "planned" }));
+        if let Some(actors) = value.get("actors_involved").and_then(Value::as_array) {
+            let names: Vec<&str> = actors.iter().filter_map(Value::as_str).collect();
+            if !names.is_empty() {
+                lines.push(format!("actors:  {}", names.join(", ")));
+            }
+        }
+        if let Some(writes) = value.get("writes").and_then(Value::as_array) {
+            for w in writes {
+                let path = get_str(w, "path").unwrap_or("?");
+                let action = get_str(w, "action").unwrap_or("?");
+                lines.push(format!("  {action}: {path}"));
+            }
+        }
+        return lines.join("\n");
+    }
     let mut lines = Vec::new();
     match value.get("txn") {
         Some(Value::Null) => lines.push("txn:     none".to_owned()),
@@ -380,6 +431,109 @@ fn format_mutation(value: &Value) -> String {
         return fallback(value);
     }
     lines.join("\n")
+}
+
+fn format_doctor_repair(value: &Value) -> String {
+    let old_gen = value.get("old_generation").cloned().unwrap_or(Value::Null);
+    let new_gen = value.get("new_generation").cloned().unwrap_or(Value::Null);
+    let valid_cut = value.get("valid_cut").cloned().unwrap_or(Value::Null);
+    let next_lsn = value.get("next_lsn").cloned().unwrap_or(Value::Null);
+    let records = value.get("records_replayed").cloned().unwrap_or(Value::Null);
+    let blobs = value.get("blobs_copied").cloned().unwrap_or(Value::Null);
+    format!(
+        "repaired: gen {old_gen} -> gen {new_gen}\nvalid cut: {valid_cut}, next_lsn: {next_lsn}\nreplayed: {records} records, copied: {blobs} blobs"
+    )
+}
+
+fn format_compact(value: &Value) -> String {
+    let dry = value.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+    let from = value.get("from").cloned().unwrap_or(Value::Null);
+    let to = value.get("to").cloned().unwrap_or(Value::Null);
+    let compacted = value.get("compacted").and_then(Value::as_u64).unwrap_or(0);
+    let mut lines = vec![format!(
+        "compact {from}..{to}{}: {compacted} file(s) compacted",
+        if dry { " (dry-run)" } else { "" }
+    )];
+    if let Some(files) = value.get("files").and_then(Value::as_array) {
+        for f in files {
+            let path = get_str(f, "path").unwrap_or("<unlinked>");
+            let status = get_str(f, "status").unwrap_or("?");
+            if let Some(reason) = get_str(f, "reason") {
+                lines.push(format!("  {path}: {status} ({reason})"));
+            } else {
+                lines.push(format!("  {path}: {status}"));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+fn format_gc(value: &Value) -> String {
+    let dry = value.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+    let mut lines = vec![format!("gc{}:", if dry { " (dry-run)" } else { "" })];
+    if let Some(days) = value.get("horizon_days").and_then(Value::as_u64) {
+        lines.push(format!("  horizon: {days} day(s)"));
+    } else {
+        lines.push("  horizon: infinite (no expiry configured)".to_owned());
+    }
+    if let Some(pins) = value.get("pinned_chapters").and_then(Value::as_array) {
+        if !pins.is_empty() {
+            lines.push(format!("  pinned chapters blocking retention: {}", pins.len()));
+            for pin in pins {
+                let label = get_str(pin, "label").unwrap_or("?");
+                let lsn = pin.get("lsn").cloned().unwrap_or(Value::Null);
+                lines.push(format!("    - {label:?} (lsn {lsn})"));
+            }
+        }
+    }
+    let dropped = value.get("total_dropped_sheets").and_then(Value::as_u64).unwrap_or(0);
+    let unreachable = value.get("unreachable_blobs").and_then(Value::as_u64).unwrap_or(0);
+    let removed = value.get("blobs_removed").and_then(Value::as_u64).unwrap_or(0);
+    lines.push(format!("  dropped sheets (non-redoable): {dropped}"));
+    lines.push(format!("  blobs: {unreachable} unreachable, {removed} removed"));
+    if let Some(snap) = value.get("snapshot_lsn").and_then(Value::as_u64) {
+        let segs = value.get("segments_removed").and_then(Value::as_u64).unwrap_or(0);
+        lines.push(format!("  snapshot: lsn {snap}, {segs} old WAL segment(s) removed"));
+    }
+    lines.join("\n")
+}
+
+fn format_branch(value: &Value) -> String {
+    match get_str(value, "action") {
+        Some("list") => {
+            let Some(branches) = value.get("branches").and_then(Value::as_array) else {
+                return fallback(value);
+            };
+            if branches.is_empty() {
+                return "no branches".to_owned();
+            }
+            branches
+                .iter()
+                .map(|b| {
+                    let name = get_str(b, "name").unwrap_or("?");
+                    let at = b.get("at").cloned().unwrap_or(Value::Null);
+                    let files = b.get("files").cloned().unwrap_or(Value::Null);
+                    format!("{name}  at lsn {at} ({files} files)")
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        Some("create") => {
+            let name = value.get("branch").and_then(|b| get_str(b, "name")).unwrap_or("?");
+            let at = value.get("branch").and_then(|b| b.get("at")).cloned().unwrap_or(Value::Null);
+            format!("branch {name:?} created at lsn {at}")
+        }
+        Some("rename") => {
+            let from = get_str(value, "from").unwrap_or("?");
+            let to = get_str(value, "to").unwrap_or("?");
+            format!("branch {from:?} renamed to {to:?}")
+        }
+        Some("delete") => {
+            let name = get_str(value, "name").unwrap_or("?");
+            format!("branch {name:?} deleted")
+        }
+        _ => fallback(value),
+    }
 }
 
 fn format_up(value: &Value) -> String {

@@ -40,7 +40,7 @@ use sheaf_core::chapter::{ActorScope, Chapter, SessionKey};
 use sheaf_core::classify::{classify, ClassifyRules};
 use sheaf_core::content::Resolved;
 use sheaf_core::dirop::{DirOpKind, EntryKind, RelPath};
-use sheaf_core::ids::{ActorId, FileId, Lsn, OpGroupId, SheetId, TxnId};
+use sheaf_core::ids::{ActorId, FileId, Lsn, OpGroupId, SheetId, TxnId, ViewId};
 use sheaf_core::mask::Mask;
 use sheaf_core::sheet::{ContentKind, Sheet, SheetFlags, SheetPayload};
 use sheaf_core::timeline::{
@@ -319,11 +319,14 @@ impl Store {
     }
 
     /// A planner context for the next transaction at [`Store::next_lsn`],
-    /// carrying this store's durable blobs.
+    /// carrying this store's durable blobs and configured conflict/classify rules.
     pub fn plan_ctx(&self) -> PlanCtx<'_> {
         PlanCtx::new(self.next_lsn())
             .with_blobs(self.blobs())
             .with_rules(self.config.classify_rules())
+            .with_policy(self.config.conflict.conflict_policy())
+            .with_stale_write(self.config.conflict.stale_write_policy())
+            .with_cascade_limit(self.config.conflict.cascade_limit as usize)
     }
 
     /// Whether the replay stream already carries history: the atomic initial
@@ -365,6 +368,9 @@ impl Store {
 
     pub fn gen_dir(&self) -> &Path {
         &self.gen_dir
+    }
+    pub fn config(&self) -> &StoreConfig {
+        &self.config
     }
 
     pub fn generation(&self) -> &GenerationHeader {
@@ -554,20 +560,358 @@ impl Store {
     /// Appends and publishes a `Chapter` record, then applies it to the
     /// timeline. The chapter id is its Lsn, matching the id-is-Lsn convention.
     pub fn stamp_chapter(&mut self, label: &str, scope: ActorScope) -> Result<Chapter, StoreError> {
+        self.stamp_chapter_opts(0, label, scope, false)
+    }
+
+    /// Stamps a named chapter boundary with explicit view, scope, and pin state.
+    pub fn stamp_chapter_opts(
+        &mut self,
+        view_id: ViewId,
+        label: &str,
+        scope: ActorScope,
+        pinned: bool,
+    ) -> Result<Chapter, StoreError> {
         let lsn = self.next_lsn();
         let chapter = Chapter {
             id: lsn,
-            view_id: 0,
+            view_id,
             label: label.to_owned(),
             scope,
             lsn,
-            pinned: false,
+            pinned,
         };
         self.executor.publish(&[Record::Chapter(chapter.clone())])?;
         self.records
             .extend(self.executor.take_published_records());
         self.timeline.apply_chapter(chapter.clone())?;
         Ok(chapter)
+    }
+
+    /// Creates or updates a named branch snapshot at `at_lsn` (or current state if `None`).
+    pub fn create_branch(
+        &mut self,
+        view_id: ViewId,
+        name: &str,
+        at_lsn: Option<Lsn>,
+    ) -> Result<sheaf_core::metadata::Branch, StoreError> {
+        let branch = match at_lsn {
+            Some(lsn) => self.timeline.branch_snapshot_at(view_id, name.to_owned(), lsn)?,
+            None => self.timeline.branch_snapshot(view_id, name.to_owned())?,
+        };
+        self.executor
+            .publish(&[Record::Branch {
+                branch: branch.clone(),
+            }])?;
+        self.records
+            .extend(self.executor.take_published_records());
+        self.timeline.apply_branch(branch.clone())?;
+        Ok(branch)
+    }
+
+    /// Renames an existing branch atomically (one WAL batch: new Branch + BranchDelete).
+    pub fn rename_branch(
+        &mut self,
+        from: &str,
+        to: &str,
+    ) -> Result<Option<sheaf_core::metadata::Branch>, StoreError> {
+        let Some(mut branch) = self.timeline.branches().get(from).cloned() else {
+            return Ok(None);
+        };
+        branch.name = to.to_owned();
+        self.executor.publish(&[
+            Record::Branch {
+                branch: branch.clone(),
+            },
+            Record::BranchDelete {
+                name: from.to_owned(),
+            },
+        ])?;
+        self.records
+            .extend(self.executor.take_published_records());
+        self.timeline.apply_branch(branch.clone())?;
+        self.timeline.apply_branch_delete(from);
+        Ok(Some(branch))
+    }
+
+    /// Deletes a named branch. Returns `true` if the branch existed.
+    pub fn delete_branch(&mut self, name: &str) -> Result<bool, StoreError> {
+        if !self.timeline.branches().contains_key(name) {
+            return Ok(false);
+        }
+        self.executor.publish(&[Record::BranchDelete {
+            name: name.to_owned(),
+        }])?;
+        self.records
+            .extend(self.executor.take_published_records());
+        Ok(self.timeline.apply_branch_delete(name))
+    }
+
+    /// Publishes a standalone metadata record (ViewSpawn, ViewDrop, CommitFrame)
+    /// and updates the live timeline/records cache. Returns its assigned Lsn.
+    pub fn publish_metadata(&mut self, record: Record) -> Result<Lsn, StoreError> {
+        let lsn = self.next_lsn();
+        self.executor.publish(&[record.clone()])?;
+        self.records
+            .extend(self.executor.take_published_records());
+        match record {
+            Record::ViewSpawn {
+                view,
+                parent,
+                at_lsn,
+                ..
+            } => self.timeline.apply_view_spawn(view, parent, at_lsn)?,
+            Record::ViewDrop { view, .. } => self.timeline.apply_view_drop(view)?,
+            Record::Branch { branch } => self.timeline.apply_branch(branch)?,
+            Record::BranchDelete { name } => {
+                self.timeline.apply_branch_delete(&name);
+            }
+            Record::Chapter(chapter) => self.timeline.apply_chapter(chapter)?,
+            Record::CommitFrame { .. } | Record::Purge { .. } => {}
+            _ => {}
+        }
+        Ok(lsn)
+    }
+
+    /// Runs retention (re-genesis) and garbage collection (§3.8.3, §3.8.4).
+    ///
+    /// When `dry_run` is true, computes every eligible re-genesis, every
+    /// dropped sheet (redos that would become impossible), and every pinned
+    /// chapter that blocks retention, without modifying disk or timeline.
+    pub fn gc(
+        &mut self,
+        dry_run: bool,
+        horizon_days_override: Option<u64>,
+        now_ns: u64,
+    ) -> Result<GcReport, StoreError> {
+        let horizon_days = horizon_days_override.or(self.config.retention.horizon_days);
+        let pinned_chapters: Vec<PinnedChapterInfo> = self
+            .timeline
+            .chapters()
+            .iter()
+            .filter(|ch| ch.pinned)
+            .map(|ch| PinnedChapterInfo {
+                id: ch.id,
+                label: ch.label.clone(),
+                lsn: ch.lsn,
+            })
+            .collect();
+
+        let mut file_reports = Vec::new();
+        let mut total_dropped_sheets = 0usize;
+        let mut total_horizon_sheets = 0usize;
+        let mut regeneses_applied = 0usize;
+
+        let horizon_lsn = if let Some(days) = horizon_days {
+            if days == 0 {
+                Some(self.timeline.last_lsn())
+            } else {
+                let cutoff = now_ns.saturating_sub(days.saturating_mul(86_400_000_000_000));
+                let mut max_old: Lsn = 0;
+                for file in self.timeline.file_ids() {
+                    if let Some(dag) = self.timeline.file_dag(file) {
+                        for sheet in dag.iter() {
+                            if sheet.timestamp_ns > 0 && sheet.timestamp_ns <= cutoff {
+                                max_old = max_old.max(sheet.id);
+                            }
+                        }
+                    }
+                }
+                Some(max_old)
+            }
+        } else {
+            None
+        };
+
+        if let Some(h_lsn) = horizon_lsn {
+            if h_lsn > 0 {
+                let files: Vec<FileId> = self.timeline.file_ids().collect();
+                let paths_now = self.timeline.path_state(0)?;
+                for file in files {
+                    let path = paths_now.path_of(file).map(|p| p.as_str().to_owned());
+                    let ctx = self.plan_ctx().with_timestamp(now_ns);
+                    match self.timeline.plan_regenesis(file, h_lsn, &ctx) {
+                        Ok(planned) => {
+                            if let Some(ref reg) = planned.regenesis {
+                                let horizon_count = reg.horizon.len() as usize;
+                                let dropped_ids: Vec<SheetId> = reg.dropped.iter().collect();
+                                total_horizon_sheets += horizon_count;
+                                total_dropped_sheets += dropped_ids.len();
+                                if !dry_run {
+                                    self.commit(planned)?;
+                                    regeneses_applied += 1;
+                                }
+                                file_reports.push(GcFileReport {
+                                    file_id: file,
+                                    path,
+                                    horizon_sheets: horizon_count,
+                                    dropped_sheets: dropped_ids,
+                                    status: if dry_run { "would_regenesis" } else { "regenesed" }
+                                        .to_owned(),
+                                    reason: None,
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            file_reports.push(GcFileReport {
+                                file_id: file,
+                                path,
+                                horizon_sheets: 0,
+                                dropped_sheets: Vec::new(),
+                                status: "skipped".to_owned(),
+                                reason: Some(err.to_string()),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Collect reachable blobs across the timeline & GC roots, and inspect
+        // existing blobs on disk.
+        let reachable = self.reachable_blobs();
+        let blobs_dir = self.gen_dir.join("blobs");
+        let mut unreachable_blobs = Vec::new();
+        if let Ok(shards) = self.fs.read_dir(&blobs_dir) {
+            for shard in shards {
+                if !shard.is_dir() {
+                    continue;
+                }
+                if let Ok(entries) = self.fs.read_dir(&shard) {
+                    for entry in entries {
+                        let Some(name) = entry.file_name().and_then(|n| n.to_str()) else {
+                            continue;
+                        };
+                        if name.starts_with(".tmp-") || name.len() != 64 {
+                            continue;
+                        }
+                        if !reachable.contains(name) {
+                            unreachable_blobs.push(entry);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut blobs_removed = 0usize;
+        let mut snapshot_lsn = None;
+        let mut segments_removed = 0usize;
+
+        if !dry_run {
+            let roots = self.gc_roots();
+            // Quiescent snapshot (§3.8.4): only when no pending intent exists.
+            if roots.pending_txns.is_empty() && !self.records.is_empty() {
+                let covered = self.timeline.last_lsn();
+                let wal_dir = self.gen_dir.join("wal");
+                let extras = SnapshotExtras {
+                    receipts: ReceiptLog::open(self.fs.clone(), &self.sheaf)
+                        .receipts()
+                        .unwrap_or_default(),
+                    uncertainty: roots.uncertainty,
+                    actors: actors::collect(&self.timeline),
+                };
+                Snapshot::write(&self.fs, &wal_dir, covered, &self.records, &extras)?;
+                snapshot_lsn = Some(covered);
+
+                // Remove WAL segments wholly covered by the snapshot (never the newest segment).
+                if let Ok((_, info)) = WalReader::open_at(
+                    self.fs.clone(),
+                    &wal_dir,
+                    self.config.wal_options(),
+                    self.generation.suffix_start_lsn,
+                ) {
+                    let max_seq = info.segments.iter().map(|s| s.seq).max();
+                    for seg in &info.segments {
+                        if Some(seg.seq) == max_seq {
+                            continue;
+                        }
+                        if seg.last_lsn.is_some_and(|last| last <= covered) {
+                            let seg_path = wal_dir.join(format!("{:016}.log", seg.seq));
+                            if self.fs.remove_file(&seg_path).is_ok() {
+                                segments_removed += 1;
+                            }
+                        }
+                    }
+                    let _ = self.fs.sync_dir(&wal_dir);
+                }
+            }
+
+            // Only delete unreachable blobs if no pending txns or unconsumed observations exist.
+            if roots.pending_txns.is_empty() && roots.observations.is_empty() {
+                for blob_path in &unreachable_blobs {
+                    if self.fs.remove_file(blob_path).is_ok() {
+                        blobs_removed += 1;
+                    }
+                }
+            }
+        }
+
+        Ok(GcReport {
+            dry_run,
+            horizon_days,
+            horizon_lsn,
+            pinned_chapters,
+            files: file_reports,
+            total_horizon_sheets,
+            total_dropped_sheets,
+            regeneses_applied,
+            unreachable_blobs: unreachable_blobs.len(),
+            blobs_removed,
+            snapshot_lsn,
+            segments_removed,
+        })
+    }
+
+    fn reachable_blobs(&self) -> std::collections::BTreeSet<String> {
+        let mut reachable = std::collections::BTreeSet::new();
+        for file in self.timeline.file_ids() {
+            if let Some(dag) = self.timeline.file_dag(file) {
+                for sheet in dag.iter() {
+                    if let SheetPayload::Whole { blob, .. } = sheet.payload {
+                        reachable.insert(sheaf_core::blob::hash_hex(&blob));
+                    }
+                }
+            }
+        }
+        // Also retain blobs referenced by any WAL record in the current replay stream
+        // (including pending TxnBegin writes, Drift observations, Compact/Regenesis).
+        for entry in &self.records {
+            match &entry.record {
+                Record::Sheet(s) => {
+                    if let SheetPayload::Whole { blob, .. } = s.payload {
+                        reachable.insert(sheaf_core::blob::hash_hex(&blob));
+                    }
+                }
+                Record::Regenesis { base, .. } => {
+                    if let SheetPayload::Whole { blob, .. } = base.payload {
+                        reachable.insert(sheaf_core::blob::hash_hex(&blob));
+                    }
+                }
+                Record::Compact { result, .. } => {
+                    if let SheetPayload::Whole { blob, .. } = result.payload {
+                        reachable.insert(sheaf_core::blob::hash_hex(&blob));
+                    }
+                }
+                Record::TxnBegin(plan) => {
+                    for w in &plan.writes {
+                        if let Some(ref e) = w.expect {
+                            reachable.insert(sheaf_core::blob::hash_hex(&e.blob));
+                        }
+                        if let Some(ref wr) = w.write {
+                            reachable.insert(sheaf_core::blob::hash_hex(&wr.blob));
+                        }
+                    }
+                }
+                Record::Drift { image, .. } => {
+                    let mut drift_hashes = Vec::new();
+                    collect_drift_blobs(image, &mut drift_hashes);
+                    for h in drift_hashes {
+                        reachable.insert(sheaf_core::blob::hash_hex(&h));
+                    }
+                }
+                _ => {}
+            }
+        }
+        reachable
     }
 
     /// The read-only integrity sweep behind `sheaf doctor` (§6.2).
@@ -974,6 +1318,9 @@ impl ReadOnlyStore {
     pub fn gen_dir(&self) -> &Path {
         &self.gen_dir
     }
+    pub fn config(&self) -> &StoreConfig {
+        &self.config
+    }
     pub fn doctor(&self) -> VerifyReport {
         verify::verify(self.fs.clone(), &self.gen_dir, &self.config.wal_options())
     }
@@ -988,6 +1335,40 @@ impl ReadOnlyStore {
     pub fn orphan_archives(&self) -> Result<Vec<OrphanArchive>, StagingError> {
         Staging::new(self.fs.clone(), self.root.clone()).orphan_archives()
     }
+}
+
+/// The outcome of [`Store::gc`] (§3.8.3, §3.8.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GcReport {
+    pub dry_run: bool,
+    pub horizon_days: Option<u64>,
+    pub horizon_lsn: Option<Lsn>,
+    pub pinned_chapters: Vec<PinnedChapterInfo>,
+    pub files: Vec<GcFileReport>,
+    pub total_horizon_sheets: usize,
+    pub total_dropped_sheets: usize,
+    pub regeneses_applied: usize,
+    pub unreachable_blobs: usize,
+    pub blobs_removed: usize,
+    pub snapshot_lsn: Option<Lsn>,
+    pub segments_removed: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PinnedChapterInfo {
+    pub id: u64,
+    pub label: String,
+    pub lsn: Lsn,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GcFileReport {
+    pub file_id: FileId,
+    pub path: Option<String>,
+    pub horizon_sheets: usize,
+    pub dropped_sheets: Vec<SheetId>,
+    pub status: String,
+    pub reason: Option<String>,
 }
 
 /// The outcome of an explicit [`Store::repair`] (§6.1).
@@ -1375,10 +1756,27 @@ fn replay(
                 None => observations.consume_standalone(*obs),
             },
             Record::Branch { branch } => timeline.apply_branch(branch.clone())?,
+            Record::BranchDelete { name } => {
+                timeline.apply_branch_delete(name);
+            }
             Record::OpGroup { group, sheets } => {
                 timeline.apply_op_group(*group, sheets.clone())?
             }
-            Record::Repair { .. } | Record::Import { .. } => {}
+            Record::ViewSpawn {
+                view,
+                parent,
+                at_lsn,
+                ..
+            } => {
+                timeline.apply_view_spawn(*view, *parent, *at_lsn)?;
+            }
+            Record::ViewDrop { view, .. } => {
+                timeline.apply_view_drop(*view)?;
+            }
+            Record::Repair { .. }
+            | Record::Import { .. }
+            | Record::CommitFrame { .. }
+            | Record::Purge { .. } => {}
         }
     }
     Ok(())

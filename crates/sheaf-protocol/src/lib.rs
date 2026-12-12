@@ -79,6 +79,11 @@ pub mod codes {
     /// A commit may have left a durable WAL write without a confirmed
     /// timeline application; mutations are halted under the lock.
     pub const STORE_COMMIT_UNCERTAIN: &str = "store_commit_uncertain";
+    /// Actor authorization refused the final transaction plan (§7).
+    /// `--force` never bypasses authorization.
+    pub const FORBIDDEN: &str = "forbidden";
+    /// A historical reference expired through compaction or re-genesis (§3.8.4).
+    pub const EXPIRED_REFERENCE: &str = "expired_reference";
 }
 
 /// One control request. `version` must equal [`PROTOCOL_VERSION`]; the daemon

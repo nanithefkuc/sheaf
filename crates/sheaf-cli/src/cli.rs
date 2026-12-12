@@ -42,7 +42,7 @@ pub enum Command {
     /// Daemon and store status (read-only).
     Status {},
 
-    /// Recorded history, newest last as reported by the daemon (read-only).
+    /// Recorded history, newest first (read-only).
     Log {
         /// Restrict to this repository-relative path.
         path: Option<String>,
@@ -50,18 +50,31 @@ pub enum Command {
         /// Maximum number of entries to report.
         #[arg(long, value_name = "N")]
         limit: Option<usize>,
+
+        /// Follow file history across renames (by FileId).
+        #[arg(long)]
+        follow: bool,
     },
 
     /// Delta between two references, or a reference and the live state
-    /// (read-only). References are Lsn values.
+    /// (read-only). References may be Lsns, `@`, `@~N`, `chapter:<label>`,
+    /// `branch:<name>`, or timestamps.
     Diff {
-        /// From Lsn (historical reference).
-        #[arg(long, value_name = "LSN")]
-        from: Option<u64>,
+        /// Positional `from` reference (alternative to `--from`).
+        #[arg(value_name = "FROM")]
+        from_pos: Option<String>,
 
-        /// To Lsn.
-        #[arg(long, value_name = "LSN")]
-        to: Option<u64>,
+        /// Positional `to` reference (alternative to `--to`).
+        #[arg(value_name = "TO")]
+        to_pos: Option<String>,
+
+        /// From reference (Lsn, `@~N`, `chapter:<label>`, `branch:<name>`, timestamp).
+        #[arg(long, value_name = "REF")]
+        from: Option<String>,
+
+        /// To reference.
+        #[arg(long, value_name = "REF")]
+        to: Option<String>,
 
         /// Restrict to this repository-relative path.
         #[arg(long, value_name = "PATH")]
@@ -72,11 +85,23 @@ pub enum Command {
     Chapter {
         /// Chapter label.
         label: String,
+
+        /// Scope of the chapter: `all` (default), `actor:<name>`, or `session:<key>`.
+        #[arg(long, value_name = "SCOPE")]
+        scope: Option<String>,
+
+        /// Pin this chapter so retention cannot expire it.
+        #[arg(long)]
+        pin: bool,
     },
 
     /// Non-linear undo: turn the target Sheets OFF, preserving later edits.
-    /// Exactly one target is required: --chapter, --sheets, or --op-group.
+    /// Provide a positional SheetId or one of --chapter, --sheets, --op-group.
     Undo {
+        /// Optional positional SheetId to undo.
+        #[arg(value_name = "SHEET")]
+        sheet: Option<u64>,
+
         /// Undo the span of this chapter.
         #[arg(long, value_name = "LABEL")]
         chapter: Option<String>,
@@ -89,15 +114,31 @@ pub enum Command {
         #[arg(long = "op-group", value_name = "ID")]
         op_group: Option<u64>,
 
+        /// Restrict undo to this repository-relative path prefix.
+        #[arg(long, value_name = "PATH")]
+        path: Option<String>,
+
+        /// Widen chapter undo to include all actors in the span.
+        #[arg(long = "all-actors")]
+        all_actors: bool,
+
         /// Authorize cascade replacement of untracked occupants only.
         /// --force never bypasses actor authorization.
         #[arg(long)]
         force: bool,
+
+        /// Preview the transaction plan and hazards without modifying disk.
+        #[arg(long = "dry-run")]
+        dry_run: bool,
     },
 
-    /// Non-linear redo: turn the target Sheets back ON. Exactly one target
-    /// is required: --chapter, --sheets, or --op-group.
+    /// Non-linear redo: turn the target Sheets back ON.
+    /// Provide a positional SheetId or one of --chapter, --sheets, --op-group.
     Redo {
+        /// Optional positional SheetId to redo.
+        #[arg(value_name = "SHEET")]
+        sheet: Option<u64>,
+
         /// Redo the span of this chapter.
         #[arg(long, value_name = "LABEL")]
         chapter: Option<String>,
@@ -110,22 +151,46 @@ pub enum Command {
         #[arg(long = "op-group", value_name = "ID")]
         op_group: Option<u64>,
 
+        /// Restrict redo to this repository-relative path prefix.
+        #[arg(long, value_name = "PATH")]
+        path: Option<String>,
+
+        /// Widen chapter redo to include all actors in the span.
+        #[arg(long = "all-actors")]
+        all_actors: bool,
+
         /// Authorize cascade replacement of untracked occupants only.
         /// --force never bypasses actor authorization.
         #[arg(long)]
         force: bool,
+
+        /// Preview the transaction plan and hazards without modifying disk.
+        #[arg(long = "dry-run")]
+        dry_run: bool,
     },
 
-    /// Linear rewind to an exact historical state at this Lsn. Requires the
-    /// daemon; path-limited rewind is passed through to the daemon as-is.
+    /// Linear rewind to an exact historical state (Lsn, `@~N`, `chapter:<label>`,
+    /// `branch:<name>`, or timestamp). Requires the daemon.
     Rewind {
-        /// Target Lsn (historical reference).
+        /// Target timeline reference (alternative to `--lsn`).
+        #[arg(value_name = "REF")]
+        target: Option<String>,
+
+        /// Target Lsn (legacy explicit flag).
         #[arg(long, value_name = "LSN")]
-        lsn: u64,
+        lsn: Option<u64>,
 
         /// Restrict the rewind to this repository-relative path.
         #[arg(long, value_name = "PATH")]
         path: Option<String>,
+
+        /// Authorize replacing untracked/volatile occupants (preserving them first).
+        #[arg(long = "replace-untracked")]
+        replace_untracked: bool,
+
+        /// Preview the rewind plan without modifying disk.
+        #[arg(long = "dry-run")]
+        dry_run: bool,
     },
 
     /// Export recoverable artifacts (read/export only). Never overwrites
@@ -140,8 +205,57 @@ pub enum Command {
         txn: Option<u64>,
     },
 
-    /// Integrity sweep (read-only).
-    Doctor {},
+    /// Integrity sweep (read-only), or `--repair` to recover a latched store.
+    Doctor {
+        /// Explicitly repair a `REPAIR_REQUIRED`-latched store into a fresh
+        /// generation (offline; refuses while a daemon is running).
+        #[arg(long)]
+        repair: bool,
+    },
+
+    /// Compact (squash) historical Sheets in a range (§3.8.1).
+    Compact {
+        /// Timeline range `<from>..<to>`.
+        #[arg(value_name = "RANGE")]
+        range: Option<String>,
+
+        /// Range start reference.
+        #[arg(long, value_name = "REF")]
+        from: Option<String>,
+
+        /// Range end reference.
+        #[arg(long, value_name = "REF")]
+        to: Option<String>,
+
+        /// Restrict compaction to this repository-relative path prefix.
+        #[arg(long, value_name = "PATH")]
+        path: Option<String>,
+
+        /// Allow compacting across chapter boundaries.
+        #[arg(long = "merge-chapters")]
+        merge_chapters: bool,
+
+        /// Preview compaction without mutating the store.
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+    },
+
+    /// Retention and garbage collection (§3.8.3, §3.8.4).
+    Gc {
+        /// Report what retention would expire and which pins block it, without mutating.
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+
+        /// Override `[retention].horizon_days` for this run.
+        #[arg(long = "horizon-days", value_name = "DAYS")]
+        horizon_days: Option<u64>,
+    },
+
+    /// Manage named branch snapshots (§5.1).
+    Branch {
+        #[command(subcommand)]
+        command: BranchCommand,
+    },
 
     /// Mount the FUSE view (tier F). Opt-in; requires the daemon.
     Up {
@@ -186,4 +300,34 @@ pub enum DaemonCommand {
 
     /// Report daemon status; fails when no daemon is running.
     Status {},
+}
+
+#[derive(Subcommand)]
+pub enum BranchCommand {
+    /// List all named branches.
+    List {},
+
+    /// Snapshot the current state (or `--at <ref>`) as a named branch.
+    Create {
+        /// Branch name.
+        name: String,
+
+        /// Optional timeline reference to snapshot instead of live state.
+        #[arg(long, value_name = "REF")]
+        at: Option<String>,
+    },
+
+    /// Rename an existing branch.
+    Rename {
+        /// Existing branch name.
+        name: String,
+        /// New branch name.
+        new_name: String,
+    },
+
+    /// Delete a named branch.
+    Delete {
+        /// Branch name to remove.
+        name: String,
+    },
 }

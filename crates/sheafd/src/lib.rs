@@ -21,10 +21,12 @@
 //! * The control protocol is version 2 on every request; mismatches are
 //!   explicit errors, with no v1/v2 fallback.
 
+pub mod auth;
 pub mod capture;
 pub mod error;
 pub mod lock;
 pub mod methods;
+pub mod refs;
 pub mod runtime;
 pub mod server;
 pub mod unmount;

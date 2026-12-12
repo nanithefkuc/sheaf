@@ -418,3 +418,204 @@ fn root_argument_is_required_and_v1_is_refused() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("sheaf init"), "stderr: {stderr}");
 }
+
+fn spawn_server_with_env(root: &Path, envs: &[(&str, &str)]) -> Server {
+    let root_arg = root.display().to_string();
+    let mut cmd = Command::new(mcp_bin());
+    cmd.args(["--root", root_arg.as_str()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().expect("spawn sheaf-mcp");
+    let stdin = child.stdin.take().expect("stdin");
+    let stdout = child.stdout.take().expect("stdout");
+    let (sender, received) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let reader = std::io::BufReader::new(stdout);
+        for line in reader.lines() {
+            match line {
+                Ok(line) => {
+                    if sender.send(line).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    Server {
+        child,
+        stdin,
+        received,
+        reader: Some(reader),
+    }
+}
+
+#[test]
+fn write_mode_exposes_mutating_tools_and_enforces_agent_permissions() {
+    let repo = initialized_repo();
+    let mut daemon_cmd = Command::new(sheafd_bin());
+    let daemon = DaemonGuard(
+        daemon_cmd
+            .args([
+                "run",
+                "--root",
+                &repo.path().display().to_string(),
+                "--backend",
+                "watcher",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sheafd"),
+    );
+
+    let mut server = spawn_server_with_env(
+        repo.path(),
+        &[
+            ("SHEAF_MCP_ALLOW_WRITE", "1"),
+            ("SHEAF_ACTOR", "agent/claude"),
+            ("SHEAF_SESSION", "agent/claude-test"),
+        ],
+    );
+
+    // Wait for daemon readiness.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        send(
+            &mut server,
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                     "params": { "name": "sheaf_v2_status", "arguments": {} } }),
+        );
+        let response = recv(&server);
+        if response["result"]["isError"] == json!(false) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "daemon never ready: {response}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    // initialize reports read-write mode and actor/session.
+    send(&mut server, &json!({ "jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {} }));
+    let init = recv(&server);
+    assert_eq!(init["result"]["sheaf"]["tool_set"], json!("v2_read_write"));
+    assert_eq!(init["result"]["sheaf"]["allow_write"], json!(true));
+    assert_eq!(init["result"]["sheaf"]["actor"], json!("agent/claude"));
+
+    // tools/list includes write tools.
+    send(&mut server, &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }));
+    let list = recv(&server);
+    let names: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    for expected in [
+        "sheaf_v2_chapter",
+        "sheaf_v2_undo",
+        "sheaf_v2_redo",
+        "sheaf_v2_rewind",
+        "sheaf_v2_compact",
+        "sheaf_v2_gc",
+        "sheaf_v2_branch",
+        "sheaf_v2_reconcile",
+    ] {
+        assert!(names.contains(&expected), "missing write tool {expected}: {names:?}");
+    }
+
+    // Stamp a pinned chapter via MCP.
+    send(
+        &mut server,
+        &json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                 "params": { "name": "sheaf_v2_chapter",
+                             "arguments": { "label": "turn-1", "pinned": true } } }),
+    );
+    let ch = recv(&server);
+    assert_eq!(ch["result"]["isError"], json!(false), "chapter failed: {ch}");
+    assert_eq!(ch["result"]["structuredContent"]["chapter"]["pinned"], json!(true));
+
+    // Edit alpha.txt on disk (captured as non-agent actor) and reconcile.
+    std::fs::write(repo.path().join("alpha.txt"), "base\nhuman edit\n").expect("write");
+    send(
+        &mut server,
+        &json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                 "params": { "name": "sheaf_v2_reconcile", "arguments": {} } }),
+    );
+    let _ = recv(&server);
+
+    // Find the sheet id of the human edit from log.
+    send(
+        &mut server,
+        &json!({ "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                 "params": { "name": "sheaf_v2_log", "arguments": { "path": "alpha.txt" } } }),
+    );
+    let log = recv(&server);
+    let entries = log["result"]["structuredContent"]["entries"].as_array().unwrap();
+    let newest_sheet = entries
+        .iter()
+        .find(|e| e["kind"] == "sheet")
+        .expect("at least one sheet")["lsn"]
+        .as_u64()
+        .unwrap();
+
+    // Agent attempts to undo that sheet even with force=true -> MUST be forbidden (§7).
+    send(
+        &mut server,
+        &json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                 "params": { "name": "sheaf_v2_undo",
+                             "arguments": { "sheets": [newest_sheet], "force": true } } }),
+    );
+    let undo_resp = recv(&server);
+    assert_eq!(undo_resp["result"]["isError"], json!(true), "must refuse other actor's sheet: {undo_resp}");
+    let err_text = undo_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(err_text.contains("forbidden"), "expected forbidden error, got: {err_text}");
+    // Worktree must be untouched.
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("alpha.txt")).unwrap(),
+        "base\nhuman edit\n"
+    );
+
+    // Branch create/list/rename/delete via MCP.
+    send(
+        &mut server,
+        &json!({ "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                 "params": { "name": "sheaf_v2_branch",
+                             "arguments": { "action": "create", "name": "snap-1" } } }),
+    );
+    assert_eq!(recv(&server)["result"]["isError"], json!(false));
+
+    send(
+        &mut server,
+        &json!({ "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                 "params": { "name": "sheaf_v2_branch",
+                             "arguments": { "action": "rename", "name": "snap-1", "new_name": "snap-2" } } }),
+    );
+    assert_eq!(recv(&server)["result"]["isError"], json!(false));
+
+    send(
+        &mut server,
+        &json!({ "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                 "params": { "name": "sheaf_v2_branch",
+                             "arguments": { "action": "delete", "name": "snap-2" } } }),
+    );
+    assert_eq!(recv(&server)["result"]["isError"], json!(false));
+
+    // GC dry-run reports pinned chapter.
+    send(
+        &mut server,
+        &json!({ "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                 "params": { "name": "sheaf_v2_gc",
+                             "arguments": { "dry_run": true, "horizon_days": 0 } } }),
+    );
+    let gc = recv(&server);
+    assert_eq!(gc["result"]["isError"], json!(false), "gc failed: {gc}");
+    let pins = gc["result"]["structuredContent"]["pinned_chapters"].as_array().unwrap();
+    assert!(pins.iter().any(|p| p["label"] == "turn-1"), "pinned chapter missing: {gc}");
+
+    drop(daemon);
+}

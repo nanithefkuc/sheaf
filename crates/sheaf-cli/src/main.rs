@@ -17,7 +17,7 @@ use std::time::Duration;
 use clap::Parser;
 use serde_json::{Value, json};
 
-use cli::{Cli, Command, DaemonCommand};
+use cli::{BranchCommand, Cli, Command, DaemonCommand};
 use error::CliError;
 use protocol::Client;
 
@@ -43,7 +43,11 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             let result = protocol::call_read_only(&root, "status", json!({}))?;
             report::print_result("status", &result, cli.json)
         }
-        Command::Log { path, limit } => {
+        Command::Log {
+            path,
+            limit,
+            follow,
+        } => {
             let mut params = serde_json::Map::new();
             if let Some(path) = path {
                 params.insert("path".to_owned(), json!(path));
@@ -51,17 +55,26 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             if let Some(limit) = limit {
                 params.insert("limit".to_owned(), json!(limit));
             }
+            if *follow {
+                params.insert("follow".to_owned(), json!(true));
+            }
             let root = root::resolve_store_root(cli.root.as_deref())?;
             let result = protocol::call_read_only(&root, "log", Value::Object(params))?;
             report::print_result("log", &result, cli.json)
         }
-        Command::Diff { from, to, path } => {
+        Command::Diff {
+            from_pos,
+            to_pos,
+            from,
+            to,
+            path,
+        } => {
             let mut params = serde_json::Map::new();
-            if let Some(from) = from {
-                params.insert("from".to_owned(), json!(from));
+            if let Some(from) = from.as_ref().or(from_pos.as_ref()) {
+                params.insert("from".to_owned(), ref_param_value(from));
             }
-            if let Some(to) = to {
-                params.insert("to".to_owned(), json!(to));
+            if let Some(to) = to.as_ref().or(to_pos.as_ref()) {
+                params.insert("to".to_owned(), ref_param_value(to));
             }
             if let Some(path) = path {
                 params.insert("path".to_owned(), json!(path));
@@ -71,39 +84,98 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 protocol::call_read_only(&root, "diff", Value::Object(params))?;
             report::print_result("diff", &result, cli.json)
         }
-        Command::Chapter { label } => {
-            let result =
-                client(cli.root.as_deref())?.call("chapter", json!({ "label": label }))?;
+        Command::Chapter { label, scope, pin } => {
+            let mut params = serde_json::Map::new();
+            params.insert("label".to_owned(), json!(label));
+            if let Some(scope) = scope {
+                params.insert("scope".to_owned(), json!(scope));
+            }
+            if *pin {
+                params.insert("pinned".to_owned(), json!(true));
+            }
+            let result = client(cli.root.as_deref())?.call("chapter", Value::Object(params))?;
             report::print_result("chapter", &result, cli.json)
         }
         Command::Undo {
+            sheet,
             chapter,
             sheets,
             op_group,
+            path,
+            all_actors,
             force,
+            dry_run,
         } => {
-            validate_target(chapter, sheets, op_group)?;
-            let result = client(cli.root.as_deref())?
-                .call("undo", undo_redo_params(chapter, sheets, op_group, *force))?;
+            let effective_sheets = merge_sheet_arg(*sheet, sheets)?;
+            validate_target(chapter, &effective_sheets, op_group)?;
+            let params = undo_redo_params(
+                chapter,
+                &effective_sheets,
+                op_group,
+                path,
+                *all_actors,
+                *force,
+                *dry_run,
+            );
+            let result = client(cli.root.as_deref())?.call("undo", params)?;
             report::print_result("undo", &result, cli.json)
         }
         Command::Redo {
+            sheet,
             chapter,
             sheets,
             op_group,
+            path,
+            all_actors,
             force,
+            dry_run,
         } => {
-            validate_target(chapter, sheets, op_group)?;
-            let result = client(cli.root.as_deref())?
-                .call("redo", undo_redo_params(chapter, sheets, op_group, *force))?;
+            let effective_sheets = merge_sheet_arg(*sheet, sheets)?;
+            validate_target(chapter, &effective_sheets, op_group)?;
+            let params = undo_redo_params(
+                chapter,
+                &effective_sheets,
+                op_group,
+                path,
+                *all_actors,
+                *force,
+                *dry_run,
+            );
+            let result = client(cli.root.as_deref())?.call("redo", params)?;
             report::print_result("redo", &result, cli.json)
         }
-        Command::Rewind { lsn, path } => {
+        Command::Rewind {
+            target,
+            lsn,
+            path,
+            replace_untracked,
+            dry_run,
+        } => {
             let mut params = serde_json::Map::new();
-            params.insert("lsn".to_owned(), json!(lsn));
+            match (target, lsn) {
+                (Some(t), _) => {
+                    params.insert("target".to_owned(), ref_param_value(t));
+                }
+                (None, Some(l)) => {
+                    params.insert("lsn".to_owned(), json!(l));
+                }
+                (None, None) => {
+                    return Err(CliError::new(
+                        "usage",
+                        "rewind requires a target reference or `--lsn <LSN>`",
+                    ));
+                }
+            }
             if let Some(path) = path {
                 params.insert("path".to_owned(), json!(path));
             }
+            if *replace_untracked {
+                params.insert("replace_untracked".to_owned(), json!(true));
+            }
+            if *dry_run {
+                params.insert("dry_run".to_owned(), json!(true));
+            }
+            attach_caller_env(&mut params);
             let result = client(cli.root.as_deref())?.call("rewind", Value::Object(params))?;
             report::print_result("rewind", &result, cli.json)
         }
@@ -120,11 +192,94 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 protocol::call_read_only(&root, "recover", Value::Object(params))?;
             report::print_result("recover", &result, cli.json)
         }
-        Command::Doctor {} => {
+        Command::Doctor { repair } => {
             let root = root::resolve_store_root(cli.root.as_deref())?;
-            let result = protocol::call_read_only(&root, "doctor", json!({}))?;
-            report::print_result("doctor", &result, cli.json)
+            if *repair {
+                let result = offline::repair(&root)?;
+                report::print_result("doctor_repair", &result, cli.json)
+            } else {
+                let result = protocol::call_read_only(&root, "doctor", json!({}))?;
+                report::print_result("doctor", &result, cli.json)
+            }
         }
+        Command::Compact {
+            range,
+            from,
+            to,
+            path,
+            merge_chapters,
+            dry_run,
+        } => {
+            let mut params = serde_json::Map::new();
+            if let Some(range) = range {
+                params.insert("range".to_owned(), json!(range));
+            }
+            if let Some(from) = from {
+                params.insert("from".to_owned(), ref_param_value(from));
+            }
+            if let Some(to) = to {
+                params.insert("to".to_owned(), ref_param_value(to));
+            }
+            if let Some(path) = path {
+                params.insert("path".to_owned(), json!(path));
+            }
+            if *merge_chapters {
+                params.insert("merge_chapters".to_owned(), json!(true));
+            }
+            if *dry_run {
+                params.insert("dry_run".to_owned(), json!(true));
+            }
+            attach_caller_env(&mut params);
+            let result = client(cli.root.as_deref())?.call("compact", Value::Object(params))?;
+            report::print_result("compact", &result, cli.json)
+        }
+        Command::Gc {
+            dry_run,
+            horizon_days,
+        } => {
+            let mut params = serde_json::Map::new();
+            if *dry_run {
+                params.insert("dry_run".to_owned(), json!(true));
+            }
+            if let Some(days) = horizon_days {
+                params.insert("horizon_days".to_owned(), json!(days));
+            }
+            let result = client(cli.root.as_deref())?.call("gc", Value::Object(params))?;
+            report::print_result("gc", &result, cli.json)
+        }
+        Command::Branch { command } => match command {
+            BranchCommand::List {} => {
+                let root = root::resolve_store_root(cli.root.as_deref())?;
+                let result = protocol::call_read_only(
+                    &root,
+                    "branch",
+                    json!({ "action": "list" }),
+                )?;
+                report::print_result("branch", &result, cli.json)
+            }
+            BranchCommand::Create { name, at } => {
+                let mut params = serde_json::Map::new();
+                params.insert("action".to_owned(), json!("create"));
+                params.insert("name".to_owned(), json!(name));
+                if let Some(at) = at {
+                    params.insert("at".to_owned(), ref_param_value(at));
+                }
+                let result = client(cli.root.as_deref())?.call("branch", Value::Object(params))?;
+                report::print_result("branch", &result, cli.json)
+            }
+            BranchCommand::Rename { name, new_name } => {
+                let result = client(cli.root.as_deref())?.call(
+                    "branch",
+                    json!({ "action": "rename", "name": name, "new_name": new_name }),
+                )?;
+                report::print_result("branch", &result, cli.json)
+            }
+            BranchCommand::Delete { name } => {
+                let result = client(cli.root.as_deref())?
+                    .call("branch", json!({ "action": "delete", "name": name }))?;
+                report::print_result("branch", &result, cli.json)
+            }
+        },
         Command::Up { force } => {
             let mut params = serde_json::Map::new();
             if *force {
@@ -163,11 +318,56 @@ fn run(cli: &Cli) -> Result<(), CliError> {
     }
 }
 
+fn ref_param_value(raw: &str) -> Value {
+    if let Ok(lsn) = raw.trim().parse::<u64>() {
+        json!(lsn)
+    } else {
+        json!(raw)
+    }
+}
+
+fn merge_sheet_arg(
+    sheet: Option<u64>,
+    sheets: &Option<Vec<u64>>,
+) -> Result<Option<Vec<u64>>, CliError> {
+    match (sheet, sheets) {
+        (Some(_), Some(_)) => Err(CliError::new(
+            "usage",
+            "cannot combine a positional SheetId with `--sheets`",
+        )),
+        (Some(id), None) => Ok(Some(vec![id])),
+        (None, Some(ids)) => Ok(Some(ids.clone())),
+        (None, None) => Ok(None),
+    }
+}
+
+fn attach_caller_env(params: &mut serde_json::Map<String, Value>) {
+    if let Ok(actor) = std::env::var("SHEAF_ACTOR") {
+        if !actor.trim().is_empty() {
+            params.insert("caller_actor".to_owned(), json!(actor));
+        }
+    }
+    if let Ok(session) = std::env::var("SHEAF_SESSION") {
+        if !session.trim().is_empty() {
+            if session.starts_with("agent/") {
+                params.insert("enforce_agent_policy".to_owned(), json!(true));
+            }
+            params.insert("session".to_owned(), json!(session));
+        }
+    }
+    if std::env::var("SHEAF_ENFORCE_AGENT_POLICY").as_deref() == Ok("1") {
+        params.insert("enforce_agent_policy".to_owned(), json!(true));
+    }
+}
+
 fn undo_redo_params(
     chapter: &Option<String>,
     sheets: &Option<Vec<u64>>,
     op_group: &Option<u64>,
+    path: &Option<String>,
+    all_actors: bool,
     force: bool,
+    dry_run: bool,
 ) -> Value {
     let mut params = serde_json::Map::new();
     if let Some(chapter) = chapter {
@@ -179,9 +379,19 @@ fn undo_redo_params(
     if let Some(op_group) = op_group {
         params.insert("op_group".to_owned(), json!(op_group));
     }
+    if let Some(path) = path {
+        params.insert("path".to_owned(), json!(path));
+    }
+    if all_actors {
+        params.insert("all_actors".to_owned(), json!(true));
+    }
     if force {
         params.insert("force".to_owned(), json!(true));
     }
+    if dry_run {
+        params.insert("dry_run".to_owned(), json!(true));
+    }
+    attach_caller_env(&mut params);
     Value::Object(params)
 }
 

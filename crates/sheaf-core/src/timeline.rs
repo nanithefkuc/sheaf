@@ -435,6 +435,31 @@ impl Timeline {
         })
     }
 
+    /// Snapshot `view`'s masks and dir mask at `lsn` as a [`Branch`].
+    pub fn branch_snapshot_at(
+        &self,
+        view: ViewId,
+        name: String,
+        lsn: Lsn,
+    ) -> Result<Branch, TimelineError> {
+        let state = self.view_state(view)?;
+        let dir = self.dir_mask_at(view, lsn)?;
+        let mut masks = BTreeMap::new();
+        for &file in state.masks.keys() {
+            let mask = self.mask_at(view, file, lsn)?;
+            if !mask.is_empty() {
+                masks.insert(file, mask);
+            }
+        }
+        Ok(Branch {
+            name,
+            view,
+            at: lsn,
+            masks,
+            dir,
+        })
+    }
+
     /// Register a branch (replay of a `Branch` record). A branch of the
     /// same name is replaced: the last record wins.
     pub fn apply_branch(&mut self, branch: Branch) -> Result<(), TimelineError> {
@@ -443,6 +468,12 @@ impl Timeline {
         }
         self.branches.insert(branch.name.clone(), branch);
         Ok(())
+    }
+
+    /// Remove a branch by name (replay of a `BranchDelete` record).
+    /// Returns `true` if the branch existed.
+    pub fn apply_branch_delete(&mut self, name: &str) -> bool {
+        self.branches.remove(name).is_some()
     }
 
     /// Every registered branch, by name.
@@ -795,6 +826,16 @@ impl Timeline {
         }
         self.last_lsn = self.last_lsn.max(lsn);
         self.views.insert(view, spawned);
+        Ok(())
+    }
+
+    /// Drop a non-primary View (replay of `ViewDrop`, §5.2). Refuses to drop
+    /// View 0 (the main workspace view).
+    pub fn apply_view_drop(&mut self, view: ViewId) -> Result<(), TimelineError> {
+        if view == 0 || !self.views.contains_key(&view) {
+            return Err(TimelineError::UnknownView(view));
+        }
+        self.views.remove(&view);
         Ok(())
     }
 
@@ -1370,7 +1411,21 @@ impl Timeline {
         ctx: &PlanCtx<'_>,
     ) -> Result<Planned, PlanError> {
         self.with_drift(ctx, |timeline, ctx| {
-            timeline.plan_toggle_once(view, target, true, ctx)
+            timeline.plan_toggle_once(view, target, true, None, ctx)
+        })
+    }
+
+    /// Plan a path-scoped non-linear undo (§5.1): only toggles Sheets/DirOps
+    /// belonging to files whose current or historical path matches `prefix`.
+    pub fn plan_undo_path(
+        &self,
+        view: ViewId,
+        target: &Target,
+        prefix: &RelPath,
+        ctx: &PlanCtx<'_>,
+    ) -> Result<Planned, PlanError> {
+        self.with_drift(ctx, |timeline, ctx| {
+            timeline.plan_toggle_once(view, target, true, Some(prefix), ctx)
         })
     }
 
@@ -1382,7 +1437,20 @@ impl Timeline {
         ctx: &PlanCtx<'_>,
     ) -> Result<Planned, PlanError> {
         self.with_drift(ctx, |timeline, ctx| {
-            timeline.plan_toggle_once(view, target, false, ctx)
+            timeline.plan_toggle_once(view, target, false, None, ctx)
+        })
+    }
+
+    /// Plan a path-scoped non-linear redo (§5.1).
+    pub fn plan_redo_path(
+        &self,
+        view: ViewId,
+        target: &Target,
+        prefix: &RelPath,
+        ctx: &PlanCtx<'_>,
+    ) -> Result<Planned, PlanError> {
+        self.with_drift(ctx, |timeline, ctx| {
+            timeline.plan_toggle_once(view, target, false, Some(prefix), ctx)
         })
     }
 
@@ -1449,6 +1517,18 @@ impl Timeline {
         members: &Mask,
         ctx: &PlanCtx<'_>,
     ) -> Result<Planned, PlanError> {
+        self.plan_compact_opts(file, members, false, ctx)
+    }
+
+    /// Plan a compaction of `members` for `file` (§3.8.1), optionally allowing
+    /// chapter boundaries inside the range (`merge_chapters`).
+    pub fn plan_compact_opts(
+        &self,
+        file: FileId,
+        members: &Mask,
+        merge_chapters: bool,
+        ctx: &PlanCtx<'_>,
+    ) -> Result<Planned, PlanError> {
         let state = self
             .files
             .get(&file)
@@ -1464,7 +1544,7 @@ impl Timeline {
             members,
             &retained,
             &chapter_lsns,
-            false,
+            merge_chapters,
         )?;
         let mut planned = Planned::empty(ctx.next_lsn, TxnKind::Compact, 0);
         planned.compact = Some(CompactRecord {
@@ -2379,10 +2459,42 @@ impl Timeline {
         view: ViewId,
         target: &Target,
         undo: bool,
+        path_prefix: Option<&RelPath>,
         ctx: &PlanCtx<'_>,
     ) -> Result<Planned, PlanError> {
         let view_state = self.view_state(view)?;
-        let (sheets, dirops) = self.resolve_target(view, target)?;
+        let (mut sheets, mut dirops) = self.resolve_target(view, target)?;
+        if let Some(prefix) = path_prefix {
+            let paths_now = self.path_state(view)?;
+            let mut matching_files = std::collections::BTreeSet::new();
+            for (file, entry) in paths_now.iter() {
+                if entry.path.starts_with(prefix) {
+                    matching_files.insert(file);
+                }
+            }
+            for op in self.dir_log.ops() {
+                let op_matches = match &op.kind {
+                    crate::dirop::DirOpKind::Link { path, .. } => path.starts_with(prefix),
+                    crate::dirop::DirOpKind::Move { from, to } => {
+                        from.starts_with(prefix) || to.starts_with(prefix)
+                    }
+                    crate::dirop::DirOpKind::Unlink => false,
+                };
+                if op_matches {
+                    matching_files.insert(op.file_id);
+                }
+            }
+            sheets.retain(|id| {
+                self.sheet_file
+                    .get(id)
+                    .is_some_and(|file| matching_files.contains(file))
+            });
+            dirops.retain(|id| {
+                self.dir_log
+                    .get(*id)
+                    .is_some_and(|op| matching_files.contains(&op.file_id))
+            });
+        }
         let mut draft = self.empty_draft(view, if undo { TxnKind::Undo } else { TxnKind::Redo })?;
         for id in dirops {
             if undo {

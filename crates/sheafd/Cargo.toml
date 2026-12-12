@@ -26,6 +26,11 @@ thiserror.workspace = true
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4", features = ["derive"] }
+imara-diff.workspace = true
+regex.workspace = true
+regex-syntax.workspace = true
+roaring.workspace = true
+blake3.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

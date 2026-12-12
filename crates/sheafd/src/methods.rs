@@ -20,21 +20,25 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use sheaf_capture::ring::RecoveryRing;
-use sheaf_core::chapter::ActorScope;
+use sheaf_core::chapter::{ActorScope, SessionKey};
 use sheaf_core::content::Resolved;
-use sheaf_core::dirop::RelPath;
+use sheaf_core::dirop::{DirOpKind, RelPath};
 use sheaf_core::ids::{FileId, Lsn};
+use sheaf_core::mask::Mask;
 use sheaf_core::sheet::SheetFlags;
 use sheaf_core::timeline::Target;
 use sheaf_protocol::{Request, Response, codes};
 use sheaf_store::exec::ExecReport;
 use sheaf_store::store::StoreError;
 
+use crate::auth;
 use crate::capture::classify_commit_uncertain;
 use crate::error::{
     bytes_hash, daemon_error_to_rpc, drift_json, exec_error_to_rpc, invalid_params,
-    io_error_to_rpc, plan_error_to_rpc, root_json, store_error_to_rpc, store_uncertain_error,
+    io_error_to_rpc, plan_error_to_rpc_with_timeline, root_json, store_error_to_rpc,
+    store_uncertain_error,
 };
+use crate::refs;
 use crate::runtime::Runtime;
 use crate::watchdog;
 use crate::views;
@@ -57,14 +61,15 @@ const MAX_DIFF_TEXT_BYTES: usize = 4 * 1024 * 1024;
 struct LogParams {
     limit: Option<usize>,
     path: Option<String>,
+    follow: Option<bool>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DiffParams {
     path: Option<String>,
-    from: Option<Lsn>,
-    to: Option<Lsn>,
+    from: Option<Value>,
+    to: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -78,6 +83,8 @@ struct RecoverParams {
 #[serde(deny_unknown_fields)]
 struct ChapterParams {
     label: String,
+    pinned: Option<bool>,
+    scope: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -86,14 +93,63 @@ struct ToggleParams {
     sheets: Option<Vec<u64>>,
     chapter: Option<String>,
     op_group: Option<u64>,
+    path: Option<String>,
+    all_actors: Option<bool>,
     force: Option<bool>,
+    dry_run: Option<bool>,
+    caller_actor: Option<String>,
+    session: Option<String>,
+    enforce_agent_policy: Option<bool>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RewindParams {
-    lsn: Lsn,
+    lsn: Option<Lsn>,
+    target: Option<Value>,
     path: Option<String>,
+    replace_untracked: Option<bool>,
+    dry_run: Option<bool>,
+    caller_actor: Option<String>,
+    session: Option<String>,
+    enforce_agent_policy: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegisterSessionParams {
+    session: String,
+    actor: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompactParams {
+    range: Option<String>,
+    from: Option<Value>,
+    to: Option<Value>,
+    path: Option<String>,
+    merge_chapters: Option<bool>,
+    dry_run: Option<bool>,
+    caller_actor: Option<String>,
+    session: Option<String>,
+    enforce_agent_policy: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GcParams {
+    dry_run: Option<bool>,
+    horizon_days: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BranchParams {
+    action: String,
+    name: Option<String>,
+    new_name: Option<String>,
+    at: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -162,6 +218,10 @@ impl Runtime {
             "up" => self.method_up(params),
             "down" => self.method_down(params),
             "discard_pending" => self.method_discard_pending(params),
+            "register_session" => self.method_register_session(params),
+            "compact" => self.method_compact(params),
+            "gc" => self.method_gc(params),
+            "branch" => self.method_branch(params),
             other => Err(sheaf_protocol::RpcError {
                 code: codes::METHOD_NOT_FOUND.to_owned(),
                 message: format!("unknown method {other:?}"),
@@ -177,10 +237,21 @@ impl Runtime {
         let paths = timeline
             .path_state(0)
             .map_err(|err| internal(format!("path state unavailable: {err}")))?;
-        let conflicts = timeline
+        let open_conflicts_list = timeline
             .open_conflicts(0)
-            .map_err(|err| internal(format!("open conflicts unavailable: {err}")))?
-            .len();
+            .map_err(|err| internal(format!("open conflicts unavailable: {err}")))?;
+        let conflicts = open_conflicts_list.len();
+        let open_conflicts_detail: Vec<Value> = open_conflicts_list
+            .iter()
+            .map(|c| {
+                json!({
+                    "file_id": c.file,
+                    "path": paths.path_of(c.file).map(|p| p.as_str()),
+                    "sheet_id": c.sheet,
+                    "lines": [c.lines.start, c.lines.end],
+                })
+            })
+            .collect();
         let root = self.root().to_path_buf();
         // Holder scan is best-effort: a failed scan reports null, never fakes
         // an empty list.
@@ -221,6 +292,7 @@ impl Runtime {
             "chapters": timeline.chapters().len(),
             "branches": timeline.branches().len(),
             "open_conflicts": conflicts,
+            "open_conflicts_detail": open_conflicts_detail,
             "mount": mount,
             "holders": holders,
             "capture": {
@@ -251,6 +323,7 @@ impl Runtime {
     fn method_log(&self, params: &Value) -> Result<Value, sheaf_protocol::RpcError> {
         let params: LogParams = parse_params(params)?;
         let limit = params.limit.unwrap_or(DEFAULT_LOG_LIMIT).min(MAX_LOG_LIMIT);
+        let follow = params.follow.unwrap_or(false);
         let filter = match params.path.as_deref() {
             Some(path) => Some(
                 RelPath::new(path)
@@ -262,10 +335,41 @@ impl Runtime {
         let paths = timeline
             .path_state(0)
             .map_err(|err| internal(format!("path state unavailable: {err}")))?;
+        let dir_mask = timeline
+            .dir_mask(0)
+            .map_err(|err| internal(format!("dir mask unavailable: {err}")))?;
         let actors = timeline.actors();
+
+        // When `--follow` is requested with a path filter, track all FileIds
+        // that currently or historically occupied that path/prefix.
+        let followed_files: Option<std::collections::BTreeSet<FileId>> = if follow {
+            filter.as_ref().map(|f| {
+                let mut set = std::collections::BTreeSet::new();
+                for (fid, entry) in paths.iter() {
+                    if entry.path.starts_with(f) {
+                        set.insert(fid);
+                    }
+                }
+                for op in timeline.dir_log().ops() {
+                    let matches = match &op.kind {
+                        DirOpKind::Link { path, .. } => path.starts_with(f),
+                        DirOpKind::Move { from, to } => from.starts_with(f) || to.starts_with(f),
+                        DirOpKind::Unlink => false,
+                    };
+                    if matches {
+                        set.insert(op.file_id);
+                    }
+                }
+                set
+            })
+        } else {
+            None
+        };
+
         let mut entries: Vec<Value> = Vec::new();
         for file in timeline.file_ids() {
             let path = paths.path_of(file).map(|path| path.as_str().to_owned());
+            let live_mask = timeline.mask(0, file).unwrap_or_default();
             let Some(dag) = timeline.file_dag(file) else {
                 continue;
             };
@@ -275,7 +379,9 @@ impl Runtime {
                     "kind": "sheet",
                     "file_id": file,
                     "path": path,
+                    "on": live_mask.contains(sheet.id),
                     "actor": actors.name(sheet.actor),
+                    "timestamp_ns": sheet.timestamp_ns,
                     "op_group": timeline.op_group_of(sheet.id).or(sheet.op_group),
                     "flags": {
                         "stale_write": sheet.flags.contains(SheetFlags::STALE_WRITE),
@@ -283,6 +389,7 @@ impl Runtime {
                     },
                     "content_kind": views::content_kind_name(&sheet.payload),
                     "size": views::sheet_size(sheet),
+                    "diff_stats": views::sheet_diff_stats(sheet),
                 }));
             }
         }
@@ -293,6 +400,7 @@ impl Runtime {
                 "file_id": op.file_id,
                 "path": views::dirop_path(op),
                 "op": views::dirop_kind_name(op),
+                "on": dir_mask.contains(op.id),
             }));
         }
         for chapter in timeline.chapters() {
@@ -318,7 +426,13 @@ impl Runtime {
         // Newest first.
         entries.sort_by_key(|entry| entry["lsn"].as_u64().unwrap_or(0));
         entries.reverse();
-        if let Some(filter) = &filter {
+        if let Some(ref set) = followed_files {
+            entries.retain(|entry| {
+                entry["file_id"]
+                    .as_u64()
+                    .is_some_and(|fid| set.contains(&fid))
+            });
+        } else if let Some(filter) = &filter {
             let prefix = filter.as_str();
             entries.retain(|entry| {
                 entry["path"]
@@ -338,11 +452,25 @@ impl Runtime {
 
     // -- diff -----------------------------------------------------------------
 
-    /// Real before/after projections at two Lsns (default: genesis -> live).
+    /// Real before/after projections at two timeline refs (default: genesis -> live),
+    /// with unified diffs for changed UTF-8 text files.
     fn method_diff(&self, params: &Value) -> Result<Value, sheaf_protocol::RpcError> {
         let params: DiffParams = parse_params(params)?;
-        let to = params.to.unwrap_or_else(|| self.store().timeline().last_lsn());
-        let from = params.from.unwrap_or(0);
+        let timeline = self.store().timeline();
+        let records = self.store().records();
+        let now = refs::now_ns();
+        let to = match &params.to {
+            Some(val) => refs::resolve_json_ref(val, timeline, records, now)
+                .map_err(|err| invalid_params(err.to_string(), None))?
+                .lsn,
+            None => timeline.last_lsn(),
+        };
+        let from = match &params.from {
+            Some(val) => refs::resolve_json_ref(val, timeline, records, now)
+                .map_err(|err| invalid_params(err.to_string(), None))?
+                .lsn,
+            None => 0,
+        };
         if from > to {
             return Err(invalid_params(
                 "diff from must not exceed to",
@@ -356,12 +484,12 @@ impl Runtime {
             ),
             None => None,
         };
-        let timeline = self.store().timeline();
         let paths = timeline
             .path_state(0)
             .map_err(|err| internal(format!("path state unavailable: {err}")))?;
         let mut files = Vec::new();
         let mut text_budget: i64 = MAX_DIFF_TEXT_BYTES as i64;
+        let mut diff_budget: i64 = MAX_DIFF_TEXT_BYTES as i64;
         let mut truncated = false;
         for file in timeline.file_ids() {
             if files.len() >= MAX_DIFF_FILES {
@@ -373,6 +501,7 @@ impl Runtime {
             if before.is_none() && after.is_none() {
                 continue;
             }
+            let path_str = paths.path_of(file).map(|path| path.as_str());
             if let Some(filter) = &filter {
                 let under = paths
                     .path_of(file)
@@ -381,12 +510,20 @@ impl Runtime {
                     continue;
                 }
             }
+            let changed = before != after;
+            let unified = if changed {
+                let display_path = path_str.unwrap_or("<unlinked>");
+                views::unified_diff(display_path, before.as_ref(), after.as_ref(), &mut diff_budget)
+            } else {
+                None
+            };
             files.push(json!({
-                "path": paths.path_of(file).map(|path| json!(path.as_str())).unwrap_or(Value::Null),
+                "path": path_str.map(|p| json!(p)).unwrap_or(Value::Null),
                 "file_id": file,
-                "changed": before != after,
+                "changed": changed,
                 "before": views::image_json(before.as_ref(), &mut text_budget),
                 "after": views::image_json(after.as_ref(), &mut text_budget),
+                "unified_diff": unified,
             }));
         }
         Ok(json!({
@@ -567,19 +704,70 @@ impl Runtime {
             return Err(invalid_params("chapter label must not be empty", None));
         }
         self.mutation_barrier()?;
+        let scope = match params.scope.as_deref() {
+            None | Some("all") => ActorScope::All,
+            Some(s) if s.starts_with("actor:") => {
+                let name = &s["actor:".len()..];
+                if name.is_empty() {
+                    return Err(invalid_params("actor scope name must not be empty", None));
+                }
+                let id = self.store_mut().intern_actor(name).map_err(store_error_to_rpc)?;
+                ActorScope::Actor(id)
+            }
+            Some(s) if s.starts_with("session:") => {
+                let key = &s["session:".len()..];
+                if key.is_empty() {
+                    return Err(invalid_params("session scope key must not be empty", None));
+                }
+                ActorScope::Session(SessionKey(key.to_owned()))
+            }
+            Some(other) => {
+                return Err(invalid_params(
+                    format!("invalid chapter scope {other:?}; expected \"all\", \"actor:<name>\", or \"session:<key>\""),
+                    None,
+                ));
+            }
+        };
+        let pinned = params.pinned.unwrap_or(false);
         let chapter = self
             .store_mut()
-            .stamp_chapter(&params.label, ActorScope::All)
+            .stamp_chapter_opts(0, &params.label, scope, pinned)
             .map_err(store_error_to_rpc)?;
+        let scope_val = views::scope_json(&chapter.scope, self.store().timeline().actors());
         Ok(json!({
             "root": root_json(self.root()),
             "chapter": {
                 "id": chapter.id,
                 "lsn": chapter.lsn,
                 "label": chapter.label,
-                "scope": "all",
+                "scope": scope_val,
                 "pinned": chapter.pinned,
             },
+        }))
+    }
+
+    // -- register_session ------------------------------------------------------
+
+    /// Registers an agent/client session with its actor identity (§4.6, §7).
+    fn method_register_session(&mut self, params: &Value) -> Result<Value, sheaf_protocol::RpcError> {
+        let params: RegisterSessionParams = parse_params(params)?;
+        if params.session.trim().is_empty() || params.actor.trim().is_empty() {
+            return Err(invalid_params(
+                "register_session requires non-empty session and actor",
+                None,
+            ));
+        }
+        let actor_id = self
+            .store_mut()
+            .intern_actor(&params.actor)
+            .map_err(store_error_to_rpc)?;
+        self.store_mut()
+            .register_session(SessionKey(params.session.clone()), actor_id);
+        Ok(json!({
+            "root": root_json(self.root()),
+            "session": params.session,
+            "actor": params.actor,
+            "actor_id": actor_id,
         }))
     }
 
@@ -592,74 +780,113 @@ impl Runtime {
     ) -> Result<Value, sheaf_protocol::RpcError> {
         let params: ToggleParams = parse_params(params)?;
         let target = build_target(&params)?;
-        self.mutation_barrier()?;
+        let path_prefix = match params.path.as_deref() {
+            Some(path) => Some(
+                RelPath::new(path)
+                    .map_err(|err| invalid_params(format!("invalid path: {err}"), None))?,
+            ),
+            None => None,
+        };
+        let dry_run = params.dry_run.unwrap_or(false);
+        if !dry_run {
+            self.mutation_barrier()?;
+        }
+        let caller_actor = self.resolve_caller_actor(
+            params.caller_actor.as_deref(),
+            params.session.as_deref(),
+        );
+        let enforce = params.enforce_agent_policy.unwrap_or(false);
         let ctx = self
             .store()
             .plan_ctx()
             .with_timestamp(crate::capture::now_ns())
             .with_force(params.force.unwrap_or(false));
-        let planned = if undo {
-            self.store()
-                .timeline()
-                .plan_undo(0, &target, &ctx)
-                .map_err(plan_error_to_rpc)?
-        } else {
-            self.store()
-                .timeline()
-                .plan_redo(0, &target, &ctx)
-                .map_err(plan_error_to_rpc)?
-        };
-        self.commit_mutation(
+        let timeline = self.store().timeline();
+        let planned = match (undo, path_prefix.as_ref()) {
+            (true, None) => timeline.plan_undo(0, &target, &ctx),
+            (true, Some(prefix)) => timeline.plan_undo_path(0, &target, prefix, &ctx),
+            (false, None) => timeline.plan_redo(0, &target, &ctx),
+            (false, Some(prefix)) => timeline.plan_redo_path(0, &target, prefix, &ctx),
+        }
+        .map_err(|err| plan_error_to_rpc_with_timeline(err, timeline))?;
+
+        let auth_summary = auth::check_plan_authorization(
+            timeline,
+            &planned,
+            caller_actor.as_deref(),
+            &self.store().config().agents.may_undo_actors,
+            enforce,
+        )?;
+        if dry_run {
+            return Ok(auth::dry_run_plan_json(
+                self.root(),
+                timeline,
+                &planned,
+                &auth_summary.actors_involved,
+            ));
+        }
+        let mut resp = self.commit_mutation(
             planned,
             if undo { "nothing to undo" } else { "nothing to redo" },
             true,
-        )
+        )?;
+        resp["actors_involved"] = json!(auth_summary.actors_involved);
+        Ok(resp)
     }
 
     // -- rewind ---------------------------------------------------------------------
 
-    /// Store-wide rewind, or — with `path` — the path-limited rewind of
-    /// §5.1: the planner's `plan_rewind_paths` selects the files whose
-    /// current or historical path lies in scope and validates the complete
-    /// resulting PathMap transition (dependencies, collisions, hazards,
-    /// expired references) before the plan is returned. The daemon adds
-    /// only the scope expansion — the exact tracked paths under the
-    /// requested prefix, current OR historical at the target lsn — never a
-    /// duplicate pathfilter or a second validation path.
     fn method_rewind(&mut self, params: &Value) -> Result<Value, sheaf_protocol::RpcError> {
         let params: RewindParams = parse_params(params)?;
-        self.mutation_barrier()?;
-        let planned = match params.path.as_deref() {
-            None => {
-                let ctx = self
-                    .store()
-                    .plan_ctx()
-                    .with_timestamp(crate::capture::now_ns());
-                self.store()
-                    .timeline()
-                    .plan_rewind(0, params.lsn, &ctx)
-                    .map_err(plan_error_to_rpc)?
+        let dry_run = params.dry_run.unwrap_or(false);
+        if !dry_run {
+            self.mutation_barrier()?;
+        }
+        let target_lsn = match (&params.target, params.lsn) {
+            (Some(val), _) => refs::resolve_json_ref(
+                val,
+                self.store().timeline(),
+                self.store().records(),
+                refs::now_ns(),
+            )
+            .map_err(|err| invalid_params(err.to_string(), None))?
+            .lsn,
+            (None, Some(lsn)) => lsn,
+            (None, None) => {
+                return Err(invalid_params(
+                    "rewind requires `target` or `lsn`",
+                    None,
+                ));
             }
+        };
+        let caller_actor = self.resolve_caller_actor(
+            params.caller_actor.as_deref(),
+            params.session.as_deref(),
+        );
+        let enforce = params.enforce_agent_policy.unwrap_or(false);
+        let ctx = self
+            .store()
+            .plan_ctx()
+            .with_timestamp(crate::capture::now_ns())
+            .with_force(params.replace_untracked.unwrap_or(false));
+        let timeline = self.store().timeline();
+        let planned = match params.path.as_deref() {
+            None => timeline
+                .plan_rewind(0, target_lsn, &ctx)
+                .map_err(|err| plan_error_to_rpc_with_timeline(err, timeline))?,
             Some(prefix) => {
                 let prefix_rel = RelPath::new(prefix)
                     .map_err(|err| invalid_params(format!("invalid rewind path: {err}"), None))?;
-                let ctx = self
-                    .store()
-                    .plan_ctx()
-                    .with_timestamp(crate::capture::now_ns());
-                let timeline = self.store().timeline();
                 let paths_now = timeline
                     .path_state(0)
                     .map_err(|err| internal(format!("path state unavailable: {err}")))?;
                 let dir_at_lsn = timeline
-                    .dir_mask_at(0, params.lsn)
+                    .dir_mask_at(0, target_lsn)
                     .map_err(|err| internal(format!("dir history unavailable: {err}")))?;
                 let paths_at_lsn = timeline
                     .dir_log()
                     .path_state(&dir_at_lsn)
                     .map_err(|err| internal(format!("path history unavailable: {err}")))?;
-                // Scope: the exact tracked paths under the prefix, current
-                // OR historical at the target lsn.
                 let mut scoped: Vec<RelPath> = Vec::new();
                 for (_, entry) in paths_now.iter() {
                     if entry.path.starts_with(&prefix_rel) {
@@ -672,11 +899,321 @@ impl Runtime {
                     }
                 }
                 timeline
-                    .plan_rewind_paths(0, params.lsn, &scoped, &ctx)
-                    .map_err(plan_error_to_rpc)?
+                    .plan_rewind_paths(0, target_lsn, &scoped, &ctx)
+                    .map_err(|err| plan_error_to_rpc_with_timeline(err, timeline))?
             }
         };
-        self.commit_mutation(planned, "already at the requested state", true)
+        let auth_summary = auth::check_plan_authorization(
+            timeline,
+            &planned,
+            caller_actor.as_deref(),
+            &self.store().config().agents.may_undo_actors,
+            enforce,
+        )?;
+        if dry_run {
+            return Ok(auth::dry_run_plan_json(
+                self.root(),
+                timeline,
+                &planned,
+                &auth_summary.actors_involved,
+            ));
+        }
+        let mut resp = self.commit_mutation(planned, "already at the requested state", true)?;
+        resp["target_lsn"] = json!(target_lsn);
+        resp["actors_involved"] = json!(auth_summary.actors_involved);
+        Ok(resp)
+    }
+
+    // -- compact -------------------------------------------------------------------
+
+    fn method_compact(&mut self, params: &Value) -> Result<Value, sheaf_protocol::RpcError> {
+        let params: CompactParams = parse_params(params)?;
+        let dry_run = params.dry_run.unwrap_or(false);
+        let merge_chapters = params.merge_chapters.unwrap_or(false);
+        if !dry_run {
+            self.mutation_barrier()?;
+        }
+        let now = refs::now_ns();
+        let (from_lsn, to_lsn) = if let Some(ref range) = params.range {
+            let (f, t) = refs::resolve_range(
+                range,
+                self.store().timeline(),
+                self.store().records(),
+                now,
+            )
+            .map_err(|err| invalid_params(err.to_string(), None))?;
+            (f.lsn, t.lsn)
+        } else {
+            let from = match &params.from {
+                Some(val) => refs::resolve_json_ref(
+                    val,
+                    self.store().timeline(),
+                    self.store().records(),
+                    now,
+                )
+                .map_err(|err| invalid_params(err.to_string(), None))?
+                .lsn,
+                None => 0,
+            };
+            let to = match &params.to {
+                Some(val) => refs::resolve_json_ref(
+                    val,
+                    self.store().timeline(),
+                    self.store().records(),
+                    now,
+                )
+                .map_err(|err| invalid_params(err.to_string(), None))?
+                .lsn,
+                None => self.store().timeline().last_lsn(),
+            };
+            if from > to {
+                return Err(invalid_params("compact `from` must not exceed `to`", None));
+            }
+            (from, to)
+        };
+        let path_filter = match params.path.as_deref() {
+            Some(p) => Some(
+                RelPath::new(p)
+                    .map_err(|err| invalid_params(format!("invalid compact path: {err}"), None))?,
+            ),
+            None => None,
+        };
+        let caller_actor = self.resolve_caller_actor(
+            params.caller_actor.as_deref(),
+            params.session.as_deref(),
+        );
+        let enforce = params.enforce_agent_policy.unwrap_or(false);
+
+        let files: Vec<FileId> = self.store().timeline().file_ids().collect();
+        let mut results: Vec<Value> = Vec::new();
+        let mut compacted_count = 0usize;
+
+        for file in files {
+            let path = self
+                .store()
+                .timeline()
+                .path_state(0)
+                .ok()
+                .and_then(|ps| ps.path_of(file).map(|p| p.clone()));
+            if let Some(ref filter) = path_filter {
+                if !path.as_ref().is_some_and(|p| p.starts_with(filter)) {
+                    continue;
+                }
+            }
+            let members: Mask = {
+                let Some(dag) = self.store().timeline().file_dag(file) else {
+                    continue;
+                };
+                dag.iter()
+                    .filter(|s| s.id >= from_lsn && s.id <= to_lsn)
+                    .map(|s| s.id)
+                    .collect()
+            };
+            if members.len() < 2 {
+                continue;
+            }
+            let ctx = self.store().plan_ctx().with_timestamp(crate::capture::now_ns());
+            let timeline = self.store().timeline();
+            match timeline.plan_compact_opts(file, &members, merge_chapters, &ctx) {
+                Ok(planned) => {
+                    let auth_summary = auth::check_plan_authorization(
+                        timeline,
+                        &planned,
+                        caller_actor.as_deref(),
+                        &self.store().config().agents.may_undo_actors,
+                        enforce,
+                    )?;
+                    let member_ids: Vec<u64> = members.iter().collect();
+                    let result_id = planned.compact.as_ref().map(|c| c.result.id);
+                    if !dry_run {
+                        self.store_mut()
+                            .commit(planned)
+                            .map_err(store_error_to_rpc)?;
+                        compacted_count += 1;
+                    }
+                    results.push(json!({
+                        "file_id": file,
+                        "path": path.as_ref().map(|p| p.as_str()),
+                        "members": member_ids,
+                        "result_sheet": result_id,
+                        "actors_involved": auth_summary.actors_involved,
+                        "status": if dry_run { "would_compact" } else { "compacted" },
+                    }));
+                }
+                Err(err) => {
+                    results.push(json!({
+                        "file_id": file,
+                        "path": path.as_ref().map(|p| p.as_str()),
+                        "members": members.iter().collect::<Vec<u64>>(),
+                        "status": "skipped",
+                        "reason": err.to_string(),
+                    }));
+                }
+            }
+        }
+        Ok(json!({
+            "root": root_json(self.root()),
+            "dry_run": dry_run,
+            "from": from_lsn,
+            "to": to_lsn,
+            "merge_chapters": merge_chapters,
+            "compacted": compacted_count,
+            "files": results,
+        }))
+    }
+
+    // -- gc ------------------------------------------------------------------------
+
+    fn method_gc(&mut self, params: &Value) -> Result<Value, sheaf_protocol::RpcError> {
+        let params: GcParams = parse_params(params)?;
+        let dry_run = params.dry_run.unwrap_or(false);
+        if !dry_run {
+            self.mutation_barrier()?;
+        }
+        let report = self
+            .store_mut()
+            .gc(dry_run, params.horizon_days, refs::now_ns())
+            .map_err(store_error_to_rpc)?;
+        Ok(views::gc_report_json(self.root(), &report))
+    }
+
+    // -- branch --------------------------------------------------------------------
+
+    fn method_branch(&mut self, params: &Value) -> Result<Value, sheaf_protocol::RpcError> {
+        let params: BranchParams = parse_params(params)?;
+        match params.action.as_str() {
+            "list" => {
+                let branches: Vec<Value> = self
+                    .store()
+                    .timeline()
+                    .branches()
+                    .iter()
+                    .map(|(name, b)| {
+                        json!({
+                            "name": name,
+                            "view": b.view,
+                            "at": b.at,
+                            "files": b.masks.len(),
+                        })
+                    })
+                    .collect();
+                Ok(json!({
+                    "root": root_json(self.root()),
+                    "action": "list",
+                    "branches": branches,
+                }))
+            }
+            "create" => {
+                let name = params
+                    .name
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| invalid_params("branch create requires a non-empty `name`", None))?;
+                self.mutation_barrier()?;
+                let at_lsn = match &params.at {
+                    Some(val) => Some(
+                        refs::resolve_json_ref(
+                            val,
+                            self.store().timeline(),
+                            self.store().records(),
+                            refs::now_ns(),
+                        )
+                        .map_err(|err| invalid_params(err.to_string(), None))?
+                        .lsn,
+                    ),
+                    None => None,
+                };
+                let branch = self
+                    .store_mut()
+                    .create_branch(0, name, at_lsn)
+                    .map_err(store_error_to_rpc)?;
+                Ok(json!({
+                    "root": root_json(self.root()),
+                    "action": "create",
+                    "branch": {
+                        "name": branch.name,
+                        "view": branch.view,
+                        "at": branch.at,
+                        "files": branch.masks.len(),
+                    },
+                }))
+            }
+            "rename" => {
+                let from = params
+                    .name
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| invalid_params("branch rename requires `name`", None))?;
+                let to = params
+                    .new_name
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| invalid_params("branch rename requires `new_name`", None))?;
+                self.mutation_barrier()?;
+                let Some(branch) = self
+                    .store_mut()
+                    .rename_branch(from, to)
+                    .map_err(store_error_to_rpc)?
+                else {
+                    return Err(invalid_params(format!("unknown branch {from:?}"), None));
+                };
+                Ok(json!({
+                    "root": root_json(self.root()),
+                    "action": "rename",
+                    "from": from,
+                    "to": branch.name,
+                    "at": branch.at,
+                }))
+            }
+            "delete" => {
+                let name = params
+                    .name
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| invalid_params("branch delete requires `name`", None))?;
+                self.mutation_barrier()?;
+                let existed = self
+                    .store_mut()
+                    .delete_branch(name)
+                    .map_err(store_error_to_rpc)?;
+                if !existed {
+                    return Err(invalid_params(format!("unknown branch {name:?}"), None));
+                }
+                Ok(json!({
+                    "root": root_json(self.root()),
+                    "action": "delete",
+                    "name": name,
+                    "deleted": true,
+                }))
+            }
+            other => Err(invalid_params(
+                format!("unknown branch action {other:?}; expected list, create, rename, or delete"),
+                None,
+            )),
+        }
+    }
+
+    fn resolve_caller_actor(
+        &self,
+        explicit: Option<&str>,
+        session: Option<&str>,
+    ) -> Option<String> {
+        if let Some(actor) = explicit {
+            if !actor.trim().is_empty() {
+                return Some(actor.to_owned());
+            }
+        }
+        if let Some(session_key) = session {
+            if let Some(actor_id) = self
+                .store()
+                .session_actor(&SessionKey(session_key.to_owned()))
+            {
+                if let Some(name) = self.store().actor_name(actor_id) {
+                    return Some(name.to_owned());
+                }
+            }
+        }
+        None
     }
 
     // -- reconcile --------------------------------------------------------------------
@@ -987,7 +1524,7 @@ fn build_target(params: &ToggleParams) -> Result<Target, sheaf_protocol::RpcErro
     if let Some(label) = &params.chapter {
         target = Some(Target::Chapter {
             label: label.clone(),
-            all_actors: false,
+            all_actors: params.all_actors.unwrap_or(false),
         });
         selectors += 1;
     }

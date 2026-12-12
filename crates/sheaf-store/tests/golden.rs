@@ -301,6 +301,36 @@ fn golden_records() -> Vec<Record> {
             group: 30,
             sheets: vec![4, 16, 17],
         },
+        // Phase 3 additive metadata records.
+        Record::BranchDelete {
+            name: "tip-21".to_owned(),
+        },
+        Record::ViewSpawn {
+            view: 3,
+            name: "agent-scratch".to_owned(),
+            parent: 0,
+            at_lsn: 21,
+            root: ".sheaf/views/agent-scratch".to_owned(),
+        },
+        Record::ViewDrop {
+            view: 3,
+            name: "agent-scratch".to_owned(),
+        },
+        Record::CommitFrame {
+            sha: "0123456789abcdef".to_owned(),
+            start_lsn: 1,
+            end_lsn: 21,
+            branch: Some("main".to_owned()),
+            message: "commit: phase 3".to_owned(),
+            amended: false,
+        },
+        Record::Purge {
+            cut_lsn: 21,
+            redacted_files: 1,
+            redacted_sheets: 1,
+            redacted_blobs: 0,
+            rule_count: 1,
+        },
     ]
 }
 

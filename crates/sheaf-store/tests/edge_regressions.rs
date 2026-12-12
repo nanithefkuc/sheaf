@@ -666,7 +666,7 @@ fn config_rejects_malformed_known_values() {
     // Unrelated top-level sections are ignored.
     fs.write(
         &sheaf.join("config.toml"),
-        b"[capture]\nsettle_ms = 300\n[retention]\nexpiry = \"30d\"\n[storage]\nfsync = \"batch\"\n",
+        b"[capture]\nsettle_ms = 300\n[custom_other]\nexpiry = \"30d\"\n[storage]\nfsync = \"batch\"\n",
     )
     .unwrap();
     let config = StoreConfig::load(&*fs, &sheaf).expect("unrelated sections ignored");
