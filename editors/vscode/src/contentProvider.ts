@@ -14,6 +14,26 @@ export function sheafFileUri(root: string, relPath: string, lsn: number): vscode
 }
 
 /**
+ * Builds a virtual URI representing the exact before or after state of one Sheet
+ * (`sheet.parents` vs `sheet.parents ∪ {sheetId}`). Works even for undone Sheets
+ * and multi-file transactions.
+ */
+export function sheafSheetUri(
+  root: string,
+  relPath: string,
+  sheetId: number,
+  side: 'before' | 'after',
+): vscode.Uri {
+  const cleanRel = relPath.replace(/^\/+/, '');
+  const query = new URLSearchParams({
+    root,
+    sheet: String(sheetId),
+    side,
+  }).toString();
+  return vscode.Uri.parse(`${SHEAF_SCHEME}://sheet/${encodeURI(cleanRel)}?${query}`);
+}
+
+/**
  * Builds a virtual URI representing a persisted pre-save editor draft (§4.8).
  */
 export function sheafDraftUri(
@@ -47,17 +67,47 @@ export class SheafContentProvider implements vscode.TextDocumentContentProvider 
   public async provideTextDocumentContent(uri: vscode.Uri): Promise<string> {
     const params = new URLSearchParams(uri.query);
     const root = params.get('root');
+    const sheetStr = params.get('sheet');
+    const side = params.get('side') === 'before' ? 'before' : 'after';
     const lsnStr = params.get('lsn');
     const relPath = decodeURI(uri.path).replace(/^\/+/, '');
-    if (!root || lsnStr === null || !relPath) {
-      return '';
-    }
-    const lsn = Number(lsnStr);
-    if (!Number.isFinite(lsn) || lsn <= 0) {
+    if (!root || !relPath) {
       return '';
     }
     const client = this.getClient(root);
     if (!client) {
+      return '';
+    }
+
+    if (sheetStr !== null) {
+      const sheetId = Number(sheetStr);
+      if (!Number.isFinite(sheetId) || sheetId <= 0) {
+        return '';
+      }
+      try {
+        const diff = await client.diff({ sheet: sheetId });
+        const file = diff.files[0];
+        const img = side === 'before' ? file?.before : file?.after;
+        if (!img) {
+          return '';
+        }
+        if (img.kind === 'binary') {
+          return `<binary file (${img.size} bytes)>`;
+        }
+        if (img.text === undefined || img.text === null) {
+          return `<file exceeds inline preview limit (${img.size} bytes)>`;
+        }
+        return img.text;
+      } catch (err) {
+        return `/* Sheaf: unable to load ${relPath} sheet #${sheetId} (${side}): ${String(err)} */\n`;
+      }
+    }
+
+    if (lsnStr === null) {
+      return '';
+    }
+    const lsn = Number(lsnStr);
+    if (!Number.isFinite(lsn) || lsn <= 0) {
       return '';
     }
     try {

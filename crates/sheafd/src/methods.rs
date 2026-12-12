@@ -71,6 +71,7 @@ struct DiffParams {
     path: Option<String>,
     from: Option<Value>,
     to: Option<Value>,
+    sheet: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -582,6 +583,9 @@ impl Runtime {
     /// with unified diffs for changed UTF-8 text files.
     fn method_diff(&self, params: &Value) -> Result<Value, sheaf_protocol::RpcError> {
         let params: DiffParams = parse_params(params)?;
+        if let Some(sheet_id) = params.sheet {
+            return self.diff_sheet(sheet_id);
+        }
         let timeline = self.store().timeline();
         let records = self.store().records();
         let now = refs::now_ns();
@@ -658,6 +662,72 @@ impl Runtime {
             "to": to,
             "files": files,
             "truncated": truncated,
+        }))
+    }
+
+    /// Projects the exact before (`sheet.parents`) and after (`sheet.parents ∪ {sheet_id}`)
+    /// images of a single Sheet — works identically for live, undone (`[OFF]`),
+    /// multi-file-transaction, and dropped-View Sheets.
+    fn diff_sheet(&self, sheet_id: u64) -> Result<Value, sheaf_protocol::RpcError> {
+        let timeline = self.store().timeline();
+        let paths = timeline
+            .path_state(0)
+            .map_err(|err| internal(format!("path state unavailable: {err}")))?;
+        let mut found: Option<(FileId, &sheaf_core::sheet::Sheet)> = None;
+        for file in timeline.file_ids() {
+            if let Some(dag) = timeline.file_dag(file) {
+                if let Some(sheet) = dag.get(sheet_id) {
+                    found = Some((file, sheet));
+                    break;
+                }
+            }
+        }
+        let Some((file, sheet)) = found else {
+            return Err(invalid_params(format!("unknown sheet {sheet_id}"), None));
+        };
+        let (Some(dag), Some(tree)) = (timeline.file_dag(file), timeline.file_tree(file)) else {
+            return Err(internal(format!("file {file} missing dag/tree")));
+        };
+        let before_mask = sheet.parents.clone();
+        let mut after_mask = sheet.parents.clone();
+        after_mask.insert(sheet.id);
+
+        let before = if before_mask.is_empty() {
+            None
+        } else {
+            Some(
+                sheaf_core::content::resolve(dag, tree, &before_mask, self.store().blobs())
+                    .map_err(|err| internal(format!("projection failed: {err}")))?,
+            )
+        };
+        let after = Some(
+            sheaf_core::content::resolve(dag, tree, &after_mask, self.store().blobs())
+                .map_err(|err| internal(format!("projection failed: {err}")))?,
+        );
+        let path_str = paths.path_of(file).map(|p| p.as_str());
+        let changed = before != after;
+        let mut text_budget: i64 = MAX_DIFF_TEXT_BYTES as i64;
+        let mut diff_budget: i64 = MAX_DIFF_TEXT_BYTES as i64;
+        let unified = if changed {
+            let display_path = path_str.unwrap_or("<unlinked>");
+            views::unified_diff(display_path, before.as_ref(), after.as_ref(), &mut diff_budget)
+        } else {
+            None
+        };
+        let from_lsn = before_mask.max().unwrap_or(0);
+        Ok(json!({
+            "root": root_json(self.root()),
+            "from": from_lsn,
+            "to": sheet.id,
+            "files": [{
+                "path": path_str.map(|p| json!(p)).unwrap_or(Value::Null),
+                "file_id": file,
+                "changed": changed,
+                "before": views::image_json(before.as_ref(), &mut text_budget),
+                "after": views::image_json(after.as_ref(), &mut text_budget),
+                "unified_diff": unified,
+            }],
+            "truncated": false,
         }))
     }
 

@@ -118,8 +118,18 @@
       },
       {
         "command": "sheaf.openSheetDiff",
-        "title": "Sheaf: Open Sheet Diff",
+        "title": "Sheaf: Compare Sheet",
         "icon": "$(diff)"
+      },
+      {
+        "command": "sheaf.compareWithCurrent",
+        "title": "Sheaf: Compare Current Buffer ↔ Sheet",
+        "icon": "$(diff)"
+      },
+      {
+        "command": "sheaf.openSheetChange",
+        "title": "Sheaf: Show Sheet Change (Before ↔ After)",
+        "icon": "$(git-compare)"
       },
       {
         "command": "sheaf.openFileAtLsn",
@@ -227,19 +237,44 @@
           "group": "inline@2"
         },
         {
-          "command": "sheaf.openFileAtLsn",
+          "command": "sheaf.compareWithCurrent",
           "when": "viewItem == sheafSheetOn || viewItem == sheafSheetOff",
           "group": "1_inspect@1"
         },
         {
+          "command": "sheaf.openSheetChange",
+          "when": "viewItem == sheafSheetOn || viewItem == sheafSheetOff",
+          "group": "1_inspect@2"
+        },
+        {
+          "command": "sheaf.openFileAtLsn",
+          "when": "viewItem == sheafSheetOn || viewItem == sheafSheetOff",
+          "group": "1_inspect@3"
+        },
+        {
+          "command": "sheaf.undoSheet",
+          "when": "viewItem == sheafSheetOn",
+          "group": "2_mutate@1"
+        },
+        {
+          "command": "sheaf.redoSheet",
+          "when": "viewItem == sheafSheetOff",
+          "group": "2_mutate@1"
+        },
+        {
           "command": "sheaf.rewindToLsn",
           "when": "viewItem == sheafSheetOn || viewItem == sheafSheetOff || viewItem == sheafChapter || viewItem == sheafBranch",
-          "group": "2_mutate@1"
+          "group": "2_mutate@2"
         },
         {
           "command": "sheaf.undoChapter",
           "when": "viewItem == sheafChapter",
           "group": "inline@1"
+        },
+        {
+          "command": "sheaf.undoChapter",
+          "when": "viewItem == sheafChapter",
+          "group": "2_mutate@1"
         },
         {
           "command": "sheaf.openDraftDiff",

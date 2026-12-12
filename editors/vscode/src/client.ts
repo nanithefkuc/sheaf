@@ -191,6 +191,7 @@ export class SheafClient {
     path?: string;
     from?: number | string;
     to?: number | string;
+    sheet?: number;
   } = {}): Promise<DiffResult> {
     return this.call<DiffResult>('diff', params);
   }

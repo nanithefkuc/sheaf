@@ -112,6 +112,14 @@ test('SheafClient end-to-end against live sheafd control-v2.sock', async () => {
     assert.equal(diffRes.files[0].after?.kind, 'text');
     assert.match(diffRes.files[0].after?.text ?? '', /hello v2/);
 
+    // Exact per-Sheet diff (before = parents, after = parents ∪ {sheet})
+    const sheetDiff = await client.diff({ sheet: newestLsn });
+    assert.equal(sheetDiff.files.length, 1);
+    assert.equal(sheetDiff.files[0].changed, true);
+    assert.match(sheetDiff.files[0].before?.text ?? '', /hello v1/);
+    assert.match(sheetDiff.files[0].after?.text ?? '', /hello v2/);
+    assert.notEqual(sheetDiff.files[0].before?.text, sheetDiff.files[0].after?.text);
+
     // Chapter, Branch, View, Doctor, Grep.
     await client.chapter('before-experiment', true);
     await client.createBranch('exp-branch');

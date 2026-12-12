@@ -15,6 +15,7 @@ import {
   SheafDraftContentProvider,
   sheafDraftUri,
   sheafFileUri,
+  sheafSheetUri,
 } from './contentProvider';
 import { SheafSessionManager } from './session';
 import { SheafStatusBar } from './statusBar';
@@ -421,11 +422,70 @@ export function activate(context: vscode.ExtensionContext): void {
       if (!item || !item.entry.path) {
         return;
       }
-      const lsn = item.entry.lsn;
+      const sheetId = item.entry.lsn;
       const rel = item.entry.path;
-      const beforeUri = sheafFileUri(item.root, rel, Math.max(0, lsn - 1));
-      const afterUri = sheafFileUri(item.root, rel, lsn);
-      const title = `${path.basename(rel)} (LSN #${Math.max(0, lsn - 1)} ↔ #${lsn})`;
+      const livePath = path.join(item.root, rel);
+      const liveUri = vscode.Uri.file(livePath);
+      const afterUri = sheafSheetUri(item.root, rel, sheetId, 'after');
+      const beforeUri = sheafSheetUri(item.root, rel, sheetId, 'before');
+
+      // Prefer Current buffer (left) ↔ Sheet stored state (right) so every
+      // historical or undone Sheet compares cleanly against your live file.
+      // If the Sheet matches the current buffer verbatim (e.g. clicking the
+      // latest save), diff Before #N ↔ Current (#N) so the changes introduced
+      // by that Sheet are still highlighted rather than showing two identical panes.
+      if (fs.existsSync(livePath)) {
+        try {
+          const openDoc = vscode.workspace.textDocuments.find(
+            (d) => d.uri.scheme === 'file' && path.resolve(d.uri.fsPath) === path.resolve(livePath),
+          );
+          const currentText = openDoc ? openDoc.getText() : fs.readFileSync(livePath, 'utf8');
+          const client = getClientForRoot(item.root);
+          const sheetDiff = await client.diff({ sheet: sheetId });
+          const sheetText = sheetDiff.files[0]?.after?.text;
+          if (sheetText !== undefined && sheetText !== null && sheetText === currentText) {
+            const title = `${path.basename(rel)} (Before #${sheetId} ↔ Current #${sheetId})`;
+            await vscode.commands.executeCommand('vscode.diff', beforeUri, liveUri, title);
+            return;
+          }
+        } catch {
+          // Fall through to Current ↔ Sheet diff.
+        }
+        const title = `${path.basename(rel)} (Current ↔ Sheet #${sheetId})`;
+        await vscode.commands.executeCommand('vscode.diff', liveUri, afterUri, title);
+      } else {
+        const title = `${path.basename(rel)} (Before #${sheetId} ↔ Sheet #${sheetId})`;
+        await vscode.commands.executeCommand('vscode.diff', beforeUri, afterUri, title);
+      }
+    }),
+
+    vscode.commands.registerCommand('sheaf.compareWithCurrent', async (item?: SheafSheetItem) => {
+      if (!item || !item.entry.path) {
+        return;
+      }
+      const sheetId = item.entry.lsn;
+      const rel = item.entry.path;
+      const livePath = path.join(item.root, rel);
+      if (!fs.existsSync(livePath)) {
+        vscode.window.showInformationMessage(`${rel} no longer exists in the workspace; showing Sheet delta instead.`);
+        await vscode.commands.executeCommand('sheaf.openSheetChange', item);
+        return;
+      }
+      const liveUri = vscode.Uri.file(livePath);
+      const afterUri = sheafSheetUri(item.root, rel, sheetId, 'after');
+      const title = `${path.basename(rel)} (Current ↔ Sheet #${sheetId})`;
+      await vscode.commands.executeCommand('vscode.diff', liveUri, afterUri, title);
+    }),
+
+    vscode.commands.registerCommand('sheaf.openSheetChange', async (item?: SheafSheetItem) => {
+      if (!item || !item.entry.path) {
+        return;
+      }
+      const sheetId = item.entry.lsn;
+      const rel = item.entry.path;
+      const beforeUri = sheafSheetUri(item.root, rel, sheetId, 'before');
+      const afterUri = sheafSheetUri(item.root, rel, sheetId, 'after');
+      const title = `${path.basename(rel)} (Sheet #${sheetId}: Before ↔ After)`;
       await vscode.commands.executeCommand('vscode.diff', beforeUri, afterUri, title);
     }),
 
@@ -433,7 +493,7 @@ export function activate(context: vscode.ExtensionContext): void {
       if (!item || !item.entry.path) {
         return;
       }
-      const uri = sheafFileUri(item.root, item.entry.path, item.entry.lsn);
+      const uri = sheafSheetUri(item.root, item.entry.path, item.entry.lsn, 'after');
       const doc = await vscode.workspace.openTextDocument(uri);
       await vscode.window.showTextDocument(doc, { preview: true });
     }),
