@@ -17,11 +17,11 @@ use super::provenance::Attribution;
 pub struct HandleRec {
     pub fh: u64,
     pub nodeid: u64,
-    /// Owned backing fd. [`Arc`] keeps the descriptor alive across the
-    /// handle table's lifetime of a request: [`FuseVfs::read`] clones it
-    /// for unlocked IO, so a concurrent release can never close/recycle
-    /// the descriptor under a pread/fstat.
-    pub fd: Arc<OwnedFd>,
+    /// Owned backing fd, or `None` for lazy read-only handles whose open
+    /// validated a clean cached page-cache projection via `fstatat` without
+    /// opening a backing descriptor yet. [`Arc`] keeps an opened descriptor
+    /// alive across unlocked IO so a concurrent release can never recycle it.
+    pub fd: Option<Arc<OwnedFd>>,
     /// Raw open flags as delivered by the kernel.
     pub flags: i32,
     pub writable: bool,
@@ -120,6 +120,13 @@ impl HandleTable {
     /// Any live handle on `nodeid` (used for pathless-inode I/O).
     pub fn any_on(&self, nodeid: u64) -> Option<&HandleRec> {
         self.handles.values().find(|h| h.nodeid == nodeid)
+    }
+
+    /// Any live handle on `nodeid` that holds an opened backing fd.
+    pub fn any_fd_on(&self, nodeid: u64) -> Option<Arc<OwnedFd>> {
+        self.handles
+            .values()
+            .find_map(|h| if h.nodeid == nodeid { h.fd.clone() } else { None })
     }
 
     /// Mark every handle on `nodeid` except `except_fh` as externally

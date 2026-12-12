@@ -15,7 +15,7 @@
 //! backing tree. `statfs` uses the raw `SYS_fstatfs` syscall because glibc
 //! exposes no `fstatfs` wrapper.
 
-use std::ffi::{CString, OsStr, OsString};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -346,6 +346,73 @@ impl Backing {
     pub fn listdir(&self, rel: &Path) -> io::Result<Vec<RawDirent>> {
         let fd =
             self.open_file(rel, libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW, 0)?;
+        Self::listdir_fd(&fd)
+    }
+
+    /// `fstatat(dirfd, c_name, AT_SYMLINK_NOFOLLOW)` with a pre-built `CStr`
+    /// (zero heap allocation, single-component lookup).
+    pub fn stat_in_dir_cstr(dirfd: &OwnedFd, c_name: &CStr) -> io::Result<libc::stat> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::fstatat(
+                dirfd.as_raw_fd(),
+                c_name.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(st)
+        }
+    }
+
+    /// `openat(dirfd, c_name, flags, mode)` with a pre-built `CStr`
+    /// (zero heap allocation, single-component lookup).
+    pub fn open_in_dir_cstr(
+        dirfd: &OwnedFd,
+        c_name: &CStr,
+        flags: libc::c_int,
+        mode: libc::mode_t,
+    ) -> io::Result<OwnedFd> {
+        let fd = unsafe { libc::openat(dirfd.as_raw_fd(), c_name.as_ptr(), flags, mode) };
+        if fd < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+        }
+    }
+
+    /// `fstatat(dirfd, name, AT_SYMLINK_NOFOLLOW)` relative to an already-open
+    /// directory descriptor (avoids full path traversal from repo root).
+    pub fn stat_in_dir(dirfd: &OwnedFd, name: &OsStr) -> io::Result<libc::stat> {
+        let c_name = CString::new(name.as_bytes())
+            .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+        Self::stat_in_dir_cstr(dirfd, &c_name)
+    }
+
+    /// `openat(dirfd, name, flags, mode)` relative to an already-open
+    /// directory descriptor (single-component lookup, no root-to-leaf walk).
+    pub fn open_in_dir(
+        dirfd: &OwnedFd,
+        name: &OsStr,
+        flags: libc::c_int,
+        mode: libc::mode_t,
+    ) -> io::Result<OwnedFd> {
+        let c_name = CString::new(name.as_bytes())
+            .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+        let fd = unsafe { libc::openat(dirfd.as_raw_fd(), c_name.as_ptr(), flags, mode) };
+        if fd < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+        }
+    }
+
+    /// Full directory listing from an already-open directory descriptor via
+    /// `getdents64`.
+    pub fn listdir_fd(fd: &OwnedFd) -> io::Result<Vec<RawDirent>> {
         let mut out = Vec::new();
         let mut buf = vec![0u8; 32 * 1024];
         loop {

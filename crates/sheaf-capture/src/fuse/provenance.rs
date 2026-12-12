@@ -17,6 +17,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 /// Resolved session attribution for a process.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -43,11 +44,15 @@ pub struct AncestorProc {
 }
 
 const ENV_CACHE_MAX: usize = 256;
+/// Within this window a live PID making FUSE syscalls cannot have exited and
+/// wrapped through the Linux PID space, so we avoid re-reading `/proc/<pid>/stat`
+/// on every single `open()`.
+const PID_VERIFY_TTL: Duration = Duration::from_millis(500);
 
 /// PID-start-time keyed attribution cache.
 #[derive(Debug, Default)]
 pub struct AttributionCache {
-    entries: HashMap<u32, (u64, Attribution)>,
+    entries: HashMap<u32, (u64, Attribution, Instant)>,
     order: Vec<u32>,
 }
 
@@ -56,19 +61,42 @@ impl AttributionCache {
         Self::default()
     }
 
+    /// Lock-friendly read-only lookup for hot paths holding a shared `RwLock`:
+    /// returns `Some(attr)` if `pid` was verified within `PID_VERIFY_TTL`.
+    pub fn get_cached_fresh(&self, pid: u32) -> Option<Attribution> {
+        if pid == 0 {
+            return Some(Attribution::default());
+        }
+        let now = Instant::now();
+        self.entries.get(&pid).and_then(|(_, attr, checked_at)| {
+            if now.duration_since(*checked_at) < PID_VERIFY_TTL {
+                Some(attr.clone())
+            } else {
+                None
+            }
+        })
+    }
+
     /// Attribute `pid`, reading `/proc` only when the cache cannot serve.
     /// Failures to read `/proc` degrade to `None` fields (unknown).
     pub fn attribute(&mut self, pid: u32) -> Attribution {
         if pid == 0 {
             return Attribution::default();
         }
+        let now = Instant::now();
+        if let Some((_, attr, checked_at)) = self.entries.get(&pid) {
+            if now.duration_since(*checked_at) < PID_VERIFY_TTL {
+                return attr.clone();
+            }
+        }
         let starttime = match proc_starttime(pid) {
             Some(s) => s,
             // PID vanished or unreadable: unknown, and do not cache.
             None => return Attribution::default(),
         };
-        if let Some((s, attr)) = self.entries.get(&pid) {
+        if let Some((s, attr, checked_at)) = self.entries.get_mut(&pid) {
             if *s == starttime {
+                *checked_at = now;
                 return attr.clone();
             }
             // PID was reused: drop the stale entry.
@@ -83,7 +111,7 @@ impl AttributionCache {
             // The actor stays unknown.
             attr.session = Some(format!("pid:{pid}:{starttime}"));
         }
-        self.entries.insert(pid, (starttime, attr.clone()));
+        self.entries.insert(pid, (starttime, attr.clone(), now));
         self.order.push(pid);
         while self.order.len() > ENV_CACHE_MAX {
             if let Some(old) = self.order.first().copied() {

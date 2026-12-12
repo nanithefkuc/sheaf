@@ -25,9 +25,85 @@ use tracing::{debug, warn};
 
 use crate::{CaptureEvent, CaptureMeta, Provenance};
 
-use super::backing::is_hard_ignored;
+use super::backing::{Backing, is_hard_ignored};
 use super::inodes::{InoKey, NodeKind, Observed, Projection, hash_image};
 use super::save::{CaptureBoundary, FuseState, PendingObs};
+
+/// Batch size for unlocked import image reads so `Mutex<FuseState>` is only
+/// held for microseconds at a time during initial mount import.
+const IMPORT_BATCH: usize = 64;
+
+/// Walk the backing tree completely outside `Mutex<FuseState>`, using per-dir
+/// `openat(O_DIRECTORY|O_NOFOLLOW)` + `getdents64` + `fstatat(dir_fd, name)`.
+/// Also returns up to 256 opened directory fds keyed by `(path, dev, ino)` so
+/// `FastInode` entries built during import immediately have `parent_dir_fd`
+/// for zero-alloc single-component `stat_in_dir_cstr`.
+fn walk_backing_unlocked(
+    backing: &Backing,
+    stop: &AtomicBool,
+) -> std::io::Result<(Vec<WalkEntry>, bool, Vec<(PathBuf, InoKey, Arc<std::os::fd::OwnedFd>)>)> {
+    let mut stack: Vec<PathBuf> = vec![PathBuf::new()];
+    let mut entries = Vec::new();
+    let mut dir_fds: Vec<(PathBuf, InoKey, Arc<std::os::fd::OwnedFd>)> = Vec::new();
+    let mut complete = true;
+    while let Some(dir) = stack.pop() {
+        if stop.load(Ordering::Relaxed) {
+            complete = false;
+            break;
+        }
+        let dir_fd = match backing.open_file(
+            &dir,
+            libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            0,
+        ) {
+            Ok(fd) => Arc::new(fd),
+            Err(e) => {
+                debug!(errno = e.raw_os_error(), "walk open dir failed");
+                continue;
+            }
+        };
+        let raw = match Backing::listdir_fd(&dir_fd) {
+            Ok(e) => e,
+            Err(e) => {
+                debug!(errno = e.raw_os_error(), "walk listdir failed for directory");
+                continue;
+            }
+        };
+        if !dir.as_os_str().is_empty() && dir_fds.len() < 256 {
+            let mut ds: libc::stat = unsafe { std::mem::zeroed() };
+            use std::os::fd::AsRawFd;
+            if unsafe { libc::fstat(dir_fd.as_raw_fd(), &mut ds) } == 0 {
+                dir_fds.push((dir.clone(), (ds.st_dev as u64, ds.st_ino), dir_fd.clone()));
+            }
+        }
+        for e in raw {
+            if e.name == "." || e.name == ".." {
+                continue;
+            }
+            if is_hard_ignored(&e.name) {
+                continue;
+            }
+            let st = match Backing::stat_in_dir(&dir_fd, &e.name) {
+                Ok(s) => s,
+                // Transient (racing create/unlink): skip this entry.
+                Err(_) => continue,
+            };
+            let path = FuseState::join_name(&dir, &e.name);
+            let kind = NodeKind::from_mode(st.st_mode);
+            let observed = Observed::from_stat(&st);
+            if kind == NodeKind::Directory {
+                stack.push(path.clone());
+            }
+            entries.push(WalkEntry {
+                path,
+                observed,
+                kind,
+                mode: st.st_mode,
+            });
+        }
+    }
+    Ok((entries, complete, dir_fds))
+}
 
 /// One inode discovered by a walk that had no record yet.
 #[derive(Debug)]
@@ -79,9 +155,113 @@ impl FuseState {
         if self.import_done {
             return Ok(());
         }
-        let out = self.walk(WalkMode::Import)?;
+        let (raw, complete, _dir_fds) = walk_backing_unlocked(&self.backing, &self.stop)?;
+        let out = self.classify_walk(raw, complete, WalkMode::Import);
         self.finish_import(out.entries);
         self.import_done = true;
+        Ok(())
+    }
+
+    /// Unlocked initial import used by the background reconcile loop and
+    /// `MountHandle::reconcile_now`: performs all directory traversal, file
+    /// reads, and BLAKE3 hashing WITHOUT holding `Mutex<FuseState>`, so live
+    /// FUSE requests (`lookup`, `open`, `read`) never stall on startup import.
+    pub fn run_import_pass_unlocked(state: &Arc<Mutex<FuseState>>) -> std::io::Result<()> {
+        let (backing, stop) = {
+            let st = state_lock(state);
+            if st.import_done {
+                return Ok(());
+            }
+            (st.backing.clone(), st.stop.clone())
+        };
+        let (raw, complete, dir_fds) = walk_backing_unlocked(&backing, &stop)?;
+        // Brief lock: classify entries and baseline discovered inodes.
+        let to_read: Vec<(u64, PathBuf, Observed, NodeKind, u32)> = {
+            let mut st = state_lock(state);
+            if st.import_done {
+                return Ok(());
+            }
+            let out = st.classify_walk(raw, complete, WalkMode::Import);
+            let mut work = Vec::new();
+            for entry in out.entries {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let WalkEntry {
+                    path,
+                    observed,
+                    kind,
+                    mode,
+                } = entry;
+                let nodeid = st.alloc_nodeid(observed.key, kind, mode);
+                {
+                    let Some(rec) = st.inodes.get_mut(&nodeid) else {
+                        continue;
+                    };
+                    if rec.primary_path.is_none() && !rec.unlinked {
+                        rec.primary_path = Some(path.clone());
+                    }
+                    rec.observed = Some(observed.clone());
+                    rec.mode = mode;
+                    rec.kind = kind;
+                }
+                let rec = st.inodes.get(&nodeid).unwrap();
+                if rec.unlinked
+                    || !kind.is_content()
+                    || st.pending.contains_key(&nodeid)
+                    || rec.dirty
+                {
+                    continue;
+                }
+                let read_path = rec.primary_path.clone().unwrap_or(path);
+                work.push((nodeid, read_path, observed, kind, mode));
+            }
+            // Populate dir_fd_cache before building FastInode entries in Phase 4.
+            for (dir_path, key, dfd) in dir_fds {
+                if let Some(&dir_nodeid) = st.by_key.get(&key) {
+                    st.cache_dir_fd(dir_nodeid, dir_path, dfd);
+                }
+            }
+            work
+        };
+        // Read + hash outside Mutex<FuseState> in small chunks, committing
+        // each chunk under a brief lock.
+        for chunk in to_read.chunks(IMPORT_BATCH) {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let mut hashed = Vec::with_capacity(chunk.len());
+            for (nodeid, path, observed, kind, mode) in chunk {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let bytes = match kind {
+                    NodeKind::Regular => backing.read_whole(path),
+                    NodeKind::Symlink => backing.readlink(path),
+                    _ => continue,
+                };
+                let bytes = match bytes {
+                    Ok(b) => b,
+                    Err(e) => {
+                        debug!(nodeid, errno = e.raw_os_error(), "import image read failed");
+                        continue;
+                    }
+                };
+                let hash = hash_image(&bytes);
+                let new_proj = Projection {
+                    hash,
+                    size: bytes.len() as u64,
+                    mode: *mode,
+                    kind: *kind,
+                };
+                hashed.push((*nodeid, path.clone(), observed.clone(), *kind, *mode, bytes, new_proj));
+            }
+            let mut st = state_lock(state);
+            for (nodeid, path, observed, kind, mode, bytes, new_proj) in hashed {
+                st.apply_import_item(nodeid, path, observed, kind, mode, bytes, new_proj);
+            }
+        }
+        state_lock(state).import_done = true;
         Ok(())
     }
 
@@ -90,95 +270,140 @@ impl FuseState {
         if !self.import_done {
             return Ok(());
         }
-        let out = self.walk(WalkMode::Reconcile)?;
+        let (raw, complete, _dir_fds) = walk_backing_unlocked(&self.backing, &self.stop)?;
+        let out = self.classify_walk(raw, complete, WalkMode::Reconcile);
         self.finish_reconcile(out);
         Ok(())
     }
 
-    fn walk(&mut self, mode: WalkMode) -> std::io::Result<WalkOut> {
-        let mut stack: Vec<PathBuf> = vec![PathBuf::new()];
+    /// Unlocked periodic/on-demand backing reconciliation: performs the
+    /// directory walk outside `Mutex<FuseState>` and acquires the lock only
+    /// to diff and process detected changes.
+    pub fn run_reconcile_pass_unlocked(state: &Arc<Mutex<FuseState>>) -> std::io::Result<()> {
+        let (backing, stop) = {
+            let st = state_lock(state);
+            if !st.import_done {
+                return Ok(());
+            }
+            (st.backing.clone(), st.stop.clone())
+        };
+        let (raw, complete, _dir_fds) = walk_backing_unlocked(&backing, &stop)?;
+        let mut st = state_lock(state);
+        let out = st.classify_walk(raw, complete, WalkMode::Reconcile);
+        st.finish_reconcile(out);
+        Ok(())
+    }
+
+    fn classify_walk(&mut self, raw: Vec<WalkEntry>, complete: bool, mode: WalkMode) -> WalkOut {
         let mut out = WalkOut {
-            complete: true,
+            complete,
             ..Default::default()
         };
-        while let Some(dir) = stack.pop() {
-            if self.stop.load(Ordering::Relaxed) {
-                out.complete = false;
-                break;
-            }
-            let entries = match self.backing.listdir(&dir) {
-                Ok(e) => e,
-                Err(e) => {
-                    debug!(errno = e.raw_os_error(), "walk listdir failed for directory");
-                    continue;
-                }
-            };
-            for e in entries {
-                if e.name == "." || e.name == ".." {
-                    continue;
-                }
-                if is_hard_ignored(&e.name) {
-                    continue;
-                }
-                let path = FuseState::join_name(&dir, &e.name);
-                let st = match self.backing.stat(&path, true) {
-                    Ok(s) => s,
-                    // Transient (racing create/unlink): skip this entry.
-                    Err(_) => continue,
-                };
-                let key: InoKey = (st.st_dev as u64, st.st_ino);
-                let kind = NodeKind::from_mode(st.st_mode);
-                let observed = Observed::from_stat(&st);
-                match self.by_key.get(&key).copied() {
-                    Some(nodeid) => {
-                        out.visited.insert(path.clone());
-                        let Some(rec) = self.inodes.get_mut(&nodeid) else {
-                            continue;
-                        };
-                        let is_primary = rec.primary_path.as_deref() == Some(path.as_path());
-                        let is_extra = rec.extra_paths.iter().any(|p| *p == path);
-                        if !is_primary && !is_extra {
-                            out.moves.push((nodeid, path.clone()));
-                        }
-                        if let Some(prev) = &rec.observed {
-                            if prev != &observed {
-                                rec.observed = Some(observed.clone());
-                                rec.mode = st.st_mode;
-                                rec.kind = kind;
-                                // Bypass change: the capture trigger needs the
-                                // dirty mark (nothing through the mount set it).
-                                rec.dirty = true;
-                                if mode == WalkMode::Reconcile
-                                    && kind.is_content()
-                                    && !rec.unlinked
-                                {
-                                    out.changed.push(nodeid);
-                                }
+        for entry in raw {
+            let key: InoKey = entry.observed.key;
+            match self.by_key.get(&key).copied() {
+                Some(nodeid) => {
+                    out.visited.insert(entry.path.clone());
+                    let Some(rec) = self.inodes.get_mut(&nodeid) else {
+                        continue;
+                    };
+                    let is_primary = rec.primary_path.as_deref() == Some(entry.path.as_path());
+                    let is_extra = rec.extra_paths.iter().any(|p| *p == entry.path);
+                    if !is_primary && !is_extra {
+                        out.moves.push((nodeid, entry.path.clone()));
+                    }
+                    if let Some(prev) = &rec.observed {
+                        if prev != &entry.observed {
+                            rec.observed = Some(entry.observed.clone());
+                            rec.mode = entry.mode;
+                            rec.kind = entry.kind;
+                            rec.verified_clean = None;
+                            // Bypass change: the capture trigger needs the
+                            // dirty mark (nothing through the mount set it).
+                            rec.dirty = true;
+                            if mode == WalkMode::Reconcile
+                                && entry.kind.is_content()
+                                && !rec.unlinked
+                            {
+                                out.changed.push(nodeid);
                             }
-                        } else {
-                            rec.observed = Some(observed);
-                            rec.mode = st.st_mode;
-                            rec.kind = kind;
+                            self.evict_fast_inode(nodeid);
                         }
-                    }
-                    None => {
-                        out.visited.insert(path.clone());
-                        out.entries.push(WalkEntry {
-                            path: path.clone(),
-                            observed,
-                            kind,
-                            mode: st.st_mode,
-                        });
+                    } else {
+                        rec.observed = Some(entry.observed);
+                        rec.mode = entry.mode;
+                        rec.kind = entry.kind;
                     }
                 }
-                // Descend into real directories only; symlinks are never
-                // followed (containment + git semantics).
-                if kind == NodeKind::Directory {
-                    stack.push(path);
+                None => {
+                    out.visited.insert(entry.path.clone());
+                    out.entries.push(entry);
                 }
             }
         }
-        Ok(out)
+        out
+    }
+
+    fn apply_import_item(
+        &mut self,
+        nodeid: u64,
+        path: PathBuf,
+        observed: Observed,
+        kind: NodeKind,
+        mode: u32,
+        bytes: Vec<u8>,
+        new_proj: Projection,
+    ) {
+        let (emit_path, skip) = match self.inodes.get(&nodeid) {
+            Some(rec) => {
+                if rec.unlinked || rec.dirty || self.pending.contains_key(&nodeid) {
+                    return;
+                }
+                (
+                    rec.primary_path.clone().unwrap_or(path),
+                    rec.projection.as_ref() == Some(&new_proj),
+                )
+            }
+            None => return,
+        };
+        if skip {
+            return;
+        }
+        // If the runtime already seeded an exact matching committed projection
+        // from the Store (normal `sheaf up` startup), record it as baseline +
+        // verified-clean and skip queueing a redundant no-op Upsert.
+        let is_symlink = kind == NodeKind::Symlink;
+        let executable = !is_symlink && (mode & 0o111 != 0);
+        if let Some(committed) = self.committed_projection_for(&emit_path) {
+            if committed.hash == new_proj.hash
+                && committed.size == new_proj.size
+                && committed.executable == executable
+                && committed.is_symlink == is_symlink
+            {
+                if let Some(rec) = self.inodes.get_mut(&nodeid) {
+                    rec.projection = Some(new_proj);
+                }
+                if !is_symlink {
+                    self.record_verified_clean(nodeid, observed, committed, false);
+                }
+                return;
+            }
+        }
+        self.queue_upsert(
+            nodeid,
+            emit_path,
+            bytes,
+            is_symlink,
+            mode,
+            CaptureMeta {
+                actor: None,
+                session: None,
+                read_base: None,
+                op_group: None,
+                provenance: Provenance::Unknown,
+            },
+            new_proj,
+        );
     }
 
     fn finish_import(&mut self, entries: Vec<WalkEntry>) {
@@ -230,32 +455,7 @@ impl FuseState {
                 mode,
                 kind,
             };
-            let (emit_path, already) = {
-                let rec = self.inodes.get(&nodeid).unwrap();
-                (
-                    rec.primary_path.clone().unwrap_or(path.clone()),
-                    rec.projection.as_ref() == Some(&new_proj),
-                )
-            };
-            if already {
-                // A concurrent capture already recorded this exact image.
-                continue;
-            }
-            self.queue_upsert(
-                nodeid,
-                emit_path,
-                bytes,
-                kind == NodeKind::Symlink,
-                mode,
-                CaptureMeta {
-                    actor: None,
-                    session: None,
-                    read_base: None,
-                    op_group: None,
-                    provenance: Provenance::Unknown,
-                },
-                new_proj,
-            );
+            self.apply_import_item(nodeid, path, observed, kind, mode, bytes, new_proj);
         }
     }
 
@@ -328,6 +528,7 @@ impl FuseState {
                     // the vanished old path with the new one.
                     let old_path = rec.primary_path.clone().unwrap_or_default();
                     rec.primary_path = Some(new_path.clone());
+                    rec.verified_clean = None;
                     MoveAction::Rename(old_path)
                 } else {
                     // Old path still exists: extra hard-link name.
@@ -344,6 +545,8 @@ impl FuseState {
                     handled_by_move.insert(nodeid);
                 }
                 MoveAction::Rename(old_path) => {
+                    self.evict_fast_inode(nodeid);
+                    self.evict_dir_fd(nodeid);
                     let event = CaptureEvent::Rename {
                         from: old_path.clone(),
                         to: new_path.clone(),
@@ -404,7 +607,10 @@ impl FuseState {
                 rec.primary_path = None;
                 rec.unlinked = true;
                 rec.dirty = false;
+                rec.verified_clean = None;
             }
+            self.evict_fast_inode(nodeid);
+            self.evict_dir_fd(nodeid);
             self.pending.remove(&nodeid);
             self.invalidate_path(&path);
         }
@@ -478,32 +684,35 @@ pub fn reconcile_loop(
     }
     let interval_secs = { state_lock(&state).options.reconcile_interval_s.max(1) };
     let mut next_reconcile = Instant::now() + Duration::from_secs(interval_secs);
+    // Give `mount_fuse`'s `seed_projection_tracking()` a brief head start so
+    // `run_import_pass_unlocked` observes the seeded store projections and
+    // skips queueing redundant no-op upserts on mount.
+    {
+        let wake = state_lock(&state).delivery_wake.clone();
+        wake.wait(Duration::from_millis(15));
+    }
     loop {
         if stop.load(Ordering::Relaxed) || !session_alive.load(Ordering::Relaxed) {
             break;
         }
+        if let Err(e) = FuseState::run_import_pass_unlocked(&state) {
+            warn!(errno = e.raw_os_error(), "import pass failed");
+        }
         {
             let mut st = state_lock(&state);
-            if !st.import_done {
-                if let Err(e) = st.run_import_pass() {
-                    warn!(errno = e.raw_os_error(), "import pass failed");
-                }
-            }
             if let Err(e) = st.run_settle_pass() {
                 warn!(errno = e.raw_os_error(), "settle pass failed");
             }
             if let Err(e) = st.run_deadline_pass() {
                 warn!(errno = e.raw_os_error(), "deadline pass failed");
             }
-            // Retry delivery happens in the drain below (never across the
-            // state lock).
-            if Instant::now() >= next_reconcile {
-                if let Err(e) = st.run_reconcile_pass() {
-                    warn!(errno = e.raw_os_error(), "reconcile pass failed");
-                }
-                let interval = st.options.reconcile_interval_s.max(1);
-                next_reconcile = Instant::now() + Duration::from_secs(interval);
+        }
+        if Instant::now() >= next_reconcile {
+            if let Err(e) = FuseState::run_reconcile_pass_unlocked(&state) {
+                warn!(errno = e.raw_os_error(), "reconcile pass failed");
             }
+            let interval = state_lock(&state).options.reconcile_interval_s.max(1);
+            next_reconcile = Instant::now() + Duration::from_secs(interval);
         }
         // Deliver queued observations with no state lock held across sink
         // calls: the durable store commit may need filesystem responses to

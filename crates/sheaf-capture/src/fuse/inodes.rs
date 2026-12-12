@@ -7,7 +7,9 @@
 //! re-lookup reuses the same node id and projection state (no churn).
 
 use std::collections::HashMap;
+use std::os::fd::OwnedFd;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use sheaf_core::blob::{hash_bytes, BlobHash};
 
@@ -122,6 +124,11 @@ pub struct InodeRec {
     /// Attribution of the last through-the-mount writer.
     pub last_writer: Option<super::provenance::Attribution>,
     pub last_capture: Option<std::time::Instant>,
+    /// Verified-clean content snapshot: when an inode's bytes were hashed and
+    /// proved equal to a committed projection at this exact `Observed` stat,
+    /// subsequent `O_RDONLY` opens with matching `fstat` can safely use
+    /// `FOPEN_KEEP_CACHE` without re-hashing while preserving §4.6 read proof.
+    pub verified_clean: Option<(Observed, super::CommittedProjection)>,
 }
 
 impl InodeRec {
@@ -143,6 +150,7 @@ impl InodeRec {
             unlinked: false,
             last_writer: None,
             last_capture: None,
+            verified_clean: None,
         }
     }
 
@@ -238,12 +246,20 @@ impl TimespecRequest {
     }
 }
 
-/// Result of `opendir`: a snapshot table entry.
+/// Result of `opendir`: lazily materialized directory snapshot.
+///
+/// With `FOPEN_CACHE_DIR`, warm directory reads are served from kernel cache
+/// without calling `readdir`/`readdirplus`; deferring `openat`+`getdents64`
+/// until the first `readdir`/`readdirplus` avoids scanning thousands of entries
+/// on cached `opendir`+`releasedir` pairs.
 #[derive(Debug)]
 pub struct DirSnapshot {
     pub nodeid: u64,
-    /// `(name, ino, kind)` in listing order; offset = index + 1.
-    pub entries: Vec<(std::ffi::OsString, u64, NodeKind)>,
+    pub path: PathBuf,
+    /// Backing directory fd held open once `readdir`/`readdirplus` runs.
+    pub dir_fd: Option<Arc<OwnedFd>>,
+    /// `(name, ino, kind)` in listing order once materialized; offset = index + 1.
+    pub entries: Option<Vec<(std::ffi::OsString, u64, NodeKind)>>,
 }
 
 /// Result of `opendir` registration.
@@ -257,6 +273,8 @@ pub struct OpenDirOut {
 pub struct OpenOut {
     pub fh: u64,
     pub nodeid: u64,
+    /// FUSE `FOPEN_*` flags returned to the kernel.
+    pub open_flags: u32,
 }
 
 /// Result of `create`.

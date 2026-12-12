@@ -86,7 +86,7 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sheaf_capture::opgroup::OpGroupTracker;
@@ -1375,10 +1375,10 @@ fn rel_path(path: &Path) -> Result<RelPath, CaptureFailure> {
     }
 }
 
-fn path_state(store: &Store) -> Result<PathState, CaptureFailure> {
+fn path_state(store: &Store) -> Result<Arc<PathState>, CaptureFailure> {
     store
         .timeline()
-        .path_state(0)
+        .path_state_arc(0)
         .map_err(|err| CaptureFailure::from(err))
 }
 

@@ -20,12 +20,12 @@
 //! before the temp ever receives a FileId downstream (§4.5 pattern 2).
 
 use std::collections::{HashMap, VecDeque};
-use std::ffi::{OsStr, OsString};
+use std::ffi::{CString, OsStr, OsString};
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -49,6 +49,9 @@ use super::reconcile::state_lock;
 
 /// Cap for the daemon-task TGID resolution cache ([`FuseState::is_daemon_task`]).
 const DAEMON_TGID_CACHE_MAX: usize = 256;
+/// Cap for cached directory fds used to speed up single-component `lookup`
+/// `fstatat` calls without risking `EMFILE` on huge directory trees.
+const DIR_FD_CACHE_MAX: usize = 256;
 
 /// A settle-delayed first observation (new file created through the mount).
 #[derive(Debug)]
@@ -157,12 +160,136 @@ pub enum CaptureBoundary {
     Deadline,
 }
 
+/// Number of shards for hot read-mostly FUSE lookup tables (`FastInodeTable`,
+/// `ShardedAttrCache`) to eliminate cross-core `RwLock` cache-line bouncing.
+pub const FAST_SHARDS: usize = 16;
+
+/// Read-only fast-path snapshot for a clean regular inode. Shared across
+/// FUSE worker threads under a sharded `RwLock` so `open(O_RDONLY)` on clean
+/// files never contends on `Mutex<FuseState>` or a single global `RwLock`.
+/// Evicted immediately on any write, truncate, mode change, unlink, rename,
+/// bypass drift, or committed projection update.
+#[derive(Clone, Debug)]
+pub struct FastInode {
+    pub path: PathBuf,
+    pub parent_dir_fd: Option<Arc<OwnedFd>>,
+    pub c_name: Option<CString>,
+    pub key: InoKey,
+    pub expected_obs: Observed,
+    /// `true` once the kernel has served at least one `FUSE_READ` on this
+    /// inode since mount (so `FOPEN_KEEP_CACHE` can serve warm opens with a
+    /// stateless handle without opening a backing fd).
+    pub page_cached: Arc<AtomicBool>,
+}
+
+/// 16-way sharded `FastInode` map keyed by `nodeid & 15`.
+#[derive(Debug)]
+pub struct FastInodeTable {
+    shards: [RwLock<HashMap<u64, FastInode>>; FAST_SHARDS],
+}
+
+impl FastInodeTable {
+    pub fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| RwLock::new(HashMap::new())),
+        }
+    }
+
+    pub fn get(&self, nodeid: u64) -> Option<FastInode> {
+        let idx = (nodeid as usize) & (FAST_SHARDS - 1);
+        self.shards[idx]
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&nodeid)
+            .cloned()
+    }
+
+    /// Execute a closure while holding the shared shard read lock — avoids
+    /// cloning `PathBuf`/`CString`/`Arc` on the ultra-hot `open(O_RDONLY)` path.
+    pub fn with_entry<R>(&self, nodeid: u64, f: impl FnOnce(Option<&FastInode>) -> R) -> R {
+        let idx = (nodeid as usize) & (FAST_SHARDS - 1);
+        let guard = self.shards[idx].read().unwrap_or_else(|e| e.into_inner());
+        f(guard.get(&nodeid))
+    }
+
+    pub fn insert(&self, nodeid: u64, entry: FastInode) {
+        let idx = (nodeid as usize) & (FAST_SHARDS - 1);
+        self.shards[idx]
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(nodeid, entry);
+    }
+
+    pub fn remove(&self, nodeid: u64) {
+        let idx = (nodeid as usize) & (FAST_SHARDS - 1);
+        self.shards[idx]
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&nodeid);
+    }
+}
+
+/// 16-way sharded `AttributionCache` keyed by `pid & 15` to eliminate
+/// cross-core `RwLock` cache-line contention during parallel `open()`.
+#[derive(Debug)]
+pub struct ShardedAttrCache {
+    shards: [RwLock<AttributionCache>; FAST_SHARDS],
+}
+
+impl ShardedAttrCache {
+    pub fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| RwLock::new(AttributionCache::new())),
+        }
+    }
+
+    pub fn attribute(&self, pid: u32) -> Attribution {
+        if pid == 0 {
+            return Attribution::default();
+        }
+        let idx = (pid as usize) & (FAST_SHARDS - 1);
+        if let Some(attr) = self.shards[idx]
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_cached_fresh(pid)
+        {
+            return attr;
+        }
+        self.shards[idx]
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .attribute(pid)
+    }
+
+    /// Fast check for whether `pid` has no Sheaf session without cloning Strings
+    /// on the hot `open(O_RDONLY)` path.
+    pub fn has_no_session(&self, pid: u32) -> bool {
+        if pid == 0 {
+            return true;
+        }
+        let idx = (pid as usize) & (FAST_SHARDS - 1);
+        if let Some(attr) = self.shards[idx]
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_cached_fresh(pid)
+        {
+            return attr.session.is_none();
+        }
+        self.shards[idx]
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .attribute(pid)
+            .session
+            .is_none()
+    }
+}
+
 /// The whole Tier F mutable state. One instance per mount, guarded by a
 /// single mutex; the sink lives behind its own mutex inside it so sink
 /// delivery can happen without holding the state mutex (see module docs).
 pub struct FuseState {
     pub root: PathBuf,
-    pub backing: Backing,
+    pub backing: Arc<Backing>,
     pub options: CaptureOptions,
     sink: Arc<Mutex<Box<dyn CaptureSink>>>,
     pub notifier: Option<Notifier>,
@@ -208,11 +335,26 @@ pub struct FuseState {
     alias_root: PathBuf,
     /// repo-relative path -> committed mask state (runtime-fed).
     path_masks: HashMap<PathBuf, PathMaskState>,
+    /// Reverse index of paths currently associated with `InodeRec::verified_clean`
+    /// so `note_projection_committed` invalidates them in O(1) instead of scanning
+    /// all inodes.
+    verified_by_path: HashMap<PathBuf, Vec<u64>>,
+    /// Bounded cache of open backing directory fds (`nodeid -> fd`) so
+    /// `lookup(parent, name)` can use single-component `fstatat(dir_fd, name)`.
+    dir_fd_cache: HashMap<u64, Arc<OwnedFd>>,
+    dir_fd_by_path: HashMap<PathBuf, Arc<OwnedFd>>,
+    dir_fd_order: VecDeque<(u64, PathBuf)>,
+    /// Sharded read-only mirror of clean verified inodes for contention-free
+    /// `open(O_RDONLY)` across parallel FUSE worker threads.
+    pub fast_inodes: Arc<FastInodeTable>,
+    /// Shared read-only mirror of cached directory paths + dirfds for
+    /// contention-free `lookup(parent, name)`.
+    pub fast_dirs: Arc<RwLock<HashMap<u64, (PathBuf, Arc<OwnedFd>)>>>,
     /// (session, repo-relative path) -> earliest read episode.
     episodes: HashMap<(String, PathBuf), Episode>,
     /// Litter path -> first observation time (§4.3 grace window).
     litter_first_seen: HashMap<PathBuf, Instant>,
-    attr_cache: AttributionCache,
+    pub attr_cache: Arc<ShardedAttrCache>,
     pub import_done: bool,
     /// fh -> opendir snapshot (directory listing frozen at opendir).
     pub dir_snaps: HashMap<u64, DirSnapshot>,
@@ -228,7 +370,7 @@ pub struct FuseState {
 impl FuseState {
     /// Open the backing dirfd (before any mount) and build initial state.
     pub fn new(root: &Path, options: CaptureOptions, sink: Box<dyn CaptureSink>) -> io::Result<Self> {
-        let backing = Backing::open(root)?;
+        let backing = Arc::new(Backing::open(root)?);
         // Empty relative path = the dirfd itself (c_path maps "" to ".");
         // a literal "." component is rejected by the containment check.
         let st = backing.stat(Path::new(""), false)?;
@@ -294,9 +436,15 @@ impl FuseState {
             ring,
             alias_root: alias,
             path_masks: HashMap::new(),
+            verified_by_path: HashMap::new(),
+            dir_fd_cache: HashMap::new(),
+            dir_fd_by_path: HashMap::new(),
+            dir_fd_order: VecDeque::new(),
+            fast_inodes: Arc::new(FastInodeTable::new()),
+            fast_dirs: Arc::new(RwLock::new(HashMap::new())),
             episodes: HashMap::new(),
             litter_first_seen: HashMap::new(),
-            attr_cache: AttributionCache::new(),
+            attr_cache: Arc::new(ShardedAttrCache::new()),
             import_done: false,
             dir_snaps: HashMap::new(),
             next_dir_fh: 1,
@@ -358,6 +506,137 @@ impl FuseState {
             .get(path)
             .map(|m| m.projection.is_some())
             .unwrap_or(false)
+    }
+
+    pub(crate) fn committed_projection_for(&self, path: &Path) -> Option<CommittedProjection> {
+        self.path_masks
+            .get(path)
+            .and_then(|m| m.projection.clone())
+    }
+
+    fn build_fast_inode(&self, path: &Path, key: InoKey, obs: Observed, page_cached: bool) -> FastInode {
+        let parent_dir_fd = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .and_then(|p| self.dir_fd_by_path.get(p).cloned());
+        let c_name = path
+            .file_name()
+            .and_then(|n| CString::new(n.as_bytes()).ok());
+        FastInode {
+            path: path.to_path_buf(),
+            parent_dir_fd,
+            c_name,
+            key,
+            expected_obs: obs,
+            page_cached: Arc::new(AtomicBool::new(page_cached)),
+        }
+    }
+
+    pub(crate) fn record_verified_clean(
+        &mut self,
+        nodeid: u64,
+        obs: Observed,
+        committed: CommittedProjection,
+        from_fuse_read: bool,
+    ) {
+        let (paths, fast_entry) = match self.inodes.get_mut(&nodeid) {
+            Some(rec) if !rec.dirty && !rec.unlinked && rec.writable_handles == 0 => {
+                rec.verified_clean = Some((obs.clone(), committed));
+                let mut ps = Vec::with_capacity(1 + rec.extra_paths.len());
+                if let Some(p) = &rec.primary_path {
+                    ps.push(p.clone());
+                }
+                ps.extend(rec.extra_paths.iter().cloned());
+                let fast = if rec.kind == NodeKind::Regular {
+                    rec.primary_path.as_ref().map(|p| (p.clone(), rec.key))
+                } else {
+                    None
+                };
+                (ps, fast)
+            }
+            _ => return,
+        };
+        if let Some((p, key)) = fast_entry {
+            let fi = self.build_fast_inode(&p, key, obs, from_fuse_read);
+            self.fast_inodes.insert(nodeid, fi);
+        }
+        for p in paths {
+            let list = self.verified_by_path.entry(p).or_default();
+            if !list.contains(&nodeid) {
+                list.push(nodeid);
+            }
+        }
+    }
+
+    pub(crate) fn evict_fast_inode(&self, nodeid: u64) {
+        self.fast_inodes.remove(nodeid);
+    }
+
+    pub(crate) fn record_fast_untracked(
+        &self,
+        nodeid: u64,
+        path: PathBuf,
+        key: InoKey,
+        obs: Observed,
+        page_cached: bool,
+    ) {
+        let fi = self.build_fast_inode(&path, key, obs, page_cached);
+        self.fast_inodes.insert(nodeid, fi);
+    }
+
+    pub(crate) fn cached_dir_fd(&self, nodeid: u64) -> Option<Arc<OwnedFd>> {
+        self.dir_fd_cache.get(&nodeid).cloned()
+    }
+
+    pub(crate) fn cache_dir_fd(&mut self, nodeid: u64, path: PathBuf, fd: Arc<OwnedFd>) {
+        if nodeid == self.root_nodeid {
+            return;
+        }
+        if self.dir_fd_cache.contains_key(&nodeid) {
+            self.dir_fd_cache.insert(nodeid, fd.clone());
+            self.dir_fd_by_path.insert(path.clone(), fd.clone());
+            self.fast_dirs
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(nodeid, (path, fd));
+            return;
+        }
+        while self.dir_fd_cache.len() >= DIR_FD_CACHE_MAX {
+            if let Some((old_id, old_path)) = self.dir_fd_order.pop_front() {
+                self.dir_fd_cache.remove(&old_id);
+                self.dir_fd_by_path.remove(&old_path);
+                self.fast_dirs
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&old_id);
+            } else {
+                break;
+            }
+        }
+        self.dir_fd_cache.insert(nodeid, fd.clone());
+        self.dir_fd_by_path.insert(path.clone(), fd.clone());
+        self.dir_fd_order.push_back((nodeid, path.clone()));
+        self.fast_dirs
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(nodeid, (path, fd));
+    }
+
+    pub(crate) fn evict_dir_fd(&mut self, nodeid: u64) {
+        if self.dir_fd_cache.remove(&nodeid).is_some() {
+            self.dir_fd_order.retain(|(id, p)| {
+                if *id == nodeid {
+                    self.dir_fd_by_path.remove(p);
+                    false
+                } else {
+                    true
+                }
+            });
+            self.fast_dirs
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&nodeid);
+        }
     }
 
     /// Narrow internal accessor for the sibling `vfs` module: volatile ring
@@ -446,11 +725,11 @@ impl FuseState {
                 if let Some(path) = &rec.primary_path {
                     self.backing.read_whole(path)
                 } else {
-                    let h = self
+                    let fd = self
                         .handles
-                        .any_on(nodeid)
+                        .any_fd_on(nodeid)
                         .ok_or_else(|| io::Error::from_raw_os_error(libc::EIO))?;
-                    read_fd_whole(h.fd.as_raw_fd())
+                    read_fd_whole(fd.as_raw_fd())
                 }
             }
             NodeKind::Symlink => {
@@ -511,7 +790,9 @@ impl FuseState {
         // immediately, and every reader's episode on the path goes stale
         // (retained, never cleared).
         self.note_external_change(nodeid, except_fh);
+        self.evict_fast_inode(nodeid);
         if let Some(rec) = self.inodes.get_mut(&nodeid) {
+            rec.verified_clean = None;
             rec.last_writer = Some(attribution);
             if daemon {
                 // §4.7: daemon materialization write through the visible
@@ -527,7 +808,9 @@ impl FuseState {
     /// Mark an inode after truncate/setattr-size landed.
     pub fn mark_truncate(&mut self, nodeid: u64, except_fh: Option<u64>) {
         self.note_external_change(nodeid, except_fh);
+        self.evict_fast_inode(nodeid);
         if let Some(rec) = self.inodes.get_mut(&nodeid) {
+            rec.verified_clean = None;
             rec.dirty = true;
         }
     }
@@ -535,7 +818,9 @@ impl FuseState {
     /// Mark an inode after a mode change (mode is part of the projection,
     /// so exec-bit changes are captured).
     pub fn mark_mode(&mut self, nodeid: u64, mode: u32) {
+        self.evict_fast_inode(nodeid);
         if let Some(rec) = self.inodes.get_mut(&nodeid) {
+            rec.verified_clean = None;
             rec.mode = mode;
             rec.dirty = true;
         }
@@ -596,6 +881,7 @@ impl FuseState {
         served_hash: BlobHash,
         served_size: u64,
         served_executable: bool,
+        observed: Option<Observed>,
     ) {
         /// What the served read decided for this handle.
         enum Action {
@@ -702,9 +988,14 @@ impl FuseState {
                 }
             }
             Action::Bind(committed, revision, path, session) => {
+                let mut bound_nodeid = None;
                 if let Some(h) = self.handles.get_mut(fh) {
                     h.served_projection = Some(committed.clone());
                     h.served_checked = true;
+                    bound_nodeid = Some(h.nodeid);
+                }
+                if let (Some(nid), Some(obs)) = (bound_nodeid, observed) {
+                    self.record_verified_clean(nid, obs, committed.clone(), true);
                 }
                 // Earliest session episode: created once, never renewed.
                 if let Some(session) = session {
@@ -716,6 +1007,60 @@ impl FuseState {
                             stale: false,
                         });
                 }
+            }
+        }
+    }
+
+    /// Checks whether an `O_RDONLY` open of `nodeid` at `path` with observed
+    /// stat `obs` can safely reuse the kernel page cache (`FOPEN_KEEP_CACHE`)
+    /// without violating §4.6 read-proof integrity.
+    ///
+    /// Returns `(keep_cache, verified_projection_to_bind)`:
+    /// * If the path has a committed projection: returns `(true, Some(proj))`
+    ///   ONLY when `rec.verified_clean` already proved the exact bytes at `obs`
+    ///   match the current committed projection (and no stale/older episode
+    ///   conflicts).
+    /// * If the path has NO committed projection (e.g. `.git/` or untracked):
+    ///   returns `(true, None)` when `rec.observed == Some(obs)` and `!rec.dirty`.
+    pub fn check_open_keep_cache(
+        &mut self,
+        nodeid: u64,
+        path: &Path,
+        obs: &Observed,
+        session: Option<&str>,
+    ) -> (bool, Option<CommittedProjection>) {
+        let Some(rec) = self.inodes.get(&nodeid) else {
+            return (false, None);
+        };
+        if rec.dirty || rec.writable_handles > 0 {
+            return (false, None);
+        }
+        match self.path_masks.get(path) {
+            Some(state) if state.projection.is_some() => {
+                let committed = state.projection.as_ref().unwrap();
+                let revision = state.revision;
+                let verified = rec
+                    .verified_clean
+                    .as_ref()
+                    .is_some_and(|(v_obs, v_proj)| v_obs == obs && v_proj == committed);
+                if !verified {
+                    return (false, None);
+                }
+                let committed_clone = committed.clone();
+                if let Some(sess) = session {
+                    let key = (sess.to_owned(), path.to_path_buf());
+                    self.episodes.entry(key).or_insert_with(|| Episode {
+                        mask: Some(committed_clone.mask.clone()),
+                        revision,
+                        stale: false,
+                    });
+                }
+                (true, Some(committed_clone))
+            }
+            _ => {
+                // No committed projection: safe to keep page cache if stat is unchanged.
+                let unchanged = rec.observed.as_ref().is_some_and(|o| o == obs);
+                (unchanged, None)
             }
         }
     }
@@ -739,6 +1084,16 @@ impl FuseState {
             .or_insert_with(PathMaskState::default);
         entry.projection = projection;
         entry.revision = entry.revision.wrapping_add(1).max(1);
+        // Any committed projection change invalidates cached verified-clean
+        // proofs on inodes claiming this path in O(1) via `verified_by_path`.
+        if let Some(nodeids) = self.verified_by_path.remove(path) {
+            for nid in nodeids {
+                self.fast_inodes.remove(nid);
+                if let Some(rec) = self.inodes.get_mut(&nid) {
+                    rec.verified_clean = None;
+                }
+            }
+        }
         match writer_session {
             Some(s) => {
                 self.episodes.remove(&(s.to_string(), path.to_path_buf()));
@@ -900,6 +1255,16 @@ impl FuseState {
             .clone()
             .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))?;
 
+        if Self::path_hard_ignored(&path) {
+            // Pass-through operation, hard-ignored for capture (§4.3): skip
+            // before stat/read/hash so `.git/` and `.sheaf/` writes incur zero
+            // capture I/O overhead.
+            if let Some(r) = self.inodes.get_mut(&nodeid) {
+                r.dirty = false;
+            }
+            return Ok(());
+        }
+
         // Fresh stat: liveness plus current mode/kind (records assigned via
         // readdir can carry placeholder metadata). A vanished inode has
         // nothing to capture; delivery is handled by Remove/reconcile.
@@ -945,14 +1310,6 @@ impl FuseState {
         };
         let (provenance, read_base) =
             self.decide_provenance(nodeid, trigger.as_ref(), boundary, &attribution, &path);
-
-        if Self::path_hard_ignored(&path) {
-            // Pass-through operation, hard-ignored for capture (§4.3).
-            if let Some(r) = self.inodes.get_mut(&nodeid) {
-                r.dirty = false;
-            }
-            return Ok(());
-        }
 
         if new_since_mount {
             // First save of a mount-created file: settle-delay so a

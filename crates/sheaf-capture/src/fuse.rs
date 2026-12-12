@@ -25,11 +25,12 @@ pub mod inodes;
 pub mod provenance;
 pub mod reconcile;
 pub mod save;
+pub mod session_mt;
 pub mod vfs;
 
 use std::ffi::CString;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -81,6 +82,13 @@ const _: fn() = || {
     _assert_send::<ReconcileControl>();
 };
 
+/// Dummy [`fuser::Filesystem`] used solely to establish the unprivileged
+/// `fusermount3` mount and retain the `/dev/fuse` channel + [`fuser::Notifier`],
+/// while [`session_mt::run_session_mt`] serves requests concurrently across
+/// `FUSE_DEV_IOC_CLONE` reader threads.
+struct MountOnlyFs;
+impl fuser::Filesystem for MountOnlyFs {}
+
 /// Tier F backend entrypoint. Unit struct: the mount lifecycle lives in
 /// [`MountHandle`].
 pub struct FuseVfsBackend;
@@ -123,7 +131,7 @@ impl FuseVfsBackend {
             }
         }
         // Backing dirfd opened BEFORE the mount (inside FuseVfs::new).
-        let vfs = FuseVfs::new(&root, options, sink)?;
+        let vfs = Arc::new(FuseVfs::new(&root, options, sink)?);
         let state = vfs.state.clone();
         // Operations from the mounting process itself are daemon
         // materialisation (§4.7): they skip blocking sink delivery.
@@ -134,8 +142,9 @@ impl FuseVfsBackend {
             MountOption::FSName("sheaf".into()),
             MountOption::Subtype("sheaf".into()),
         ];
-        let mut session = Session::new(vfs, &root, &mount_options)?;
+        let session = Session::new(MountOnlyFs, &root, &mount_options)?;
         let notifier = session.notifier();
+        let master_fd = session.as_fd().as_raw_fd();
         state_lock(&state).notifier = Some(notifier.clone());
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -144,7 +153,18 @@ impl FuseVfsBackend {
         // MountHandle keeps its own copies.
         let session_alive_for_thread = session_alive.clone();
         let session_thread = std::thread::spawn(move || {
-            let result = session.run();
+            let workers = std::env::var("SHEAF_FUSE_WORKERS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or_else(|| {
+                    std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(4)
+                        .clamp(2, 4)
+                });
+            let result = session_mt::run_session_mt(master_fd, vfs, workers);
+            // Keep `session` alive until all worker threads have exited.
+            drop(session);
             session_alive_for_thread.store(false, Ordering::SeqCst);
             result
         });
@@ -293,10 +313,10 @@ impl MountHandle {
     /// runs the same work on a helper thread, so the caller's thread is
     /// never the sink's target and cannot deadlock on its own channel.
     pub fn reconcile_now(&self) -> io::Result<()> {
+        FuseState::run_import_pass_unlocked(&self.state)?;
+        FuseState::run_reconcile_pass_unlocked(&self.state)?;
         {
             let mut st = state_lock(&self.state);
-            st.run_import_pass()?;
-            st.run_reconcile_pass()?;
             st.run_settle_pass()?;
             st.run_deadline_pass()?;
         }
@@ -373,12 +393,13 @@ impl ReconcileControl {
     pub fn reconcile_now(&self) -> io::Result<()> {
         let state = self.state.clone();
         let handle = std::thread::spawn(move || -> io::Result<()> {
-            let mut st = state_lock(&state);
-            st.run_import_pass()?;
-            st.run_reconcile_pass()?;
-            st.run_settle_pass()?;
-            st.run_deadline_pass()?;
-            drop(st);
+            FuseState::run_import_pass_unlocked(&state)?;
+            FuseState::run_reconcile_pass_unlocked(&state)?;
+            {
+                let mut st = state_lock(&state);
+                st.run_settle_pass()?;
+                st.run_deadline_pass()?;
+            }
             FuseState::drain(&state)?;
             FuseState::flush_invalidations(&state);
             Ok(())

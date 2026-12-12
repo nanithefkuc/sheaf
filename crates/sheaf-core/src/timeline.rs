@@ -44,6 +44,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, OnceLock};
 use std::ops::Deref;
 
 use crate::blob::{BlobError, BlobHash, BlobSource, MemBlobs, hash_bytes};
@@ -266,6 +267,9 @@ struct ViewState {
     dir: Mask,
     mask_logs: BTreeMap<FileId, MaskLog>,
     dir_log: MaskLog,
+    /// Cached projection of `dir` against `Timeline::dir_log`, invalidated
+    /// whenever `dir` changes so repeated `path_state` queries stay O(1).
+    path_cache: OnceLock<Arc<PathState>>,
 }
 
 impl ViewState {
@@ -278,6 +282,7 @@ impl ViewState {
             dir: Mask::new(),
             mask_logs: BTreeMap::new(),
             dir_log,
+            path_cache: OnceLock::new(),
         }
     }
 }
@@ -602,8 +607,17 @@ impl Timeline {
     }
 
     pub fn path_state(&self, view: ViewId) -> Result<PathState, TimelineError> {
+        Ok((*self.path_state_arc(view)?).clone())
+    }
+
+    /// Cached shared view of `view`'s live [`PathState`] (O(1) on cache hit).
+    pub fn path_state_arc(&self, view: ViewId) -> Result<Arc<PathState>, TimelineError> {
         let state = self.view_state(view)?;
-        Ok(self.dir_log.path_state(&state.dir)?)
+        if let Some(cached) = state.path_cache.get() {
+            return Ok(Arc::clone(cached));
+        }
+        let built = Arc::new(self.dir_log.path_state(&state.dir)?);
+        Ok(Arc::clone(state.path_cache.get_or_init(|| built)))
     }
 
     /// Resolve a View's projection of one file; `None` when the mask is empty
@@ -760,6 +774,9 @@ impl Timeline {
         }
         for id in on {
             state.dir.insert(*id);
+        }
+        if !off.is_empty() || !on.is_empty() {
+            state.path_cache.take();
         }
         let current = state.dir.clone();
         state.dir_log.record(txn, &current);
@@ -1753,10 +1770,7 @@ impl Timeline {
         ctx: &PlanCtx<'_>,
     ) -> Result<Planned, PlanError> {
         let view_state = self.view_state(view)?;
-        let paths = self
-            .dir_log
-            .path_state(&view_state.dir)
-            .map_err(TimelineError::from)?;
+        let paths = self.path_state_arc(view)?;
         // §3.7 identity rule 3 (path reuse): validate before any planning —
         // an invalid revival is a typed refusal, never a silent fallback to
         // a fresh FileId.
@@ -2222,10 +2236,7 @@ impl Timeline {
         ctx: &PlanCtx<'_>,
     ) -> Result<Planned, PlanError> {
         let view_state = self.view_state(view)?;
-        let paths = self
-            .dir_log
-            .path_state(&view_state.dir)
-            .map_err(TimelineError::from)?;
+        let paths = self.path_state_arc(view)?;
         let file = paths
             .owner(path)
             .ok_or_else(|| TimelineError::PathNotTracked {
@@ -2256,10 +2267,7 @@ impl Timeline {
         ctx: &PlanCtx<'_>,
     ) -> Result<Planned, PlanError> {
         let view_state = self.view_state(view)?;
-        let paths = self
-            .dir_log
-            .path_state(&view_state.dir)
-            .map_err(TimelineError::from)?;
+        let paths = self.path_state_arc(view)?;
         let file = paths
             .owner(from)
             .ok_or_else(|| TimelineError::PathNotTracked {
@@ -2419,10 +2427,7 @@ impl Timeline {
         ctx: &PlanCtx<'_>,
     ) -> Result<Planned, PlanError> {
         let view_state = self.view_state(view)?;
-        let paths = self
-            .dir_log
-            .path_state(&view_state.dir)
-            .map_err(TimelineError::from)?;
+        let paths = self.path_state_arc(view)?;
         let count = paths
             .iter()
             .filter(|(_, entry)| entry.path.starts_with(from))

@@ -11,16 +11,18 @@
 //! directly; the `fuser::Filesystem` impl at the bottom is a thin reply
 //! adapter.
 
+use std::collections::HashMap;
 use std::ffi::{CString, OsStr, OsString};
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use fuser::{
-    Filesystem, Notifier, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory,
+    Filesystem, KernelConfig, Notifier, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory,
     ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr,
     Request, TimeOrNow,
 };
@@ -29,19 +31,41 @@ use tracing::{debug, warn};
 use crate::{CaptureEvent, CaptureMeta, CaptureOptions, CaptureSink, Provenance};
 use super::CommittedProjection;
 
+use super::backing::Backing;
 use super::handles::HandleRec;
 use super::inodes::{
     CreateOut, DirEntryOut, DirSnapshot, FuseAttr, NodeKind, Observed, OpenDirOut, OpenOut,
     SetattrRequest, StatfsOut, TimespecRequest, XattrOut, hash_image,
 };
 use super::provenance::Attribution;
-use super::save::{CaptureBoundary, FuseState, PendingObs};
+use super::save::{
+    CaptureBoundary, FastInodeTable, FuseState, PendingObs, ShardedAttrCache,
+};
 use super::reconcile::state_lock;
 
 /// Kernel entry/attr cache TTL. Stale windows are bounded by this and by
 /// explicit invalidation (§4.2: kernel caching with explicit invalidation,
 /// never the writeback cache).
-const ENTRY_TTL: Duration = Duration::from_secs(1);
+pub(crate) const ENTRY_TTL: Duration = Duration::from_secs(5);
+/// Negative dentry cache TTL for `ENOENT` lookups (automatically invalidated
+/// by the kernel on creates/renames in the parent directory).
+pub(crate) const NEG_ENTRY_TTL: Duration = Duration::from_secs(1);
+/// Linux FUSE ABI 7.31+ open flag: skip synchronous `FUSE_FLUSH` on close
+/// for read-only handles (`flush` is never a capture boundary in Sheaf).
+pub(crate) const FOPEN_NOFLUSH: u32 = 1 << 5;
+/// Maximum entries collected per `readdir` / `readdirplus` batch so large
+/// directories stay O(N) instead of O(N^2) across paginated kernel calls.
+const READDIR_BATCH: usize = 256;
+pub(crate) const READDIRPLUS_BATCH: usize = 128;
+/// High bit tagging stateless warm read-only handles (`RO_FH_BIT | nodeid`):
+/// zero `FuseState` locks, zero `HashMap` insert/remove, zero heap allocations
+/// on warm `open(O_RDONLY)` and `release`.
+const RO_FH_BIT: u64 = 1u64 << 63;
+/// Secondary tag for cold verified-clean `O_RDONLY` handles carrying an
+/// already-opened backing fd so `open`+`read`+`release` on cold cache run
+/// completely off `Mutex<FuseState>` and flip `page_cached` on first read.
+const COLD_RO_FH_BIT: u64 = 1u64 << 62;
+const RO_SHARDS: usize = 16;
 
 fn errno_of(e: &io::Error) -> libc::c_int {
     e.raw_os_error().unwrap_or(libc::EIO)
@@ -61,9 +85,102 @@ fn meta_of(attribution: &Attribution, provenance: Provenance) -> CaptureMeta {
     }
 }
 
-/// The Tier F filesystem. Cloning shares the mount state.
+struct ColdRoHandle {
+    fd: Arc<OwnedFd>,
+    page_cached: Arc<AtomicBool>,
+}
+
+/// 16-way sharded table for cold verified-clean, non-session `O_RDONLY`
+/// handles (warm handles use stateless `RO_FH_BIT | nodeid` with zero map ops).
+struct ShardedRoHandles {
+    next_id: AtomicU64,
+    shards: [Mutex<HashMap<u64, ColdRoHandle>>; RO_SHARDS],
+}
+
+impl ShardedRoHandles {
+    fn new() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            shards: std::array::from_fn(|_| Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn insert(&self, h: ColdRoHandle) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let fh = COLD_RO_FH_BIT | id;
+        let idx = (id as usize) & (RO_SHARDS - 1);
+        self.shards[idx]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(fh, h);
+        fh
+    }
+
+    fn remove(&self, fh: u64) -> Option<ColdRoHandle> {
+        let idx = (fh as usize) & (RO_SHARDS - 1);
+        self.shards[idx]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&fh)
+    }
+
+    fn get_fd(&self, fh: u64) -> io::Result<(Arc<OwnedFd>, Arc<AtomicBool>)> {
+        let idx = (fh as usize) & (RO_SHARDS - 1);
+        let guard = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
+        let h = guard.get(&fh).ok_or_else(|| err(libc::EINVAL))?;
+        Ok((h.fd.clone(), h.page_cached.clone()))
+    }
+}
+
+fn is_single_component_name(name: &OsStr) -> bool {
+    let b = name.as_bytes();
+    !b.is_empty() && !b.contains(&b'/') && b != b"." && b != b".."
+}
+
+#[derive(Default)]
+struct FuseMetrics {
+    lookup: AtomicU64,
+    getattr: AtomicU64,
+    opendir: AtomicU64,
+    readdirplus: AtomicU64,
+    open_lazy_hit: AtomicU64,
+    open_full: AtomicU64,
+    read_verify: AtomicU64,
+    read_direct: AtomicU64,
+    release_lazy: AtomicU64,
+    release_full: AtomicU64,
+}
+
+impl FuseMetrics {
+    fn log_if_enabled(&self, enabled: bool) {
+        if enabled {
+            eprintln!(
+                "FUSE_STATS lookup={} getattr={} opendir={} readdirplus={} open_lazy={} open_full={} read_verify={} read_direct={} release_lazy={} release_full={}",
+                self.lookup.load(Ordering::Relaxed),
+                self.getattr.load(Ordering::Relaxed),
+                self.opendir.load(Ordering::Relaxed),
+                self.readdirplus.load(Ordering::Relaxed),
+                self.open_lazy_hit.load(Ordering::Relaxed),
+                self.open_full.load(Ordering::Relaxed),
+                self.read_verify.load(Ordering::Relaxed),
+                self.read_direct.load(Ordering::Relaxed),
+                self.release_lazy.load(Ordering::Relaxed),
+                self.release_full.load(Ordering::Relaxed),
+            );
+        }
+    }
+}
+
+/// The Tier F filesystem. Thread-safe across parallel `/dev/fuse` readers.
 pub struct FuseVfs {
     pub state: Arc<Mutex<FuseState>>,
+    backing: Arc<Backing>,
+    fast_inodes: Arc<FastInodeTable>,
+    fast_dirs: Arc<RwLock<HashMap<u64, (PathBuf, Arc<OwnedFd>)>>>,
+    attr_cache: Arc<ShardedAttrCache>,
+    cold_ro_handles: ShardedRoHandles,
+    metrics_enabled: bool,
+    metrics: Arc<FuseMetrics>,
 }
 
 impl FuseVfs {
@@ -74,9 +191,86 @@ impl FuseVfs {
         options: CaptureOptions,
         sink: Box<dyn CaptureSink>,
     ) -> io::Result<Self> {
+        let st = FuseState::new(root, options, sink)?;
+        let backing = st.backing.clone();
+        let fast_inodes = st.fast_inodes.clone();
+        let fast_dirs = st.fast_dirs.clone();
+        let attr_cache = st.attr_cache.clone();
+        let metrics_enabled = std::env::var_os("SHEAF_FUSE_STATS").is_some();
         Ok(Self {
-            state: Arc::new(Mutex::new(FuseState::new(root, options, sink)?)),
+            state: Arc::new(Mutex::new(st)),
+            backing,
+            fast_inodes,
+            fast_dirs,
+            attr_cache,
+            cold_ro_handles: ShardedRoHandles::new(),
+            metrics_enabled,
+            metrics: Arc::new(FuseMetrics::default()),
         })
+    }
+
+    pub(crate) fn on_destroy(&self) {
+        self.metrics.log_if_enabled(self.metrics_enabled);
+        debug!("fuse filesystem destroyed");
+    }
+
+    pub(crate) fn record_readdirplus_metric(&self) {
+        if self.metrics_enabled {
+            self.metrics.readdirplus.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn attribute_fast(&self, pid: u32) -> Attribution {
+        self.attr_cache.attribute(pid)
+    }
+
+    /// Ensure an open handle has a materialized backing fd (for lazy read-only
+    /// handles whose open validated `FOPEN_KEEP_CACHE` without calling `openat`).
+    fn ensure_handle_fd(&self, fh: u64) -> io::Result<Arc<OwnedFd>> {
+        if fh & COLD_RO_FH_BIT != 0 {
+            return self.cold_ro_handles.get_fd(fh).map(|(fd, _)| fd);
+        }
+        if fh & RO_FH_BIT != 0 {
+            let ino = fh & !RO_FH_BIT;
+            if let Some(fi) = self.fast_inodes.get(ino) {
+                let fd = if let (Some(dfd), Some(cname)) = (&fi.parent_dir_fd, &fi.c_name) {
+                    Backing::open_in_dir_cstr(dfd, cname, libc::O_RDONLY | libc::O_CLOEXEC, 0)?
+                } else {
+                    self.backing
+                        .open_file(&fi.path, libc::O_RDONLY | libc::O_CLOEXEC, 0)?
+                };
+                return Ok(Arc::new(fd));
+            }
+            let path = state_lock(&self.state).path_of(ino)?;
+            return Ok(Arc::new(self.backing.open_file(
+                &path,
+                libc::O_RDONLY | libc::O_CLOEXEC,
+                0,
+            )?));
+        }
+        let (path, oflags) = {
+            let st = state_lock(&self.state);
+            let h = st.handles.get(fh).ok_or_else(|| err(libc::EINVAL))?;
+            if let Some(fd) = &h.fd {
+                return Ok(fd.clone());
+            }
+            let p = st
+                .rec_of(h.nodeid)
+                .and_then(|r| r.primary_path.clone())
+                .ok_or_else(|| err(libc::ENOENT))?;
+            let oflags =
+                h.flags & !(libc::O_CREAT | libc::O_EXCL | libc::O_TRUNC | libc::O_NOCTTY);
+            (p, oflags)
+        };
+        let fd = Arc::new(self.backing.open_file(&path, oflags, 0)?);
+        let mut st = state_lock(&self.state);
+        if let Some(h) = st.handles.get_mut(fh) {
+            if let Some(existing) = &h.fd {
+                return Ok(existing.clone());
+            }
+            h.fd = Some(fd.clone());
+        }
+        Ok(fd)
     }
 
     // ------------------------------------------------------------------
@@ -84,12 +278,54 @@ impl FuseVfs {
     // ------------------------------------------------------------------
 
     pub fn lookup(&self, parent: u64, name: &OsStr) -> io::Result<(u64, FuseAttr)> {
-        let mut st = state_lock(&self.state);
-        let parent_path = st.path_of(parent)?;
-        let path = FuseState::join_name(&parent_path, name);
-        let stat = st.backing.stat(&path, true)?;
+        if self.metrics_enabled {
+            self.metrics.lookup.fetch_add(1, Ordering::Relaxed);
+        }
+        // Phase 1: fast shared-read check for root or cached parent dirfd,
+        // avoiding `Mutex<FuseState>` completely on `ENOENT` and before stat.
+        let (parent_path, parent_dir_fd, is_root) = if parent == 1 {
+            (PathBuf::new(), None, true)
+        } else if let Some((p, dfd)) = self
+            .fast_dirs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&parent)
+            .cloned()
+        {
+            (p, Some(dfd), false)
+        } else {
+            let st = state_lock(&self.state);
+            let is_root = parent == st.root_nodeid;
+            let parent_path = st.path_of(parent)?;
+            let dir_fd = if is_root {
+                None
+            } else {
+                st.cached_dir_fd(parent)
+            };
+            (parent_path, dir_fd, is_root)
+        };
+
+        // Phase 2 (unlocked): fast single-component `fstatat` when we have the
+        // parent's dirfd (root or cached subdir), falling back to full relative
+        // path stat otherwise. ENOENT returns immediately with no second lock.
+        let stat = if is_single_component_name(name) {
+            if is_root {
+                Backing::stat_in_dir(self.backing.dirfd(), name)?
+            } else if let Some(ref dfd) = parent_dir_fd {
+                Backing::stat_in_dir(dfd, name)?
+            } else {
+                let path = FuseState::join_name(&parent_path, name);
+                self.backing.stat(&path, true)?
+            }
+        } else {
+            let path = FuseState::join_name(&parent_path, name);
+            self.backing.stat(&path, true)?
+        };
+
+        // Phase 3 (brief lock): upsert inode bookkeeping.
         let key = (stat.st_dev as u64, stat.st_ino);
         let kind = NodeKind::from_mode(stat.st_mode);
+        let mut st = state_lock(&self.state);
         let nodeid = st.alloc_nodeid(key, kind, stat.st_mode);
         if let Some(rec) = st.inodes.get_mut(&nodeid) {
             rec.nlookup = rec.nlookup.saturating_add(1);
@@ -97,41 +333,76 @@ impl FuseVfs {
             rec.mode = stat.st_mode;
             rec.kind = kind;
             if rec.primary_path.is_none() && !rec.unlinked {
-                rec.primary_path = Some(path);
+                rec.primary_path = Some(FuseState::join_name(&parent_path, name));
             }
         }
         Ok((nodeid, FuseAttr::from_stat(nodeid, &stat)))
     }
 
     pub fn getattr(&self, ino: u64, fh: Option<u64>) -> io::Result<FuseAttr> {
-        let st = state_lock(&self.state);
-        if let Some(fh) = fh {
-            let h = st.handles.get(fh).ok_or_else(|| err(libc::EINVAL))?;
-            let mut s: libc::stat = unsafe { std::mem::zeroed() };
-            let rc = unsafe { libc::fstat(h.fd.as_raw_fd(), &mut s) };
-            if rc < 0 {
-                return Err(io::Error::last_os_error());
+        if self.metrics_enabled {
+            self.metrics.getattr.fetch_add(1, Ordering::Relaxed);
+        }
+        enum Target {
+            Fd(Arc<OwnedFd>),
+            Path(PathBuf),
+        }
+        let target = if let Some(fh) = fh {
+            if fh & COLD_RO_FH_BIT != 0 {
+                Target::Fd(self.cold_ro_handles.get_fd(fh)?.0)
+            } else if fh & RO_FH_BIT != 0 {
+                let id = fh & !RO_FH_BIT;
+                if let Some(fi) = self.fast_inodes.get(id) {
+                    Target::Path(fi.path)
+                } else {
+                    Target::Path(state_lock(&self.state).path_of(id)?)
+                }
+            } else {
+                let st = state_lock(&self.state);
+                let h = st.handles.get(fh).ok_or_else(|| err(libc::EINVAL))?;
+                if let Some(fd) = &h.fd {
+                    Target::Fd(fd.clone())
+                } else {
+                    let p = st
+                        .rec_of(h.nodeid)
+                        .and_then(|r| r.primary_path.clone())
+                        .ok_or_else(|| err(libc::ENOENT))?;
+                    Target::Path(p)
+                }
             }
-            return Ok(FuseAttr::from_stat(ino, &s));
-        }
-        let rec = st.rec_of(ino).ok_or_else(|| err(libc::EINVAL))?;
-        if let Some(path) = &rec.primary_path {
-            let s = st.backing.stat(path, true)?;
-            return Ok(FuseAttr::from_stat(ino, &s));
-        }
-        // Pathless but possibly alive via handles (unlinked-open inode).
-        if let Some(h) = st.handles.any_on(ino) {
-            let mut s: libc::stat = unsafe { std::mem::zeroed() };
-            let rc = unsafe { libc::fstat(h.fd.as_raw_fd(), &mut s) };
-            if rc < 0 {
-                return Err(io::Error::last_os_error());
+        } else if let Some(fi) = self.fast_inodes.get(ino) {
+            Target::Path(fi.path)
+        } else {
+            let st = state_lock(&self.state);
+            let rec = st.rec_of(ino).ok_or_else(|| err(libc::EINVAL))?;
+            if let Some(path) = &rec.primary_path {
+                Target::Path(path.clone())
+            } else if let Some(fd) = st.handles.any_fd_on(ino) {
+                Target::Fd(fd)
+            } else {
+                return Err(err(libc::ENOENT));
             }
-            return Ok(FuseAttr::from_stat(ino, &s));
-        }
-        Err(err(libc::ENOENT))
+        };
+        let s = match target {
+            Target::Fd(fd) => {
+                let mut s: libc::stat = unsafe { std::mem::zeroed() };
+                let rc = unsafe { libc::fstat(fd.as_raw_fd(), &mut s) };
+                if rc < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                s
+            }
+            Target::Path(path) => self.backing.stat(&path, true)?,
+        };
+        Ok(FuseAttr::from_stat(ino, &s))
     }
 
     pub fn setattr(&self, ino: u64, req: &SetattrRequest, pid: u32) -> io::Result<FuseAttr> {
+        // Materialize fd up-front if setattr targets a lazy handle.
+        let fh_fd = match req.fh {
+            Some(fh) => Some(self.ensure_handle_fd(fh)?),
+            None => None,
+        };
         let mut prepared = false;
         let mut st = state_lock(&self.state);
         let rec = st.rec_of(ino).ok_or_else(|| err(libc::EINVAL))?;
@@ -152,10 +423,9 @@ impl FuseVfs {
         if let Some(mode) = req.mode {
             // Preserve file-type bits; apply permission bits.
             let full = (old_mode & libc::S_IFMT as u32) | (mode & !(libc::S_IFMT as u32));
-            match req.fh {
-                Some(fh) => {
-                    let h = st.handles.get(fh).ok_or_else(|| err(libc::EINVAL))?;
-                    let rc = unsafe { libc::fchmod(h.fd.as_raw_fd(), full) };
+            match &fh_fd {
+                Some(fd) => {
+                    let rc = unsafe { libc::fchmod(fd.as_raw_fd(), full) };
                     if rc < 0 {
                         return Err(io::Error::last_os_error());
                     }
@@ -169,10 +439,9 @@ impl FuseVfs {
         }
 
         if let Some(size) = req.size {
-            match req.fh {
-                Some(fh) => {
-                    let h = st.handles.get(fh).ok_or_else(|| err(libc::EINVAL))?;
-                    let rc = unsafe { libc::ftruncate(h.fd.as_raw_fd(), size as libc::off_t) };
+            match &fh_fd {
+                Some(fd) => {
+                    let rc = unsafe { libc::ftruncate(fd.as_raw_fd(), size as libc::off_t) };
                     if rc < 0 {
                         return Err(io::Error::last_os_error());
                     }
@@ -194,9 +463,8 @@ impl FuseVfs {
         if req.atime.is_some() || req.mtime.is_some() {
             let atime = req.atime.map(|t| t.to_libc());
             let mtime = req.mtime.map(|t| t.to_libc());
-            match req.fh {
-                Some(fh) => {
-                    let h = st.handles.get(fh).ok_or_else(|| err(libc::EINVAL))?;
+            match &fh_fd {
+                Some(fd) => {
                     let times = [
                         atime.unwrap_or(libc::timespec {
                             tv_sec: 0,
@@ -207,7 +475,7 @@ impl FuseVfs {
                             tv_nsec: libc::UTIME_OMIT,
                         }),
                     ];
-                    let rc = unsafe { libc::futimens(h.fd.as_raw_fd(), times.as_ptr()) };
+                    let rc = unsafe { libc::futimens(fd.as_raw_fd(), times.as_ptr()) };
                     if rc < 0 {
                         return Err(io::Error::last_os_error());
                     }
@@ -222,11 +490,10 @@ impl FuseVfs {
         if req.uid.is_some() || req.gid.is_some() {
             let uid = req.uid.unwrap_or(u32::MAX);
             let gid = req.gid.unwrap_or(u32::MAX);
-            match req.fh {
-                Some(fh) => {
-                    let h = st.handles.get(fh).ok_or_else(|| err(libc::EINVAL))?;
+            match &fh_fd {
+                Some(fd) => {
                     let rc =
-                        unsafe { libc::fchown(h.fd.as_raw_fd(), uid as libc::uid_t, gid as libc::gid_t) };
+                        unsafe { libc::fchown(fd.as_raw_fd(), uid as libc::uid_t, gid as libc::gid_t) };
                     if rc < 0 {
                         return Err(io::Error::last_os_error());
                     }
@@ -263,11 +530,10 @@ impl FuseVfs {
         // (fuser exposes the slot; ABI 7.31 never populates it.)
 
         // Re-stat for the reply.
-        let s = match req.fh {
-            Some(fh) => {
-                let h = st.handles.get(fh).ok_or_else(|| err(libc::EINVAL))?;
+        let s = match &fh_fd {
+            Some(fd) => {
                 let mut s: libc::stat = unsafe { std::mem::zeroed() };
-                let rc = unsafe { libc::fstat(h.fd.as_raw_fd(), &mut s) };
+                let rc = unsafe { libc::fstat(fd.as_raw_fd(), &mut s) };
                 if rc < 0 {
                     return Err(io::Error::last_os_error());
                 }
@@ -289,13 +555,15 @@ impl FuseVfs {
     }
 
     pub fn readlink(&self, ino: u64) -> io::Result<Vec<u8>> {
-        let st = state_lock(&self.state);
-        let rec = st.rec_of(ino).ok_or_else(|| err(libc::EINVAL))?;
-        if rec.kind != NodeKind::Symlink {
-            return Err(err(libc::EINVAL));
-        }
-        let path = rec.primary_path.clone().ok_or_else(|| err(libc::ENOENT))?;
-        st.backing.readlink(&path)
+        let path = {
+            let st = state_lock(&self.state);
+            let rec = st.rec_of(ino).ok_or_else(|| err(libc::EINVAL))?;
+            if rec.kind != NodeKind::Symlink {
+                return Err(err(libc::EINVAL));
+            }
+            rec.primary_path.clone().ok_or_else(|| err(libc::ENOENT))?
+        };
+        self.backing.readlink(&path)
     }
 
     // ------------------------------------------------------------------
@@ -303,37 +571,76 @@ impl FuseVfs {
     // ------------------------------------------------------------------
 
     pub fn opendir(&self, ino: u64) -> io::Result<OpenDirOut> {
+        if self.metrics_enabled {
+            self.metrics.opendir.fetch_add(1, Ordering::Relaxed);
+        }
+        // Lazy directory open: defer `openat` + `getdents64` + inode
+        // registration until the first `readdir`/`readdirplus`. With
+        // `FOPEN_CACHE_DIR`, warm directory reads are served from kernel cache
+        // and never call `readdir`/`readdirplus`, so this avoids scanning
+        // thousands of entries only to discard them on `releasedir`.
         let mut st = state_lock(&self.state);
         let rec = st.rec_of(ino).ok_or_else(|| err(libc::EINVAL))?;
         if rec.kind != NodeKind::Directory {
             return Err(err(libc::ENOTDIR));
         }
         let path = st.path_of(ino)?;
-        let dir_stat = st.backing.stat(&path, false)?;
-        let dev = dir_stat.st_dev as u64;
+        let fh = st.alloc_dir_fh();
+        st.dir_snaps.insert(
+            fh,
+            DirSnapshot {
+                nodeid: ino,
+                path,
+                dir_fd: None,
+                entries: None,
+            },
+        );
+        Ok(OpenDirOut { fh })
+    }
 
-        let mut entries: Vec<(OsString, u64, NodeKind)> = Vec::new();
-        // "." and ".." first (convention; the kernel does not synthesise
-        // them for FUSE readdir replies).
-        entries.push((OsString::from("."), ino, NodeKind::Directory));
-        let parent_ino = if ino == st.root_nodeid {
-            ino
-        } else {
-            let parent_path = path
-                .parent()
-                .map(|p| p.to_path_buf())
-                .unwrap_or_default();
-            match st.backing.stat(&parent_path, true) {
-                Ok(s) => {
-                    let key = (s.st_dev as u64, s.st_ino);
-                    st.alloc_nodeid(key, NodeKind::from_mode(s.st_mode), s.st_mode)
-                }
-                Err(_) => ino,
+    /// Materialize a lazy `DirSnapshot` on its first `readdir`/`readdirplus`.
+    pub(crate) fn ensure_dir_snapshot(&self, fh: u64) -> io::Result<()> {
+        let (ino, path, is_root) = {
+            let st = state_lock(&self.state);
+            let snap = st.dir_snaps.get(&fh).ok_or_else(|| err(libc::EINVAL))?;
+            if snap.entries.is_some() {
+                return Ok(());
             }
+            (snap.nodeid, snap.path.clone(), snap.nodeid == st.root_nodeid)
+        };
+
+        // Phase 2 (unlocked): open dirfd, fstat, optional parent stat, getdents64.
+        let dir_fd = Arc::new(self.backing.open_file(
+            &path,
+            libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            0,
+        )?);
+        let mut dir_stat: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(dir_fd.as_raw_fd(), &mut dir_stat) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let dev = dir_stat.st_dev as u64;
+        let parent_stat = if is_root {
+            None
+        } else {
+            let parent_path = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+            self.backing.stat(&parent_path, true).ok()
+        };
+        let raw = Backing::listdir_fd(&dir_fd)?;
+
+        // Phase 3 (brief lock): allocate nodeids, cache dir_fd, populate snapshot.
+        let mut st = state_lock(&self.state);
+        let mut entries: Vec<(OsString, u64, NodeKind)> = Vec::with_capacity(raw.len() + 2);
+        entries.push((OsString::from("."), ino, NodeKind::Directory));
+        let parent_ino = match parent_stat {
+            Some(s) => {
+                let key = (s.st_dev as u64, s.st_ino);
+                st.alloc_nodeid(key, NodeKind::from_mode(s.st_mode), s.st_mode)
+            }
+            None => ino,
         };
         entries.push((OsString::from(".."), parent_ino, NodeKind::Directory));
 
-        let raw = st.backing.listdir(&path)?;
         for e in raw {
             if e.name == "." || e.name == ".." {
                 continue;
@@ -349,23 +656,29 @@ impl FuseVfs {
             entries.push((e.name, nodeid, kind));
         }
 
-        let fh = st.alloc_dir_fh();
-        st.dir_snaps.insert(
-            fh,
-            DirSnapshot {
-                nodeid: ino,
-                entries,
-            },
-        );
-        Ok(OpenDirOut { fh })
+        st.cache_dir_fd(ino, path, dir_fd.clone());
+        if let Some(snap) = st.dir_snaps.get_mut(&fh) {
+            if snap.entries.is_none() {
+                snap.dir_fd = Some(dir_fd);
+                snap.entries = Some(entries);
+            }
+        }
+        Ok(())
     }
 
     pub fn readdir(&self, fh: u64, offset: i64) -> io::Result<Vec<DirEntryOut>> {
+        self.ensure_dir_snapshot(fh)?;
         let st = state_lock(&self.state);
         let snap = st.dir_snaps.get(&fh).ok_or_else(|| err(libc::EINVAL))?;
+        let entries = snap.entries.as_ref().ok_or_else(|| err(libc::EINVAL))?;
         let start = offset.max(0) as usize;
-        let mut out = Vec::new();
-        for (idx, (name, ino, kind)) in snap.entries.iter().enumerate().skip(start) {
+        let mut out = Vec::with_capacity(entries.len().saturating_sub(start).min(READDIR_BATCH));
+        for (idx, (name, ino, kind)) in entries
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(READDIR_BATCH)
+        {
             out.push(DirEntryOut {
                 ino: *ino,
                 offset: (idx + 1) as i64,
@@ -377,27 +690,77 @@ impl FuseVfs {
     }
 
     pub fn readdirplus(&self, fh: u64, offset: i64) -> io::Result<Vec<(DirEntryOut, FuseAttr)>> {
-        let entries = self.readdir(fh, offset)?;
-        let mut out = Vec::with_capacity(entries.len());
-        for e in entries {
-            // readdirplus is not advertised in init; if the kernel ever
-            // negotiates it, attrs are fetched per entry (correct, slower).
-            let attr = self.getattr(e.ino, None)?;
-            out.push((e, attr));
+        self.ensure_dir_snapshot(fh)?;
+        // Phase 1 (brief lock): copy a bounded batch of directory entries and
+        // clone the open backing directory fd so fstatat runs unlocked.
+        let (dir_fd, batch) = {
+            let st = state_lock(&self.state);
+            let snap = st.dir_snaps.get(&fh).ok_or_else(|| err(libc::EINVAL))?;
+            let entries = snap.entries.as_ref().ok_or_else(|| err(libc::EINVAL))?;
+            let dir_fd = snap.dir_fd.clone().ok_or_else(|| err(libc::EINVAL))?;
+            let start = offset.max(0) as usize;
+            let batch: Vec<(OsString, u64, NodeKind, i64)> = entries
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(READDIRPLUS_BATCH)
+                .map(|(idx, (name, ino, kind))| (name.clone(), *ino, *kind, (idx + 1) as i64))
+                .collect();
+            (dir_fd, batch)
+        };
+
+        // Phase 2 (unlocked): fast `fstatat(dir_fd, name, AT_SYMLINK_NOFOLLOW)`
+        // directly in the open directory fd (no root-to-leaf path traversal).
+        let mut out = Vec::with_capacity(batch.len());
+        for (name, ino, kind, next_off) in batch {
+            let stat = match super::backing::Backing::stat_in_dir(&dir_fd, &name) {
+                Ok(s) => s,
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => continue,
+                Err(e) => return Err(e),
+            };
+            let attr = FuseAttr::from_stat(ino, &stat);
+            out.push((
+                DirEntryOut {
+                    ino,
+                    offset: next_off,
+                    kind,
+                    name,
+                },
+                attr,
+            ));
         }
         Ok(out)
     }
 
-    pub fn releasedir(&self, _ino: u64, fh: u64) -> io::Result<()> {
+    /// Record kernel lookup refs and observed stats for child entries that
+    /// actually fit in a `readdirplus` reply buffer (`.` and `..` excluded).
+    pub(crate) fn commit_readdirplus_lookups(&self, added: &[(u64, libc::stat)]) {
+        if added.is_empty() {
+            return;
+        }
         let mut st = state_lock(&self.state);
-        st.dir_snaps.remove(&fh);
+        for (ino, stat) in added {
+            if let Some(rec) = st.inodes.get_mut(ino) {
+                rec.nlookup = rec.nlookup.saturating_add(1);
+                rec.observed = Some(Observed::from_stat(stat));
+                rec.mode = stat.st_mode;
+                rec.kind = NodeKind::from_mode(stat.st_mode);
+            }
+        }
+    }
+
+    pub fn releasedir(&self, _ino: u64, fh: u64) -> io::Result<()> {
+        let snap = {
+            let mut st = state_lock(&self.state);
+            st.dir_snaps.remove(&fh)
+        };
+        drop(snap);
         Ok(())
     }
 
     pub fn fsyncdir(&self, ino: u64, datasync: bool) -> io::Result<()> {
-        let st = state_lock(&self.state);
-        let path = st.path_of(ino)?;
-        let fd = st
+        let path = state_lock(&self.state).path_of(ino)?;
+        let fd = self
             .backing
             .open_file(&path, libc::O_DIRECTORY | libc::O_CLOEXEC, 0)?;
         let rc = if datasync {
@@ -412,8 +775,7 @@ impl FuseVfs {
     }
 
     pub fn statfs(&self) -> io::Result<StatfsOut> {
-        let st = state_lock(&self.state);
-        let s = st.backing.statfs()?;
+        let s = self.backing.statfs()?;
         Ok(StatfsOut {
             blocks: s.f_blocks,
             bfree: s.f_bfree,
@@ -427,9 +789,8 @@ impl FuseVfs {
     }
 
     pub fn access(&self, ino: u64, mask: libc::c_int) -> io::Result<()> {
-        let st = state_lock(&self.state);
-        let path = st.path_of(ino)?;
-        st.backing.access(&path, mask)
+        let path = state_lock(&self.state).path_of(ino)?;
+        self.backing.access(&path, mask)
     }
 
     // ------------------------------------------------------------------
@@ -492,7 +853,7 @@ impl FuseVfs {
         let fh = st.handles.insert(HandleRec {
             fh: 0,
             nodeid,
-            fd: Arc::new(fd),
+            fd: Some(Arc::new(fd)),
             flags,
             writable,
             read_seen: false,
@@ -505,6 +866,7 @@ impl FuseVfs {
             served_checked: false,
         });
         if writable {
+            st.evict_fast_inode(nodeid);
             if let Some(rec) = st.inodes.get_mut(&nodeid) {
                 rec.writable_handles += 1;
             }
@@ -517,16 +879,170 @@ impl FuseVfs {
     }
 
     pub fn open(&self, ino: u64, flags: i32, pid: u32) -> io::Result<OpenOut> {
-        let mut st = state_lock(&self.state);
-        let rec = st.rec_of(ino).ok_or_else(|| err(libc::EINVAL))?;
-        let path = rec
-            .primary_path
-            .clone()
-            .ok_or_else(|| err(libc::ENOENT))?;
+        let writable = (flags & libc::O_ACCMODE) != libc::O_RDONLY;
+
+        // Ultra-fast path (ZERO `Mutex<FuseState>`, ZERO heap allocations on
+        // warm cache, ZERO global lock contention via 16-way sharded tables!):
+        // For clean, verified-clean (or clean untracked) regular inodes opened
+        // `O_RDONLY` by a non-session process (rg, git, cargo, rustc, ...),
+        // validate live backing `fstatat` against `FastInode::expected_obs`
+        // (zero stale window for §4.6 bypass detection!).
+        if !writable && self.attr_cache.has_no_session(pid) {
+            enum FastDecision {
+                Miss,
+                WarmStateless,
+                ColdOpen(Option<(Arc<OwnedFd>, std::ffi::CString)>, PathBuf, Arc<AtomicBool>),
+            }
+            let decision = self.fast_inodes.with_entry(ino, |opt| {
+                let Some(fi) = opt else {
+                    return FastDecision::Miss;
+                };
+                let stat_res = match (&fi.parent_dir_fd, &fi.c_name) {
+                    (Some(dfd), Some(cname)) => Backing::stat_in_dir_cstr(dfd, cname),
+                    _ => self.backing.stat(&fi.path, true),
+                };
+                let Ok(s) = stat_res else {
+                    return FastDecision::Miss;
+                };
+                let key = (s.st_dev as u64, s.st_ino);
+                if key != fi.key || Observed::from_stat(&s) != fi.expected_obs {
+                    return FastDecision::Miss;
+                }
+                if fi.page_cached.load(Ordering::Relaxed) {
+                    FastDecision::WarmStateless
+                } else {
+                    let dir_pair = match (&fi.parent_dir_fd, &fi.c_name) {
+                        (Some(dfd), Some(cname)) => Some((dfd.clone(), cname.clone())),
+                        _ => None,
+                    };
+                    FastDecision::ColdOpen(dir_pair, fi.path.clone(), fi.page_cached.clone())
+                }
+            });
+            match decision {
+                FastDecision::WarmStateless => {
+                    if self.metrics_enabled {
+                        self.metrics.open_lazy_hit.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return Ok(OpenOut {
+                        fh: RO_FH_BIT | ino,
+                        nodeid: ino,
+                        open_flags: fuser::consts::FOPEN_KEEP_CACHE | FOPEN_NOFLUSH,
+                    });
+                }
+                FastDecision::ColdOpen(dir_pair, path, page_cached) => {
+                    let oflags =
+                        flags & !(libc::O_CREAT | libc::O_EXCL | libc::O_TRUNC | libc::O_NOCTTY);
+                    let fd_res = match dir_pair {
+                        Some((dfd, cname)) => Backing::open_in_dir_cstr(&dfd, &cname, oflags, 0),
+                        None => self.backing.open_file(&path, oflags, 0),
+                    };
+                    if let Ok(fd) = fd_res {
+                        let fh = self.cold_ro_handles.insert(ColdRoHandle {
+                            fd: Arc::new(fd),
+                            page_cached,
+                        });
+                        if self.metrics_enabled {
+                            self.metrics.open_lazy_hit.fetch_add(1, Ordering::Relaxed);
+                        }
+                        return Ok(OpenOut {
+                            fh,
+                            nodeid: ino,
+                            open_flags: fuser::consts::FOPEN_KEEP_CACHE | FOPEN_NOFLUSH,
+                        });
+                    }
+                }
+                FastDecision::Miss => {}
+            }
+        }
+
+        // Phase 1 (brief lock): inspect inode path, expected backing identity,
+        // and whether this read-only open is eligible for the lazy-fd
+        // `fstatat` fast path (including session processes).
+        let (path, expected_key, try_lazy_ro) = {
+            let st = state_lock(&self.state);
+            let rec = st.rec_of(ino).ok_or_else(|| err(libc::EINVAL))?;
+            let path = rec
+                .primary_path
+                .clone()
+                .ok_or_else(|| err(libc::ENOENT))?;
+            let try_lazy = !writable
+                && rec.kind == NodeKind::Regular
+                && !rec.dirty
+                && !rec.unlinked
+                && rec.writable_handles == 0
+                && (rec.verified_clean.is_some()
+                    || (!st.has_committed_projection(&path) && rec.observed.is_some()));
+            (path, rec.key, try_lazy)
+        };
+
+        // Session-aware lazy O_RDONLY path: one unlocked `fstatat` validates
+        // exact backing identity and mtime/ctime/size against `verified_clean`.
+        if try_lazy_ro {
+            if let Ok(s) = self.backing.stat(&path, true) {
+                let key = (s.st_dev as u64, s.st_ino);
+                let kind = NodeKind::from_mode(s.st_mode);
+                if key == expected_key && kind == NodeKind::Regular {
+                    let obs = Observed::from_stat(&s);
+                    let attribution = self.attribute_fast(pid);
+                    let mut st = state_lock(&self.state);
+                    let (keep_cache, verified_proj) = st.check_open_keep_cache(
+                        ino,
+                        &path,
+                        &obs,
+                        attribution.session.as_deref(),
+                    );
+                    if keep_cache {
+                        let checked = verified_proj.is_some();
+                        if !checked {
+                            st.record_fast_untracked(ino, path.clone(), key, obs, false);
+                        }
+                        if attribution.session.is_none() {
+                            drop(st);
+                            if self.metrics_enabled {
+                                self.metrics.open_lazy_hit.fetch_add(1, Ordering::Relaxed);
+                            }
+                            return Ok(OpenOut {
+                                fh: RO_FH_BIT | ino,
+                                nodeid: ino,
+                                open_flags: fuser::consts::FOPEN_KEEP_CACHE | FOPEN_NOFLUSH,
+                            });
+                        }
+                        let fh = st.handles.insert(HandleRec {
+                            fh: 0,
+                            nodeid: ino,
+                            fd: None,
+                            flags,
+                            writable: false,
+                            read_seen: checked,
+                            wrote: false,
+                            external_change: false,
+                            opened_at: Instant::now(),
+                            attribution,
+                            is_dir: false,
+                            served_projection: verified_proj,
+                            served_checked: checked,
+                        });
+                        if self.metrics_enabled {
+                            self.metrics.open_lazy_hit.fetch_add(1, Ordering::Relaxed);
+                        }
+                        return Ok(OpenOut {
+                            fh,
+                            nodeid: ino,
+                            open_flags: fuser::consts::FOPEN_KEEP_CACHE | FOPEN_NOFLUSH,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Normal path (unlocked): open backing fd and fstat.
+        if self.metrics_enabled {
+            self.metrics.open_full.fetch_add(1, Ordering::Relaxed);
+        }
         // The kernel strips O_CREAT/O_EXCL/O_TRUNC from open flags; mask
         // defensively anyway.
         let oflags = flags & !(libc::O_CREAT | libc::O_EXCL | libc::O_TRUNC | libc::O_NOCTTY);
-        let fd = st.backing.open_file(&path, oflags, 0)?;
+        let fd = self.backing.open_file(&path, oflags, 0)?;
         let mut s: libc::stat = unsafe { std::mem::zeroed() };
         let rc = unsafe { libc::fstat(fd.as_raw_fd(), &mut s) };
         if rc < 0 {
@@ -534,72 +1050,136 @@ impl FuseVfs {
         }
         let key = (s.st_dev as u64, s.st_ino);
         let kind = NodeKind::from_mode(s.st_mode);
-        let nodeid = if key == rec.key {
+        let obs = Observed::from_stat(&s);
+        let attribution = self.attribute_fast(pid);
+
+        // Phase 3 (brief lock): register handle and check keep-cache eligibility.
+        let mut st = state_lock(&self.state);
+        let nodeid = if key == expected_key {
             ino
         } else {
             // TOCTOU: the path was replaced under the cached nodeid (bypass
             // rename/create race). Serve the operation on the inode actually
             // opened and detach the stale record's path claim.
+            st.evict_fast_inode(ino);
             if let Some(r) = st.inodes.get_mut(&ino) {
                 r.primary_path = None;
             }
             st.alloc_nodeid(key, kind, s.st_mode)
         };
-        let writable = (flags & libc::O_ACCMODE) != libc::O_RDONLY;
-        let attribution = st.attribute(pid);
+        let (open_flags, served_projection, served_checked) = if !writable {
+            let (keep_cache, verified_proj) = st.check_open_keep_cache(
+                nodeid,
+                &path,
+                &obs,
+                attribution.session.as_deref(),
+            );
+            let mut f = FOPEN_NOFLUSH;
+            if keep_cache {
+                f |= fuser::consts::FOPEN_KEEP_CACHE;
+            }
+            let checked = verified_proj.is_some();
+            if keep_cache && !checked && kind == NodeKind::Regular {
+                st.record_fast_untracked(nodeid, path.clone(), key, obs.clone(), false);
+            }
+            (f, verified_proj, checked)
+        } else {
+            (0, None, false)
+        };
+        if let Some(r) = st.inodes.get_mut(&nodeid) {
+            if r.observed.is_none() {
+                r.observed = Some(obs);
+            }
+        }
         let fh = st.handles.insert(HandleRec {
             fh: 0,
             nodeid,
-            fd: Arc::new(fd),
+            fd: Some(Arc::new(fd)),
             flags,
             writable,
-            read_seen: false,
+            read_seen: served_checked,
             wrote: false,
             external_change: false,
             opened_at: Instant::now(),
             attribution,
             is_dir: kind == NodeKind::Directory,
-            served_projection: None,
-            served_checked: false,
+            served_projection,
+            served_checked,
         });
         if writable && !st.rec_of(nodeid).map(|r| r.kind == NodeKind::Directory).unwrap_or(false)
         {
+            st.evict_fast_inode(nodeid);
             if let Some(r) = st.inodes.get_mut(&nodeid) {
                 r.writable_handles += 1;
             }
         }
-        Ok(OpenOut { fh, nodeid })
+        Ok(OpenOut {
+            fh,
+            nodeid,
+            open_flags,
+        })
     }
 
     pub fn read(&self, fh: u64, offset: i64, size: u32) -> io::Result<Vec<u8>> {
-        // Phase 1 (state lock): resolve the handle, retain fd ownership
-        // across the unlocked IO below (a concurrent release must not
-        // close/recycle the descriptor before pread), and check whether a
-        // committed fingerprint exists for the inode's path (cheap; no IO).
-        let (fd, relevant, cap) = {
-            let st = state_lock(&self.state);
-            let h = st.handles.get(fh).ok_or_else(|| err(libc::EINVAL))?;
-            let relevant = match st.rec_of(h.nodeid).and_then(|r| r.primary_path.clone()) {
-                Some(p) => st.has_committed_projection(&p),
-                None => false,
-            };
-            (h.fd.clone(), relevant, st.options.max_text_bytes)
-        };
         if offset < 0 {
             return Err(err(libc::EINVAL));
         }
-        // Phase 2 (no lock): file size; one bounded full image for tracked
-        // Text-size reads — the ONLY allocation. The served range comes
-        // from the same buffer (move when the exact range; copy_within +
-        // truncate for subsets), never a second full copy, and the served
-        // snapshot IS the §4.6 proof: no verification read after serving.
-        let mut s: libc::stat = unsafe { std::mem::zeroed() };
-        let rc = unsafe { libc::fstat(fd.as_raw_fd(), &mut s) };
-        if rc < 0 {
-            return Err(io::Error::last_os_error());
+        // Fast paths for sharded/stateless read-only handles (ZERO `Mutex<FuseState>`):
+        // bytes were already verified-clean (or untracked) at open time.
+        if fh & COLD_RO_FH_BIT != 0 {
+            let (fd, page_cached) = self.cold_ro_handles.get_fd(fh)?;
+            if self.metrics_enabled {
+                self.metrics.read_direct.fetch_add(1, Ordering::Relaxed);
+            }
+            let buf = pread_exact_or_eof(&fd, offset, size)?;
+            page_cached.store(true, Ordering::Relaxed);
+            return Ok(buf);
         }
-        let file_size = s.st_size.max(0) as u64;
-        if relevant && size > 0 && file_size <= cap {
+        if fh & RO_FH_BIT != 0 {
+            let fd = self.ensure_handle_fd(fh)?;
+            if self.metrics_enabled {
+                self.metrics.read_direct.fetch_add(1, Ordering::Relaxed);
+            }
+            return pread_exact_or_eof(&fd, offset, size);
+        }
+        // Phase 1 (state lock): resolve the handle, retain fd ownership
+        // across the unlocked IO below (a concurrent release must not
+        // close/recycle the descriptor before pread), and check whether a
+        // committed fingerprint needs verification on this handle.
+        let (maybe_fd, need_verify, cap) = {
+            let st = state_lock(&self.state);
+            let h = st.handles.get(fh).ok_or_else(|| err(libc::EINVAL))?;
+            let need_verify = if h.served_checked {
+                false
+            } else {
+                match st.rec_of(h.nodeid).and_then(|r| r.primary_path.clone()) {
+                    Some(p) => st.has_committed_projection(&p),
+                    None => false,
+                }
+            };
+            (h.fd.clone(), need_verify, st.options.max_text_bytes)
+        };
+        let fd = match maybe_fd {
+            Some(fd) => fd,
+            None => self.ensure_handle_fd(fh)?,
+        };
+        // Phase 2 (no lock): if verification is needed, read one bounded full
+        // image for tracked Text-size reads and hash it once; subsequent reads
+        // on the same handle (or verified-clean cached opens) skip this.
+        let mut s: libc::stat = unsafe { std::mem::zeroed() };
+        let file_size = if need_verify && size > 0 {
+            let rc = unsafe { libc::fstat(fd.as_raw_fd(), &mut s) };
+            if rc < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            s.st_size.max(0) as u64
+        } else {
+            u64::MAX
+        };
+        if need_verify && size > 0 && file_size <= cap {
+            if self.metrics_enabled {
+                self.metrics.read_verify.fetch_add(1, Ordering::Relaxed);
+            }
             let mut buf = vec![0u8; file_size as usize];
             let n = loop {
                 let rc = unsafe {
@@ -625,6 +1205,7 @@ impl FuseVfs {
             // are the proof; phase 3 only compares.
             let served_hash = hash_image(&buf);
             let served_executable = s.st_mode & 0o111 != 0;
+            let obs = Observed::from_stat(&s);
             // Phase 3 (state lock): read_seen + bind-or-validate the
             // served snapshot against the committed fingerprint —
             // comparison only, no sink callback, no second read.
@@ -633,7 +1214,13 @@ impl FuseVfs {
                 if let Some(h) = st.handles.get_mut(fh) {
                     h.read_seen = true;
                 }
-                st.bind_or_validate_read(fh, served_hash, buf.len() as u64, served_executable);
+                st.bind_or_validate_read(
+                    fh,
+                    served_hash,
+                    buf.len() as u64,
+                    served_executable,
+                    Some(obs),
+                );
             }
             // Serve the requested range from the same buffer (POSIX
             // bytes/range/EOF semantics preserved).
@@ -648,6 +1235,9 @@ impl FuseVfs {
             buf.truncate(end as usize - offset as usize);
             Ok(buf)
         } else {
+            if self.metrics_enabled {
+                self.metrics.read_direct.fetch_add(1, Ordering::Relaxed);
+            }
             // Direct range path: large/non-text reads, zero-size reads, or
             // paths without a committed fingerprint — no binding attempt,
             // no full-file copy; provenance stays Hint/Unknown.
@@ -687,23 +1277,21 @@ impl FuseVfs {
         write_flags: u32,
         pid: u32,
     ) -> io::Result<u32> {
-        let mut st = state_lock(&self.state);
-        let (fd_raw, nodeid, handle_attribution) = {
+        let fd = self.ensure_handle_fd(fh)?;
+        let (nodeid, handle_attribution) = {
+            let st = state_lock(&self.state);
             let h = st.handles.get(fh).ok_or_else(|| err(libc::EINVAL))?;
-            (
-                h.fd.as_raw_fd(),
-                h.nodeid,
-                h.attribution.clone(),
-            )
+            (h.nodeid, h.attribution.clone())
         };
-        // Write-through: bytes land on the backing file before the reply
-        // (§4.4). write(2) partial-write semantics: return the count written.
+        // Write-through (unlocked): bytes land on the backing file before the
+        // reply (§4.4). write(2) partial-write semantics: return the count
+        // written.
         let mut total = 0usize;
         let mut off = offset;
         while total < data.len() {
             let rc = unsafe {
                 libc::pwrite64(
-                    fd_raw,
+                    fd.as_raw_fd(),
                     data[total..].as_ptr() as *const libc::c_void,
                     data.len() - total,
                     off,
@@ -725,6 +1313,7 @@ impl FuseVfs {
             total += rc as usize;
             off += rc as i64;
         }
+        let mut st = state_lock(&self.state);
         if let Some(h) = st.handles.get_mut(fh) {
             h.wrote = true;
         }
@@ -750,20 +1339,24 @@ impl FuseVfs {
     }
 
     pub fn fsync(&self, fh: u64, datasync: bool, pid: u32) -> io::Result<()> {
+        let fd = self.ensure_handle_fd(fh)?;
+        let rc = if datasync {
+            unsafe { libc::fdatasync(fd.as_raw_fd()) }
+        } else {
+            unsafe { libc::fsync(fd.as_raw_fd()) }
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if fh & (RO_FH_BIT | COLD_RO_FH_BIT) != 0 {
+            return Ok(());
+        }
         let (prepared, deliver) = {
             let mut st = state_lock(&self.state);
-            let (fd_raw, nodeid, snap) = {
+            let (nodeid, snap) = {
                 let h = st.handles.get(fh).ok_or_else(|| err(libc::EINVAL))?;
-                (h.fd.as_raw_fd(), h.nodeid, h.snapshot())
+                (h.nodeid, h.snapshot())
             };
-            let rc = if datasync {
-                unsafe { libc::fdatasync(fd_raw) }
-            } else {
-                unsafe { libc::fsync(fd_raw) }
-            };
-            if rc < 0 {
-                return Err(io::Error::last_os_error());
-            }
             // §4.4: fsync is a capture point. Prepare the exact image; the
             // delivery loop commits it (handlers never wait on the store,
             // see `DeliveryWake`). A failed delivery stays re-triable.
@@ -784,11 +1377,25 @@ impl FuseVfs {
     }
 
     pub fn release(&self, fh: u64, pid: u32) -> io::Result<()> {
-        let (prepared, deliver) = {
+        if fh & RO_FH_BIT != 0 {
+            if self.metrics_enabled {
+                self.metrics.release_lazy.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(());
+        }
+        if fh & COLD_RO_FH_BIT != 0 {
+            let h = self.cold_ro_handles.remove(fh).ok_or_else(|| err(libc::EIO))?;
+            if self.metrics_enabled {
+                self.metrics.release_full.fetch_add(1, Ordering::Relaxed);
+            }
+            drop(h);
+            return Ok(());
+        }
+        let (removed_handle, prepared, deliver) = {
             let mut st = state_lock(&self.state);
             let h = st.handles.remove(fh).ok_or_else(|| err(libc::EIO))?;
             if !(h.writable && !h.is_dir) {
-                (false, false)
+                (h, false, false)
             } else {
                 let nodeid = h.nodeid;
                 let snap = h.snapshot();
@@ -805,12 +1412,22 @@ impl FuseVfs {
                     // delivery loop commits it. Daemon materialisation
                     // releases never request delivery.
                     st.capture_inode(nodeid, Some(snap), CaptureBoundary::LastRelease, false)?;
-                    (true, !st.is_daemon_task(pid))
+                    let deliver = !st.is_daemon_task(pid);
+                    (h, true, deliver)
                 } else {
-                    (false, false)
+                    (h, false, false)
                 }
             }
         };
+        // Drop handle (closing backing fd if any) outside Mutex<FuseState>.
+        if self.metrics_enabled {
+            if removed_handle.fd.is_none() {
+                self.metrics.release_lazy.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.metrics.release_full.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        drop(removed_handle);
         if prepared && deliver {
             self.request_delivery();
         }
@@ -877,6 +1494,10 @@ impl FuseVfs {
         st.backing.unlink(&path, is_dir)?;
         let key = (s.st_dev as u64, s.st_ino);
         if let Some(&nodeid) = st.by_key.get(&key) {
+            st.evict_fast_inode(nodeid);
+            if is_dir {
+                st.evict_dir_fd(nodeid);
+            }
             let is_primary = st
                 .rec_of(nodeid)
                 .map(|r| r.primary_path.as_deref() == Some(path.as_path()))
@@ -1096,6 +1717,8 @@ impl FuseVfs {
         // 1. Old dst inode: its path was taken over (or it was removed).
         if let Some(old_n) = dst_old_nodeid {
             if Some(old_n) != src_nodeid {
+                st.evict_fast_inode(old_n);
+                st.evict_dir_fd(old_n);
                 if let Some(rec) = st.inodes.get_mut(&old_n) {
                     rec.primary_path = None;
                     rec.extra_paths.retain(|p| *p != dst_path);
@@ -1109,6 +1732,8 @@ impl FuseVfs {
         // 2. Source inode moves to dst_path (or is registered when the
         //    source was never observed — a bypass temp or unseen file).
         let moved_nodeid = if let Some(src_n) = src_nodeid {
+            st.evict_fast_inode(src_n);
+            st.evict_dir_fd(src_n);
             if let Some(rec) = st.inodes.get_mut(&src_n) {
                 let src_was_primary = rec
                     .primary_path
@@ -1539,6 +2164,30 @@ dst_path.clone(),
     }
 }
 
+fn pread_exact_or_eof(fd: &OwnedFd, offset: i64, size: u32) -> io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; size as usize];
+    let n = loop {
+        let rc = unsafe {
+            libc::pread64(
+                fd.as_raw_fd(),
+                buf.as_mut_ptr() as *mut libc::c_void,
+                size as libc::size_t,
+                offset,
+            )
+        };
+        if rc >= 0 {
+            break rc as usize;
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(e);
+    };
+    buf.truncate(n);
+    Ok(buf)
+}
+
 fn log_structural(st: &mut FuseState, event: &CaptureEvent) {
     if let Err(e) = st.emit_structural(event) {
         warn!(errno = e.raw_os_error(), "structural capture failed; retained for retry");
@@ -1599,13 +2248,44 @@ impl FuseAttr {
 // ----------------------------------------------------------------------
 
 impl Filesystem for FuseVfs {
+    fn init(
+        &mut self,
+        _req: &Request<'_>,
+        config: &mut KernelConfig,
+    ) -> Result<(), libc::c_int> {
+        // Negotiate high-performance FUSE capabilities supported by the kernel
+        // without enabling FUSE_WRITEBACK_CACHE (§4.2 forbids writeback cache
+        // to preserve exact writer-PID attribution and write boundaries).
+        let wanted = [
+            fuser::consts::FUSE_ASYNC_READ,
+            fuser::consts::FUSE_BIG_WRITES,
+            fuser::consts::FUSE_DO_READDIRPLUS,
+            fuser::consts::FUSE_READDIRPLUS_AUTO,
+            fuser::consts::FUSE_PARALLEL_DIROPS,
+            fuser::consts::FUSE_CACHE_SYMLINKS,
+            fuser::consts::FUSE_EXPLICIT_INVAL_DATA,
+        ];
+        for cap in wanted {
+            let _ = config.add_capabilities(cap);
+        }
+        let _ = config.set_max_background(64);
+        let _ = config.set_congestion_threshold(48);
+        Ok(())
+    }
+
     fn destroy(&mut self) {
-        debug!("fuse filesystem destroyed");
+        self.on_destroy();
     }
 
     fn lookup(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
         match FuseVfs::lookup(self, parent, name) {
             Ok((_, attr)) => reply.entry(&ENTRY_TTL, &attr.to_fuser(), 0),
+            Err(e) if errno_of(&e) == libc::ENOENT => {
+                // Negative dentry cache (ino=0): prevents repeated round-trips
+                // on `.gitignore`/`.rgignore`/header probes; invalidated by
+                // the kernel automatically on creates/renames in `parent`.
+                reply.entry(&NEG_ENTRY_TTL, &negative_file_attr(), 0);
+            }
             Err(e) => reply.error(errno_of(&e)),
         }
     }
@@ -1751,7 +2431,7 @@ impl Filesystem for FuseVfs {
 
     fn open(&mut self, req: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
         match FuseVfs::open(self, ino, flags, req.pid()) {
-            Ok(out) => reply.opened(out.fh, 0),
+            Ok(out) => reply.opened(out.fh, out.open_flags),
             Err(e) => reply.error(errno_of(&e)),
         }
     }
@@ -1825,7 +2505,10 @@ impl Filesystem for FuseVfs {
 
     fn opendir(&mut self, _req: &Request<'_>, ino: u64, _flags: i32, reply: ReplyOpen) {
         match FuseVfs::opendir(self, ino) {
-            Ok(out) => reply.opened(out.fh, 0),
+            Ok(out) => reply.opened(
+                out.fh,
+                fuser::consts::FOPEN_CACHE_DIR | fuser::consts::FOPEN_KEEP_CACHE,
+            ),
             Err(e) => reply.error(errno_of(&e)),
         }
     }
@@ -1852,17 +2535,61 @@ impl Filesystem for FuseVfs {
         offset: i64,
         mut reply: ReplyDirectoryPlus,
     ) {
-        match FuseVfs::readdirplus(self, fh, offset) {
-            Ok(entries) => {
-                for (e, attr) in entries {
-                    if reply.add(e.ino, e.offset, &e.name, &ENTRY_TTL, &attr.to_fuser(), 0) {
-                        break;
-                    }
-                }
-                reply.ok();
-            }
-            Err(e) => reply.error(errno_of(&e)),
+        if self.metrics_enabled {
+            self.metrics.readdirplus.fetch_add(1, Ordering::Relaxed);
         }
+        if let Err(e) = self.ensure_dir_snapshot(fh) {
+            reply.error(errno_of(&e));
+            return;
+        }
+        let (dir_fd, batch) = {
+            let st = state_lock(&self.state);
+            let Some(snap) = st.dir_snaps.get(&fh) else {
+                reply.error(libc::EINVAL);
+                return;
+            };
+            let (Some(dir_fd), Some(entries)) = (&snap.dir_fd, &snap.entries) else {
+                reply.error(libc::EINVAL);
+                return;
+            };
+            let start = offset.max(0) as usize;
+            let batch: Vec<(OsString, u64, NodeKind, i64)> = entries
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(READDIRPLUS_BATCH)
+                .map(|(idx, (name, ino, kind))| (name.clone(), *ino, *kind, (idx + 1) as i64))
+                .collect();
+            (dir_fd.clone(), batch)
+        };
+
+        let mut added_lookups: Vec<(u64, libc::stat)> = Vec::new();
+        for (name, ino, _kind, next_off) in batch {
+            if name == "." || name == ".." {
+                let mut attr = negative_file_attr();
+                attr.kind = fuser::FileType::Directory;
+                if reply.add(0, next_off, &name, &Duration::ZERO, &attr, 0) {
+                    break;
+                }
+                continue;
+            }
+            let stat = match Backing::stat_in_dir(&dir_fd, &name) {
+                Ok(s) => s,
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => continue,
+                Err(e) => {
+                    self.commit_readdirplus_lookups(&added_lookups);
+                    reply.error(errno_of(&e));
+                    return;
+                }
+            };
+            let attr = FuseAttr::from_stat(ino, &stat).to_fuser();
+            if reply.add(ino, next_off, &name, &ENTRY_TTL, &attr, 0) {
+                break;
+            }
+            added_lookups.push((ino, stat));
+        }
+        self.commit_readdirplus_lookups(&added_lookups);
+        reply.ok();
     }
 
     fn releasedir(&mut self, _req: &Request<'_>, ino: u64, fh: u64, _flags: i32, reply: ReplyEmpty) {
@@ -1955,6 +2682,26 @@ impl Filesystem for FuseVfs {
             Ok(out) => reply.created(&ENTRY_TTL, &out.attr.to_fuser(), 0, out.fh, 0),
             Err(e) => reply.error(errno_of(&e)),
         }
+    }
+}
+
+fn negative_file_attr() -> fuser::FileAttr {
+    fuser::FileAttr {
+        ino: 0,
+        size: 0,
+        blocks: 0,
+        atime: std::time::UNIX_EPOCH,
+        mtime: std::time::UNIX_EPOCH,
+        ctime: std::time::UNIX_EPOCH,
+        crtime: std::time::UNIX_EPOCH,
+        kind: fuser::FileType::RegularFile,
+        perm: 0,
+        nlink: 0,
+        uid: 0,
+        gid: 0,
+        rdev: 0,
+        blksize: 0,
+        flags: 0,
     }
 }
 

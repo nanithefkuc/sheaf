@@ -360,9 +360,11 @@ impl Executor {
                 });
             }
         }
+        let mut batch = self.blobs.batch();
         for (_, bytes) in new_blobs {
-            self.blobs.put(bytes)?;
+            batch.put(bytes)?;
         }
+        batch.finish()?;
         Ok(())
     }
 }

@@ -7,6 +7,7 @@
 //! decompresses and verifies the BLAKE3 hash.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -121,6 +122,20 @@ impl BlobStore {
         Ok(hash)
     }
 
+    /// Starts a batched blob write that amortizes file/directory fsyncs across
+    /// many blobs while preserving identical crash durability: every temp file
+    /// is synced before being renamed into place, and every touched shard
+    /// directory plus `blobs/` is synced before [`BlobBatch::finish`] returns.
+    pub fn batch(&self) -> BlobBatch<'_> {
+        BlobBatch {
+            store: self,
+            pending: Vec::new(),
+            queued_hashes: HashSet::new(),
+            created_shards: HashSet::new(),
+            touched_shards: HashSet::new(),
+        }
+    }
+
     /// Reads and hash-verifies a blob.
     pub fn get(&self, hash: &BlobHash) -> Result<Vec<u8>, BlobStoreError> {
         let path = self.path_for(hash);
@@ -154,6 +169,86 @@ impl BlobStore {
 
     pub fn exists(&self, hash: &BlobHash) -> bool {
         self.contains(hash).unwrap_or(false)
+    }
+}
+
+/// Chunk size for [`BlobBatch`] temp-file flushes so memory stays bounded on
+/// huge imports while letting the filesystem coalesce journal commits across
+/// hundreds of temp files per fsync wave.
+const BLOB_BATCH_FLUSH_THRESHOLD: usize = 512;
+
+/// Batched durable blob writer created by [`BlobStore::batch`].
+pub struct BlobBatch<'a> {
+    store: &'a BlobStore,
+    pending: Vec<(PathBuf, PathBuf, PathBuf)>, // (tmp, final_path, shard_dir)
+    queued_hashes: HashSet<BlobHash>,
+    created_shards: HashSet<PathBuf>,
+    touched_shards: HashSet<PathBuf>,
+}
+
+impl<'a> BlobBatch<'a> {
+    /// Queues `bytes` for durable storage and returns its BLAKE3 hash.
+    /// Returns immediately if the blob already exists on disk or in this batch.
+    pub fn put(&mut self, bytes: &[u8]) -> Result<BlobHash, BlobStoreError> {
+        let hash = hash_bytes(bytes);
+        if self.queued_hashes.contains(&hash) {
+            return Ok(hash);
+        }
+        let path = self.store.path_for(&hash);
+        if self.store.fs.exists(&path) {
+            self.queued_hashes.insert(hash);
+            return Ok(hash);
+        }
+        let dir = path
+            .parent()
+            .expect("blob path always has a shard directory")
+            .to_path_buf();
+        if self.created_shards.insert(dir.clone()) {
+            self.store.fs.create_dir_all(&dir)?;
+        }
+        let compressed = zstd::bulk::compress(bytes, self.store.zstd_level)
+            .map_err(|err| BlobStoreError::Compression(err.to_string()))?;
+        let hex = hash_hex(&hash);
+        let nonce = self.store.nonce.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".tmp-{hex}-{nonce}"));
+        self.store.fs.write(&tmp, &compressed)?;
+        self.queued_hashes.insert(hash);
+        self.pending.push((tmp, path, dir));
+        if self.pending.len() >= BLOB_BATCH_FLUSH_THRESHOLD {
+            self.flush_pending()?;
+        }
+        Ok(hash)
+    }
+
+    fn flush_pending(&mut self) -> Result<(), BlobStoreError> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        // 1. Sync every temp file before any rename so a crash never exposes a
+        //    zero-length or partially written content-addressed blob. Writing
+        //    all temp files first lets the kernel coalesce dirty journal pages.
+        for (tmp, _, _) in &self.pending {
+            self.store.fs.sync_file(tmp)?;
+        }
+        // 2. Atomically publish each synced temp file into its shard dir.
+        for (tmp, path, dir) in self.pending.drain(..) {
+            self.store.fs.rename(&tmp, &path)?;
+            self.touched_shards.insert(dir);
+        }
+        Ok(())
+    }
+
+    /// Syncs any remaining temp files, renames them into place, and syncs
+    /// every touched shard directory plus `blobs/` once.
+    pub fn finish(mut self) -> Result<(), BlobStoreError> {
+        self.flush_pending()?;
+        if !self.touched_shards.is_empty() {
+            for dir in &self.touched_shards {
+                self.store.fs.sync_dir(dir)?;
+            }
+            self.store.fs.sync_dir(&self.store.root)?;
+        }
+        Ok(())
     }
 }
 

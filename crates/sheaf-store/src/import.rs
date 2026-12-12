@@ -76,6 +76,8 @@ impl Store {
         // consecutively, so every Sheet/DirOp id is its batch position.
         let mut next = self.next_lsn() + 1;
 
+        let blobs = self.blobs().clone();
+        let mut blob_batch = blobs.batch();
         for entry in entries {
             let entry = entry?;
             if entry.is_dir {
@@ -99,7 +101,7 @@ impl Store {
             // A file or symlink: classify the real bytes into the Whole base
             // Sheet, persist the blob durably, then drop the image.
             let kind = classify(&entry.path, &entry.bytes, entry.is_symlink, &rules);
-            let blob = self.blobs().put(&entry.bytes)?;
+            let blob = blob_batch.put(&entry.bytes)?;
             let size = u64::try_from(entry.bytes.len()).map_err(|_| {
                 StoreError::Io(std::io::Error::other("imported file exceeds u64 size"))
             })?;
@@ -159,6 +161,7 @@ impl Store {
                 on,
             });
         }
+        blob_batch.finish()?;
 
         let plan = TxnPlan {
             id: self.next_lsn(),

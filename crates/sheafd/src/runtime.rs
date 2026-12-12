@@ -26,7 +26,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
 use sheaf_capture::{
@@ -72,10 +72,182 @@ const FUSE_IDLE: Duration = Duration::from_millis(5);
 /// reporting it honestly as pending and letting the loop finish it.
 const UNMOUNT_GRACE: Duration = Duration::from_secs(2);
 
+/// [`Fs`] wrapper that routes `.sheaf/` store I/O (WAL, blobs, highwater,
+/// derived caches, generation switches) through the retained pre-mount backing
+/// dirfd (`/proc/<pid>/fd/<dirfd>/.sheaf/...`) whenever FUSE is mounted,
+/// avoiding recursive FUSE round-trips for store writes while keeping
+/// `.sheaf/staging` and worktree materialization on the visible mount so
+/// atomic `rename_exchange` never crosses devices (`EXDEV`) and §4.7 kernel
+/// cache invalidations apply cleanly.
+#[derive(Debug)]
+struct MountBypassFs {
+    sheaf_dir: PathBuf,
+    /// Active `/proc/<pid>/fd/<backing_fd>/.sheaf` alias while mounted, or
+    /// `None` in watcher mode.
+    alias_sheaf: RwLock<Option<PathBuf>>,
+}
+
+impl MountBypassFs {
+    fn new(root: &Path) -> Self {
+        Self {
+            sheaf_dir: root.join(".sheaf"),
+            alias_sheaf: RwLock::new(None),
+        }
+    }
+
+    fn set_backing_fd(&self, fd: &BackingFd) {
+        let alias = PathBuf::from(format!(
+            "/proc/{}/fd/{}/.sheaf",
+            std::process::id(),
+            fd.as_fd().as_raw_fd()
+        ));
+        *self.alias_sheaf.write().unwrap_or_else(|e| e.into_inner()) = Some(alias);
+    }
+
+    fn clear(&self) {
+        *self.alias_sheaf.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn is_bypass_rel(rel: &Path) -> bool {
+        // `.sheaf/staging` participates in atomic rename/exchange with
+        // worktree paths on the FUSE mount and must stay on the same vfsmount.
+        match rel.components().next() {
+            Some(std::path::Component::Normal(first)) => first != "staging",
+            _ => true,
+        }
+    }
+
+    fn map_path<'a>(&self, path: &'a Path) -> std::borrow::Cow<'a, Path> {
+        let guard = self.alias_sheaf.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(alias) = guard.as_ref() {
+            if let Ok(rel) = path.strip_prefix(&self.sheaf_dir) {
+                if Self::is_bypass_rel(rel) {
+                    return std::borrow::Cow::Owned(if rel.as_os_str().is_empty() {
+                        alias.clone()
+                    } else {
+                        alias.join(rel)
+                    });
+                }
+            }
+        }
+        std::borrow::Cow::Borrowed(path)
+    }
+
+    fn map_pair<'a>(
+        &self,
+        from: &'a Path,
+        to: &'a Path,
+    ) -> (std::borrow::Cow<'a, Path>, std::borrow::Cow<'a, Path>) {
+        let guard = self.alias_sheaf.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(alias) = guard.as_ref() {
+            if let (Ok(r_from), Ok(r_to)) = (
+                from.strip_prefix(&self.sheaf_dir),
+                to.strip_prefix(&self.sheaf_dir),
+            ) {
+                if Self::is_bypass_rel(r_from) && Self::is_bypass_rel(r_to) {
+                    let mf = if r_from.as_os_str().is_empty() {
+                        alias.clone()
+                    } else {
+                        alias.join(r_from)
+                    };
+                    let mt = if r_to.as_os_str().is_empty() {
+                        alias.clone()
+                    } else {
+                        alias.join(r_to)
+                    };
+                    return (std::borrow::Cow::Owned(mf), std::borrow::Cow::Owned(mt));
+                }
+            }
+        }
+        (
+            std::borrow::Cow::Borrowed(from),
+            std::borrow::Cow::Borrowed(to),
+        )
+    }
+}
+
+impl sheaf_store::fs::Fs for MountBypassFs {
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        RealFs.create_dir_all(&self.map_path(path))
+    }
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
+        RealFs.create_dir(&self.map_path(path))
+    }
+    fn symlink(&self, target: &Path, path: &Path) -> io::Result<()> {
+        RealFs.symlink(target, &self.map_path(path))
+    }
+    fn read_link(&self, path: &Path) -> io::Result<PathBuf> {
+        RealFs.read_link(&self.map_path(path))
+    }
+    fn set_mode(&self, path: &Path, mode: u32) -> io::Result<()> {
+        RealFs.set_mode(&self.map_path(path), mode)
+    }
+    fn write(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+        RealFs.write(&self.map_path(path), data)
+    }
+    fn append(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+        RealFs.append(&self.map_path(path), data)
+    }
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        RealFs.read(&self.map_path(path))
+    }
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        let (f, t) = self.map_pair(from, to);
+        RealFs.rename(&f, &t)
+    }
+    fn rename_exchange(&self, from: &Path, to: &Path) -> io::Result<()> {
+        let (f, t) = self.map_pair(from, to);
+        RealFs.rename_exchange(&f, &t)
+    }
+    fn rename_noreplace(&self, from: &Path, to: &Path) -> io::Result<()> {
+        let (f, t) = self.map_pair(from, to);
+        RealFs.rename_noreplace(&f, &t)
+    }
+    fn pwrite(&self, path: &Path, offset: u64, data: &[u8]) -> io::Result<()> {
+        RealFs.pwrite(&self.map_path(path), offset, data)
+    }
+    fn write_new(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+        RealFs.write_new(&self.map_path(path), data)
+    }
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        RealFs.remove_file(&self.map_path(path))
+    }
+    fn remove_dir(&self, path: &Path) -> io::Result<()> {
+        RealFs.remove_dir(&self.map_path(path))
+    }
+    fn truncate(&self, path: &Path, len: u64) -> io::Result<()> {
+        RealFs.truncate(&self.map_path(path), len)
+    }
+    fn sync_file(&self, path: &Path) -> io::Result<()> {
+        RealFs.sync_file(&self.map_path(path))
+    }
+    fn sync_dir(&self, path: &Path) -> io::Result<()> {
+        RealFs.sync_dir(&self.map_path(path))
+    }
+    fn read_dir(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
+        let mapped = self.map_path(path);
+        let entries = RealFs.read_dir(&mapped)?;
+        if mapped.as_ref() == path {
+            return Ok(entries);
+        }
+        Ok(entries
+            .into_iter()
+            .map(|e| match e.strip_prefix(mapped.as_ref()) {
+                Ok(rel) => path.join(rel),
+                Err(_) => e,
+            })
+            .collect())
+    }
+    fn metadata(&self, path: &Path) -> io::Result<sheaf_store::fs::FsMetadata> {
+        RealFs.metadata(&self.map_path(path))
+    }
+}
+
 /// The running daemon: store, backend, control server, retention queue, and
 /// the held lock.
 pub struct Runtime {
     root: PathBuf,
+    store_fs: Arc<MountBypassFs>,
     store: Store,
     backend: Backend,
     stats: RuntimeStats,
@@ -211,7 +383,8 @@ impl Runtime {
         let marker = watchdog::fuse_marker_path(&root);
         let _ = std::fs::remove_file(&marker);
 
-        let mut store = Store::open(Arc::new(RealFs), root.clone())
+        let store_fs = Arc::new(MountBypassFs::new(&root));
+        let mut store = Store::open(store_fs.clone(), root.clone())
             .map_err(|err| DaemonError::Store(err.to_string()))?;
         // User config loads before backend construction; a malformed config
         // is an explicit error (never silently defaulted).
@@ -242,6 +415,7 @@ impl Runtime {
         let server = ControlServer::bind(&root)?;
         let mut runtime = Runtime {
             root,
+            store_fs,
             store,
             backend: Backend::Watcher(watcher),
             stats: RuntimeStats::default(),
@@ -375,6 +549,9 @@ impl Runtime {
                 stop_owned_watchdog(child);
             }
         }
+        // Clear `.sheaf/` backing-fd bypass BEFORE dropping the old FuseState
+        // (and its BackingFd) so subsequent Store I/O uses direct `root`.
+        self.store_fs.clear();
         // §4.4: drive grouping to completion at shutdown (confirmed windows
         // persist; dissolved ones leave ordinary per-save Sheets).
         self.flush_opgroups(true);
@@ -537,6 +714,9 @@ impl Runtime {
                 stop_owned_watchdog(child);
             }
         }
+        // Clear `.sheaf/` backing-fd bypass BEFORE dropping the old FuseState
+        // (and its BackingFd) so subsequent Store I/O uses direct `root`.
+        self.store_fs.clear();
         // User config loads here too (post-unmount restore): tuning is
         // never silently defaulted; malformed config is an explicit error.
         let options = CaptureOptions::from_config(&self.root.join(".sheaf").join("config.toml"))
@@ -688,6 +868,7 @@ impl Runtime {
     pub(crate) fn mount_fuse(&mut self, force: bool) -> Result<u32, DaemonError> {
         let state = mount_fuse_state(&self.root, force)?;
         let watchdog_pid = state.watchdog.as_ref().map_or(0, |child| child.id());
+        self.store_fs.set_backing_fd(&state.backing_fd);
         self.backend = Backend::Fuse(state);
         // §4.6: the mount starts from the committed state: seed projection
         // tracking with exact typed fingerprints (fail closed on failure).
@@ -737,7 +918,7 @@ impl Runtime {
     /// Rebinds the daemon's open [`Store`] after a generation switch (e.g.
     /// `sheaf purge`, §8.3) and discards old-generation derived caches.
     pub(crate) fn rebind_store(&mut self) -> Result<(), DaemonError> {
-        let reopened = Store::open(Arc::new(RealFs), self.root.clone())
+        let reopened = Store::open(self.store_fs.clone(), self.root.clone())
             .map_err(|err| DaemonError::Store(format!("rebind store after generation switch: {err}")))?;
         let gen_id = reopened.generation().id;
         self.store = reopened;
