@@ -255,6 +255,19 @@ impl Store {
         }
         let records = replay_base(&fs, &wal_dir, &wal_records, generation.suffix_start_lsn)?;
 
+        // Clean up empty OWNER-only staging directories left behind by
+        // already-committed transactions (e.g. crash between TxnCommit and
+        // post-commit cleanup, or upgrades from earlier builds). Any directory
+        // still holding parked slot entries or a foreign OWNER is retained.
+        cleanup_committed_staging(
+            &staging,
+            store_id,
+            generation.id,
+            &blobs,
+            &worktree,
+            &records,
+        );
+
         // Replay into a fresh timeline and the durable observation log.
         let mut timeline = Timeline::new();
         let mut observations = ObservationLog::default();
@@ -1594,6 +1607,39 @@ fn preserve_orphan_staging(
         }
     }
     Ok(())
+}
+
+/// Removes empty `OWNER`-only staging directories belonging to transactions
+/// that have already committed. Non-empty directories (parked drift entries)
+/// and directories owned by a different store are retained intact (§3.9).
+fn cleanup_committed_staging(
+    staging: &Staging,
+    store_id: u64,
+    generation: u64,
+    blobs: &BlobStore,
+    worktree: &Worktree,
+    records: &[crate::wal::WalRecord],
+) {
+    let mut committed: BTreeSet<TxnId> = BTreeSet::new();
+    for entry in records {
+        if let Record::TxnCommit { txn, .. } = &entry.record {
+            committed.insert(*txn);
+        }
+    }
+    let Ok(artifacts) = staging.inventory() else {
+        return;
+    };
+    for artifact in artifacts {
+        if !committed.contains(&artifact.txn) {
+            continue;
+        }
+        let owner = crate::staging::StagingOwner {
+            store_id,
+            generation,
+            txn: artifact.txn,
+        };
+        let _ = staging.cleanup(&owner, blobs, worktree, &|_, _| false);
+    }
 }
 
 /// Loads the persistent store identity, generating it on first open.

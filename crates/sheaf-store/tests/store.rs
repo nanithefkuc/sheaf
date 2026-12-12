@@ -157,3 +157,93 @@ fn store_paths_are_relative_to_the_root() {
     let sheaf: PathBuf = sheaf.canonicalize().unwrap();
     assert!(sheaf.ends_with(".sheaf"));
 }
+
+#[test]
+fn committed_txns_leave_no_staging_dirs_and_reopen_cleans_empty_leftovers() {
+    use std::sync::Arc;
+    use sheaf_core::dirop::RelPath;
+    use sheaf_core::timeline::Target;
+    use sheaf_store::fs::RealFs;
+    use sheaf_store::staging::{Staging, StagingOwner, STAGING_PREFIX};
+    use sheaf_store::store::Store;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("a.txt"), b"v1\n").unwrap();
+
+    let mut store = Store::init(Arc::new(RealFs), root).unwrap();
+    let actor = store.intern_actor("human/test").unwrap();
+
+    // Capture v1 -> v2 (metadata-only capture txns must never leave .sheaf-txn-*).
+    let ctx = store.plan_ctx().with_timestamp(100);
+    let p1 = store
+        .timeline()
+        .plan_capture(0, &RelPath::new("a.txt").unwrap(), b"v1\n", false, 0o644, actor, None, None, &ctx)
+        .unwrap();
+    let r1 = store.commit(p1).unwrap();
+
+    std::fs::write(root.join("a.txt"), b"v2\n").unwrap();
+    let ctx2 = store.plan_ctx().with_timestamp(200);
+    let p2 = store
+        .timeline()
+        .plan_capture(0, &RelPath::new("a.txt").unwrap(), b"v2\n", false, 0o644, actor, None, None, &ctx2)
+        .unwrap();
+    let r2 = store.commit(p2).unwrap();
+
+    // Undo v2 -> v1 (materializing txn must reserve and then clean up .sheaf-txn-*).
+    let sheet_v2 = store
+        .timeline()
+        .file_ids()
+        .find_map(|fid| store.timeline().mask(0, fid).ok().and_then(|m| m.max()))
+        .unwrap();
+    let ctx3 = store.plan_ctx().with_timestamp(300);
+    let p3 = store.timeline().plan_undo(0, &Target::Sheets(vec![sheet_v2]), &ctx3).unwrap();
+    let _r3 = store.commit(p3).unwrap();
+
+    let staging_dirs = |dir: &std::path::Path| -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| {
+                let name = e.ok()?.file_name().to_string_lossy().into_owned();
+                name.starts_with(STAGING_PREFIX).then_some(name)
+            })
+            .collect()
+    };
+    assert!(
+        staging_dirs(root).is_empty(),
+        "expected no .sheaf-txn-* dirs after capture + undo, found: {:?}",
+        staging_dirs(root)
+    );
+
+    // Simulate two committed leftovers on disk:
+    // - r1.txn: empty OWNER-only leftover (e.g. crash before cleanup) -> cleaned on reopen.
+    // - r2.txn: has a parked recovery slot entry -> must be retained on reopen.
+    let store_id: u64 = std::fs::read_to_string(root.join(".sheaf/STORE_ID"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let staging = Staging::new(Arc::new(RealFs), root);
+    staging
+        .reserve(&StagingOwner {
+            store_id,
+            generation: 1,
+            txn: r1.txn,
+        })
+        .unwrap();
+    staging
+        .reserve(&StagingOwner {
+            store_id,
+            generation: 1,
+            txn: r2.txn,
+        })
+        .unwrap();
+    std::fs::write(staging.slot_path(r2.txn, 0), b"parked user bytes").unwrap();
+
+    drop(store);
+    let _reopened = Store::open(Arc::new(RealFs), root).unwrap();
+
+    let remaining = staging_dirs(root);
+    assert_eq!(remaining, vec![format!("{STAGING_PREFIX}{}", r2.txn)]);
+    assert!(staging.slot_path(r2.txn, 0).exists());
+}

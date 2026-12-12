@@ -158,14 +158,15 @@ pub fn recover(
         // carry the older generation), and any other OWNER problem is an
         // explicit error, never a silent re-reservation over an occupied
         // directory.
-        let owner = StagingOwner {
-            store_id,
-            generation,
-            txn,
-        };
-        staging.resume_or_reserve(&owner)?;
+        let needs_staging = !plan.writes.is_empty() || !plan.dirs.is_empty();
         let mut report = StepReport::default();
-        {
+        if needs_staging {
+            let owner = StagingOwner {
+                store_id,
+                generation,
+                txn,
+            };
+            staging.resume_or_reserve(&owner)?;
             let mut materializer = Materializer::new(
                 &**fs,
                 blobs,

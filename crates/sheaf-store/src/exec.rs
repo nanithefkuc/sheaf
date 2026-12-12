@@ -238,13 +238,18 @@ impl Executor {
         }
         // The write cap is enforced by `append_batch` before any byte is
         // written, so an oversized intent is refused before it is published.
-        // Reserve the private staging directory exclusively (§3.9 step 2).
+        // Reserve the private staging directory exclusively (§3.9 step 2) only
+        // when the plan actually materializes worktree changes; metadata-only
+        // plans (captures, imports) never touch staging slots.
+        let needs_staging = !plan.writes.is_empty() || !plan.dirs.is_empty();
         let owner = StagingOwner {
             store_id: self.store_id,
             generation: self.generation,
             txn: plan.id,
         };
-        self.staging.reserve(&owner)?;
+        if needs_staging {
+            self.staging.reserve(&owner)?;
+        }
 
         // Append and publish the intent batch: TxnBegin + the new records.
         let mut batch = Vec::with_capacity(records.len() + 1);
@@ -258,7 +263,11 @@ impl Executor {
         }
 
         // Materialize every step through its staging slot.
-        let report = self.materialize_plan(plan, observations)?;
+        let report = if needs_staging {
+            self.materialize_plan(plan, observations)?
+        } else {
+            StepReport::default()
+        };
         let drift_paths: Vec<RelPath> = report.drift.iter().map(|drift| drift.path.clone()).collect();
 
         // Append and publish the commit.
@@ -267,6 +276,15 @@ impl Executor {
             drift: drift_paths,
         }])?;
         self.wal.sync()?;
+
+        // Post-commit cleanup (§3.9): remove the staging directory once empty.
+        // Any parked drift entry still in a slot is retained untouched so
+        // `sheaf recover --txn` can still export it.
+        if needs_staging {
+            let _ = self
+                .staging
+                .cleanup(&owner, &self.blobs, &self.worktree, &|_, _| false);
+        }
 
         Ok(ExecReport {
             txn: plan.id,
