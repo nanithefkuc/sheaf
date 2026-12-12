@@ -37,16 +37,20 @@ PREFIX=target/sheaf-v2
 "$PREFIX/bin/current/sheaf"  --root /path/to/repo status --json
 ```
 
-CLI subcommands: `init status log diff chapter undo redo rewind recover doctor
-up down`, plus `--json`. The control socket is `.sheaf/run/control-v2.sock`
-(newline-delimited JSON, protocol version 2, strict version check, no v1/v2
-fallback). It is a symlink to the listening socket in the private per-user
-runtime directory (`$XDG_RUNTIME_DIR/sheaf/`), so it stays reachable while a
-FUSE mount covers the repository. `sheaf daemon start` logs to
+CLI subcommands: `init status log diff grep chapter undo redo rewind compact gc
+branch view verify commit purge recover doctor up down daemon`, plus `--json`
+and `--dry-run` on mutations. `sheaf-mcp` serves read-only tools by default and
+unlocks mutating tools (enforcing `[agents].may_undo_actors` on the final plan)
+when `SHEAF_MCP_ALLOW_WRITE=1` is set. The control socket is
+`.sheaf/run/control-v2.sock` (newline-delimited JSON, protocol version 2, strict
+version check, no v1/v2 fallback). It is a symlink to the listening socket in
+the private per-user runtime directory (`$XDG_RUNTIME_DIR/sheaf/`), so it stays
+reachable while a FUSE mount covers the repository. `sheaf daemon start` logs to
 `.sheaf/run/sheafd.log`.
 
-`status`, `log`, `diff`, `doctor`, and `recover` also work offline without
-starting a daemon. Rewind retains the abandoned state as `tip-<lsn>`.
+`status`, `log`, `diff`, `grep`, `branch list`, `doctor`, and `recover` also
+work offline without starting a daemon (`doctor --repair` runs offline under the
+store lock). Rewind retains the abandoned state as `tip-<lsn>`.
 
 ## Running the daemon
 

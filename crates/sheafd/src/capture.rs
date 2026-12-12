@@ -132,6 +132,9 @@ pub struct RuntimeStats {
     /// commits are refused until an operator intervenes; reads keep serving
     /// under the lock.
     pub commit_uncertain: bool,
+    /// Recent secret-scan warnings recorded at capture time when
+    /// `[secrets].scan = true` (§8.2). Never stores secret text.
+    pub secret_warnings: Vec<crate::privacy::SecretWarning>,
 }
 
 /// A frozen observed image of a rename destination, read before planning.
@@ -814,6 +817,61 @@ fn handle_rename(
 /// translating provenance through the §4.6 total table (see module docs).
 /// Successful non-empty per-session commits are recorded into the §4.4
 /// runtime grouping drive.
+fn apply_persistent_redaction<'a>(
+    store: &Store,
+    bytes: &'a [u8],
+    is_symlink: bool,
+) -> std::borrow::Cow<'a, [u8]> {
+    if is_symlink || !store.gen_dir().join("rules").exists() {
+        return std::borrow::Cow::Borrowed(bytes);
+    }
+    let rules = sheaf_store::purge::RedactionRuleSet::load(store.gen_dir());
+    if rules.rules.is_empty() {
+        return std::borrow::Cow::Borrowed(bytes);
+    }
+    let mut owned = bytes.to_vec();
+    if rules.apply(&mut owned) > 0 {
+        std::borrow::Cow::Owned(owned)
+    } else {
+        std::borrow::Cow::Borrowed(bytes)
+    }
+}
+
+fn scan_captured_secrets(
+    store: &Store,
+    stats: &mut RuntimeStats,
+    rel: &RelPath,
+    bytes: &[u8],
+    is_symlink: bool,
+    sheet_ids: &[u64],
+) {
+    if is_symlink || !store.config().secrets.scan || sheet_ids.is_empty() {
+        return;
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return;
+    };
+    let sheet_id = *sheet_ids.last().unwrap();
+    for (rule, line) in crate::privacy::scan_text_for_secrets(text) {
+        tracing::warn!(
+            path = rel.as_str(),
+            sheet = sheet_id,
+            rule = %rule,
+            line,
+            "secret detected at capture time; run `sheaf purge` to redact"
+        );
+        if stats.secret_warnings.len() >= 100 {
+            stats.secret_warnings.remove(0);
+        }
+        stats.secret_warnings.push(crate::privacy::SecretWarning {
+            path: rel.as_str().to_owned(),
+            sheet_id,
+            rule,
+            line,
+        });
+    }
+}
+
 fn capture_file(
     store: &mut Store,
     stats: &mut RuntimeStats,
@@ -824,6 +882,7 @@ fn capture_file(
     meta: &CaptureMeta,
     opgroups: Option<&mut OpGroupDrive>,
 ) -> Result<(), CaptureFailure> {
+    let effective = apply_persistent_redaction(store, bytes, is_symlink);
     let actor = actor_id(store, meta)?;
     let session = meta.session.clone().map(SessionKey);
     let read = read_base_for(stats, meta);
@@ -833,7 +892,7 @@ fn capture_file(
         .plan_capture_with_read(
             0,
             rel,
-            bytes,
+            effective.as_ref(),
             is_symlink,
             mode,
             actor,
@@ -843,9 +902,10 @@ fn capture_file(
         )
         .map_err(plan_err)?;
     stamp_op_group(&mut planned, meta.op_group);
-    stats.bytes_captured += bytes.len() as u64;
+    stats.bytes_captured += effective.len() as u64;
     let sheet_ids: Vec<u64> = planned.sheets.iter().map(|sheet| sheet.id).collect();
     commit_planned(store, stats, planned)?;
+    scan_captured_secrets(store, stats, rel, effective.as_ref(), is_symlink, &sheet_ids);
     record_opgroup_capture(opgroups, meta, Path::new(rel.as_str()), &sheet_ids);
     Ok(())
 }
@@ -866,6 +926,7 @@ fn capture_file_reusing(
     opgroups: Option<&mut OpGroupDrive>,
     file: FileId,
 ) -> Result<(), CaptureFailure> {
+    let effective = apply_persistent_redaction(store, bytes, is_symlink);
     let actor = actor_id(store, meta)?;
     let session = meta.session.clone().map(SessionKey);
     let read = read_base_for(stats, meta);
@@ -876,7 +937,7 @@ fn capture_file_reusing(
             0,
             rel,
             file,
-            bytes,
+            effective.as_ref(),
             is_symlink,
             mode,
             actor,
@@ -886,9 +947,10 @@ fn capture_file_reusing(
         )
         .map_err(plan_err)?;
     stamp_op_group(&mut planned, meta.op_group);
-    stats.bytes_captured += bytes.len() as u64;
+    stats.bytes_captured += effective.len() as u64;
     let sheet_ids: Vec<u64> = planned.sheets.iter().map(|sheet| sheet.id).collect();
     commit_planned(store, stats, planned)?;
+    scan_captured_secrets(store, stats, rel, effective.as_ref(), is_symlink, &sheet_ids);
     record_opgroup_capture(opgroups, meta, Path::new(rel.as_str()), &sheet_ids);
     Ok(())
 }

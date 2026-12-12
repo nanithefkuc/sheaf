@@ -1227,5 +1227,87 @@ fn slice_d_git_interop_state_machine_commit_frames_and_sheaf_commit() {
     assert!(run_sheaf(&[&root_arg, "daemon", "stop"]).status.success());
 }
 
+#[test]
+fn slice_e_secret_scanning_and_purge_with_generation_switch_and_persistent_rules() {
+    let repo = tmp_repo(&[("config.txt", "safe_value=1\n")]);
+    init_repo(repo.path());
+    std::fs::write(repo.path().join(".sheaf/config.toml"), "[secrets]\nscan = true\n").unwrap();
+    let root_arg = repo_arg(repo.path());
+    assert!(run_sheaf(&[&root_arg, "daemon", "start"]).status.success());
+
+    // Capture a file containing an AWS key; verify secret scanning warns without leaking the key.
+    let secret = "AKIAIOSFODNN7EXAMPLE";
+    std::fs::write(
+        repo.path().join("config.txt"),
+        format!("safe_value=1\nAWS_ACCESS_KEY_ID={secret}\n"),
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+
+    let st = run_sheaf(&[&root_arg, "--json", "status"]);
+    assert!(st.status.success());
+    let st_raw = stdout_str(&st);
+    assert!(!st_raw.contains(secret), "status must never leak secret bytes: {st_raw}");
+    let st_val: Value = serde_json::from_str(&st_raw).unwrap();
+    let warnings = st_val["secret_warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| w["rule"] == "aws_access_key"),
+        "expected aws_access_key warning: {st_val}"
+    );
+
+    // Regex purge without `--live` must be refused when live file still matches (§8.3).
+    let bad_re = run_sheaf(&[&root_arg, "--json", "purge", "--regex", "AKIA[0-9A-Z]{16}"]);
+    assert!(!bad_re.status.success(), "regex purge without --live must fail");
+
+    // Dry-run purge reports matches without switching generations.
+    let dry = run_sheaf(&[&root_arg, "--json", "purge", secret, "--live", "--dry-run"]);
+    assert!(dry.status.success(), "purge dry-run failed: {}", stderr_str(&dry));
+    let dry_val: Value = serde_json::from_str(&stdout_str(&dry)).unwrap();
+    assert_eq!(dry_val["dry_run"], json!(true));
+    assert!(dry_val["redacted_sheets"].as_u64().unwrap() >= 1);
+
+    // Real purge with `--live` switches generations, redacts live file + history, deletes old gen.
+    let purged = run_sheaf(&[&root_arg, "--json", "purge", secret, "--live"]);
+    assert!(purged.status.success(), "purge failed: {}", stderr_str(&purged));
+    let p_val: Value = serde_json::from_str(&stdout_str(&purged)).unwrap();
+    assert_eq!(p_val["old_generation_deleted"], json!(true));
+    assert!(p_val["new_generation"].as_u64().unwrap() > p_val["old_generation"].as_u64().unwrap());
+    let live_text = std::fs::read_to_string(repo.path().join("config.txt")).unwrap();
+    assert!(!live_text.contains(secret), "live file still contains secret: {live_text}");
+    assert!(live_text.contains("XXXXXXXXXXXXXXXXXXXX"), "same-length redaction missing: {live_text}");
+
+    // Time-travel grep across history must find 0 occurrences of the purged secret!
+    let gr = run_sheaf(&[&root_arg, "--json", "grep", "--history", secret]);
+    assert!(gr.status.success(), "grep after purge failed: {}", stderr_str(&gr));
+    let gr_val: Value = serde_json::from_str(&stdout_str(&gr)).unwrap();
+    assert_eq!(gr_val["count"], json!(0), "purged secret still found in grep: {gr_val}");
+
+    // Doctor must report clean on the new generation.
+    let doc = run_sheaf(&[&root_arg, "--json", "doctor"]);
+    assert!(doc.status.success());
+    let doc_val: Value = serde_json::from_str(&stdout_str(&doc)).unwrap();
+    assert_eq!(doc_val["clean"], json!(true), "doctor not clean after purge: {doc_val}");
+
+    // Now test persistent secret-free redaction rule (purge WITHOUT --live):
+    let secret2 = "SUPER_SECRET_TOKEN_98765";
+    std::fs::write(repo.path().join("config.txt"), format!("k={secret2}\n")).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let p2 = run_sheaf(&[&root_arg, "--json", "purge", secret2]);
+    assert!(p2.status.success(), "purge with rule failed: {}", stderr_str(&p2));
+    let p2_val: Value = serde_json::from_str(&stdout_str(&p2)).unwrap();
+    assert_eq!(p2_val["registered_rule"], json!(true));
+
+    // Re-save the file containing secret2; persistent rule must redact it before storage!
+    std::fs::write(repo.path().join("config.txt"), format!("k={secret2}\nextra=2\n")).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let gr2 = run_sheaf(&[&root_arg, "--json", "grep", "--history", secret2]);
+    assert!(gr2.status.success());
+    let gr2_val: Value = serde_json::from_str(&stdout_str(&gr2)).unwrap();
+    assert_eq!(gr2_val["count"], json!(0), "persistent rule failed to redact re-capture: {gr2_val}");
+
+    assert!(run_sheaf(&[&root_arg, "daemon", "stop"]).status.success());
+}
+
+
 
 

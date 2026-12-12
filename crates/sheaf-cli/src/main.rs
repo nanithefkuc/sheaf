@@ -455,6 +455,42 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             let result = client(cli.root.as_deref())?.call("commit", Value::Object(params))?;
             report::print_result("commit", &result, cli.json)
         }
+        Command::Purge {
+            pattern,
+            sheet,
+            regex,
+            live,
+            dry_run,
+            delete_undecodable_quarantine,
+        } => {
+            if pattern.is_none() && sheet.is_none() {
+                return Err(CliError::new(
+                    "usage",
+                    "purge requires a <PATTERN> or `--sheet <ID>`",
+                ));
+            }
+            let mut params = serde_json::Map::new();
+            if let Some(p) = pattern {
+                params.insert("pattern".to_owned(), json!(p));
+            }
+            if let Some(s) = sheet {
+                params.insert("sheet".to_owned(), json!(s));
+            }
+            if *regex {
+                params.insert("regex".to_owned(), json!(true));
+            }
+            if *live {
+                params.insert("live".to_owned(), json!(true));
+            }
+            if *dry_run {
+                params.insert("dry_run".to_owned(), json!(true));
+            }
+            if *delete_undecodable_quarantine {
+                params.insert("delete_undecodable_quarantine".to_owned(), json!(true));
+            }
+            let result = client(cli.root.as_deref())?.call("purge", Value::Object(params))?;
+            report::print_result("purge", &result, cli.json)
+        }
         Command::Up { force } => {
             let mut params = serde_json::Map::new();
             if *force {

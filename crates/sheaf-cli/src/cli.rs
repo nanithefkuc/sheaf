@@ -351,6 +351,32 @@ pub enum Command {
         git_args: Vec<String>,
     },
 
+    /// Redact recorded bytes across all generations, blobs, ring, and optionally live files (§8.3).
+    Purge {
+        /// Pattern (literal by default, or regex with `--regex`) to redact.
+        pattern: Option<String>,
+
+        /// Redact the entire payload of this SheetId.
+        #[arg(long, value_name = "ID")]
+        sheet: Option<u64>,
+
+        /// Interpret pattern as a regular expression (requires `--live` if live files match).
+        #[arg(long)]
+        regex: bool,
+
+        /// Also redact matching bytes in live worktree files.
+        #[arg(long)]
+        live: bool,
+
+        /// Preview what would be redacted without switching generations.
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+
+        /// Explicitly authorize deleting undecodable quarantined WAL tails.
+        #[arg(long = "delete-undecodable-quarantine")]
+        delete_undecodable_quarantine: bool,
+    },
+
     /// Mount the FUSE view (tier F). Opt-in; requires the daemon.
     Up {
         /// Authorize cascade replacement of untracked occupants only;

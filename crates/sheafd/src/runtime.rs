@@ -734,6 +734,18 @@ impl Runtime {
         &mut self.store
     }
 
+    /// Rebinds the daemon's open [`Store`] after a generation switch (e.g.
+    /// `sheaf purge`, §8.3) and discards old-generation derived caches.
+    pub(crate) fn rebind_store(&mut self) -> Result<(), DaemonError> {
+        let reopened = Store::open(Arc::new(RealFs), self.root.clone())
+            .map_err(|err| DaemonError::Store(format!("rebind store after generation switch: {err}")))?;
+        let gen_id = reopened.generation().id;
+        self.store = reopened;
+        self.trigram_index = crate::grep::TrigramIndex::new(gen_id);
+        self.stats.secret_warnings.clear();
+        Ok(())
+    }
+
     pub(crate) fn started(&self) -> Instant {
         self.started
     }

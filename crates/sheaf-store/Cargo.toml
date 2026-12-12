@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 sheaf-core.workspace = true
+blake3.workspace = true
 crc32c.workspace = true
 libc.workspace = true
 postcard.workspace = true

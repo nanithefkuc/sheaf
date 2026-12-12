@@ -35,6 +35,7 @@ pub fn print_result(label: &str, value: &Value, json_mode: bool) -> Result<(), C
         "view_exec" => format_view_exec(value),
         "verify" => format_verify(value),
         "commit" => format_commit(value),
+        "purge" => format_purge(value),
         "up" => format_up(value),
         "down" => format_down(value),
         "shutdown" => format_shutdown(value),
@@ -120,6 +121,14 @@ fn format_status(value: &Value) -> String {
     }
     if let Some(conflicts) = value.get("open_conflicts") {
         lines.push(format!("conflicts: {conflicts}"));
+    }
+    if let Some(warnings) = value.get("secret_warnings").and_then(Value::as_array) {
+        if !warnings.is_empty() {
+            lines.push(format!(
+                "secrets:   {} warning(s) (run `sheaf purge` to redact)",
+                warnings.len()
+            ));
+        }
     }
     if let Some(git) = value.get("git").filter(|v| v.is_object()) {
         let branch = get_str(git, "branch").unwrap_or("detached");
@@ -670,6 +679,29 @@ fn format_commit(value: &Value) -> String {
     let branch = get_str(value, "branch").unwrap_or("detached");
     let frame = value.get("frame_lsn").cloned().unwrap_or(Value::Null);
     format!("committed {short} on {branch} (frame lsn {frame})")
+}
+
+fn format_purge(value: &Value) -> String {
+    let dry = value.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+    let old_g = value.get("old_generation").cloned().unwrap_or(Value::Null);
+    let new_g = value.get("new_generation").cloned().unwrap_or(Value::Null);
+    let files = value.get("redacted_files").and_then(Value::as_u64).unwrap_or(0);
+    let sheets = value.get("redacted_sheets").and_then(Value::as_u64).unwrap_or(0);
+    let blobs = value.get("redacted_blobs").and_then(Value::as_u64).unwrap_or(0);
+    let live = value.get("live_files_redacted").and_then(Value::as_u64).unwrap_or(0);
+    let ring = value.get("ring_files_redacted").and_then(Value::as_u64).unwrap_or(0);
+    let rule = value.get("registered_rule").and_then(Value::as_bool).unwrap_or(false);
+    let mut lines = vec![format!(
+        "purge{}: gen {old_g} -> {new_g}",
+        if dry { " (dry-run)" } else { "" }
+    )];
+    lines.push(format!(
+        "  redacted: {files} file(s), {sheets} sheet(s), {blobs} blob(s), {live} live file(s), {ring} ring file(s)"
+    ));
+    if rule {
+        lines.push("  persistent secret-free redaction rule registered".to_owned());
+    }
+    lines.join("\n")
 }
 
 fn format_up(value: &Value) -> String {

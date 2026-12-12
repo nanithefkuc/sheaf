@@ -45,17 +45,25 @@ Inspect the returned `files`, `writes`, `actors_involved`, and any `hazards` (`{
 * Set `SHEAF_ACTOR` and `SHEAF_SESSION` (or use `sheaf-mcp` with `SHEAF_MCP_ALLOW_WRITE=1`, which registers a session automatically).
 * By default `[agents].may_undo_actors = ["self"]`: agents may only toggle their own Sheets. `--force` **never** bypasses actor authorization.
 
-## 5. Configure a Verify Hook
+## 5. Views, Verification & Git Interop
 
-In `.sheaf/config.toml`, configure `[verify]` (e.g. `command = "cargo check --workspace"`) so edits and View applies can be verified automatically before publication.
+* Use isolated overlay Views (`sheaf view spawn <name>`, `view exec`, `view diff`, `view apply --dry-run`, `view drop`, or `sheaf_v2_view`) to experiment safely without disturbing the main worktree.
+* Configure `[verify]` in `.sheaf/config.toml` (e.g. `command = "cargo check --workspace"`, `on_fail = "revert"`) and run `sheaf verify --scratch` (or `sheaf_v2_verify`) against frozen inputs before applying changes.
+* Use `sheaf commit [--dry-run] -- <git args>` (or `sheaf_v2_commit`) to record commit frames alongside Git commits.
 
-## 6. Inspecting History & Recovering Files
+## 6. Inspecting History, Search, Recovery & Privacy
 
 ```sh
-sheaf log [path] [--follow] [--limit N] [--json]
+sheaf log [path] [--follow] [--git-branch <branch>] [--limit N] [--json]
 sheaf diff <from> [to] [--path <path>] [--json]
+sheaf grep [--undone|--history] [--all-views] [--chapter <label>] <pattern> [--json]
+sheaf branch list|create|rename|delete
+sheaf compact <range> [--merge-chapters] [--dry-run]
+sheaf gc [--dry-run] [--horizon-days N]
+sheaf doctor [--repair] [--json]
 sheaf recover --path <volatile-path> [--json]
 sheaf recover --txn <id> [--json]
+sheaf purge <pattern|--sheet ID> [--regex] [--live] [--dry-run] [--json]
 ```
 
-Never commit `.sheaf/` to Git. Use `git` for sharing/publishing and Sheaf for fine-grained undo, recovery, and experimentation between commits.
+Never commit `.sheaf/` to Git. Use `git` for sharing/publishing and Sheaf for fine-grained undo, recovery, Views, and experimentation between commits.

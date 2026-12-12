@@ -28,6 +28,7 @@ pub mod git_interop;
 pub mod grep;
 pub mod lock;
 pub mod methods;
+pub mod privacy;
 pub mod refs;
 pub mod runtime;
 pub mod server;

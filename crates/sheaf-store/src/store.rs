@@ -1023,12 +1023,16 @@ impl Store {
             let ctx = self.plan_ctx().with_actor(self.recovery_actor);
             match observed {
                 Some(ObservedImage::File { .. } | ObservedImage::Symlink { .. }) => {
-                    let bytes = read_observed(&*self.fs, &self.root, path)?.ok_or_else(|| {
+                    let mut bytes = read_observed(&*self.fs, &self.root, path)?.ok_or_else(|| {
                         StoreError::Worktree(WorktreeError::Unsupported { path: path.clone() })
                     })?;
                     let symlink = observed
                         .map(|image| matches!(image, ObservedImage::Symlink { .. }))
                         .unwrap_or(false);
+                    if !symlink && self.gen_dir.join("rules").exists() {
+                        let rules = crate::purge::RedactionRuleSet::load(&self.gen_dir);
+                        rules.apply(&mut bytes);
+                    }
                     let mode = observed.map(ObservedImage::mode).unwrap_or(0o644);
                     self.timeline.plan_capture(
                         0,
@@ -1674,6 +1678,16 @@ fn replay_base(
 /// records are held pending for their transaction and take effect at its
 /// `TxnCommit`. Stray transition records apply at their own Lsn when they carry
 /// no txn.
+/// Crate-internal replay entry point used by `purge` validation.
+pub(crate) fn replay_public(
+    timeline: &mut Timeline,
+    records: &[crate::wal::WalRecord],
+    blobs: &BlobStore,
+    observations: &mut ObservationLog,
+) -> Result<(), StoreError> {
+    replay(timeline, records, blobs, observations)
+}
+
 fn replay(
     timeline: &mut Timeline,
     records: &[crate::wal::WalRecord],

@@ -209,6 +209,17 @@ struct CommitParams {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct PurgeParams {
+    pattern: Option<String>,
+    sheet: Option<u64>,
+    regex: Option<bool>,
+    live: Option<bool>,
+    dry_run: Option<bool>,
+    delete_undecodable_quarantine: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DiscardParams {
     count: Option<usize>,
 }
@@ -281,6 +292,7 @@ impl Runtime {
             "view" => self.method_view(params),
             "verify" => self.method_verify(params),
             "commit" => self.method_commit(params),
+            "purge" => self.method_purge(params),
             other => Err(sheaf_protocol::RpcError {
                 code: codes::METHOD_NOT_FOUND.to_owned(),
                 message: format!("unknown method {other:?}"),
@@ -352,6 +364,11 @@ impl Runtime {
             "branches": timeline.branches().len(),
             "open_conflicts": conflicts,
             "open_conflicts_detail": open_conflicts_detail,
+            "secret_warnings": stats
+                .secret_warnings
+                .iter()
+                .map(|w| w.to_json())
+                .collect::<Vec<_>>(),
             "git": self.git.status_json(&root, self.store().records()),
             "mount": mount,
             "holders": holders,
@@ -1721,6 +1738,89 @@ impl Runtime {
         );
         self.git = git;
         res.map_err(|msg| invalid_params(msg, None))
+    }
+
+    // -- purge (Privacy & Data Removal, §8.3) -------------------------------------
+
+    fn method_purge(&mut self, params: &Value) -> Result<Value, sheaf_protocol::RpcError> {
+        let params: PurgeParams = parse_params(params)?;
+        let dry_run = params.dry_run.unwrap_or(false);
+        let live = params.live.unwrap_or(false);
+        let is_regex = params.regex.unwrap_or(false);
+        let delete_quarantine = params.delete_undecodable_quarantine.unwrap_or(false);
+
+        if params.pattern.is_none() && params.sheet.is_none() {
+            return Err(invalid_params(
+                "purge requires either `pattern` or `sheet`",
+                None,
+            ));
+        }
+        if !dry_run {
+            self.mutation_barrier()?;
+        }
+
+        let compiled_re = if is_regex {
+            let pat = params
+                .pattern
+                .as_deref()
+                .ok_or_else(|| invalid_params("`regex: true` requires `pattern`", None))?;
+            Some(
+                regex::Regex::new(pat)
+                    .map_err(|err| invalid_params(format!("invalid purge regex: {err}"), None))?,
+            )
+        } else {
+            None
+        };
+        let literal_bytes = if !is_regex {
+            params.pattern.as_ref().map(|p| p.as_bytes().to_vec())
+        } else {
+            None
+        };
+
+        let opts = sheaf_store::purge::PurgeOptions {
+            target_sheet: params.sheet,
+            literal_secret: literal_bytes.clone(),
+            live,
+            dry_run,
+            delete_undecodable_quarantine: delete_quarantine,
+        };
+        let root = self.root().to_path_buf();
+        let report = sheaf_store::purge::purge_store(
+            Arc::new(sheaf_store::fs::RealFs),
+            &root,
+            &opts,
+            |buf| {
+                if let Some(ref re) = compiled_re {
+                    crate::privacy::redact_regex_in_place(buf, re)
+                } else if let Some(ref lit) = literal_bytes {
+                    crate::privacy::redact_literal_in_place(buf, lit)
+                } else {
+                    0
+                }
+            },
+        )
+        .map_err(|msg| invalid_params(msg, None))?;
+
+        if !dry_run {
+            self.rebind_store().map_err(daemon_error_to_rpc)?;
+        }
+
+        Ok(json!({
+            "root": root_json(&root),
+            "dry_run": report.dry_run,
+            "old_generation": report.old_generation,
+            "new_generation": report.new_generation,
+            "cut_lsn": report.cut_lsn,
+            "redacted_files": report.redacted_files,
+            "redacted_sheets": report.redacted_sheets,
+            "redacted_blobs": report.redacted_blobs,
+            "live_files_matched": report.live_files_matched,
+            "live_files_redacted": report.live_files_redacted,
+            "ring_files_redacted": report.ring_files_redacted,
+            "registered_rule": report.registered_rule,
+            "rule_count": report.rule_count,
+            "old_generation_deleted": report.old_generation_deleted,
+        }))
     }
 
     fn resolve_caller_actor(

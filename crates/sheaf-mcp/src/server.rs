@@ -316,6 +316,20 @@ fn write_tools() -> Vec<Tool> {
             ],
             enforce_policy: false,
         },
+        Tool {
+            name: "sheaf_v2_purge",
+            method: "purge",
+            description: "Redact secret bytes across all WAL history, snapshots, blobs, ring, and optionally live files via an atomic generation switch.",
+            args: vec![
+                ArgSpec { name: "pattern", kind: ArgType::String, required: false },
+                ArgSpec { name: "sheet", kind: ArgType::Integer, required: false },
+                ArgSpec { name: "regex", kind: ArgType::Boolean, required: false },
+                ArgSpec { name: "live", kind: ArgType::Boolean, required: false },
+                ArgSpec { name: "dry_run", kind: ArgType::Boolean, required: false },
+                ArgSpec { name: "delete_undecodable_quarantine", kind: ArgType::Boolean, required: false },
+            ],
+            enforce_policy: false,
+        },
     ]
 }
 
