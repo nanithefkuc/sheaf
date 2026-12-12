@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <!-- Bottom state plane -->
+  <path d="M12 14.5 L20 18.2 L12 21.8 L4 18.2 Z" fill="currentColor" fill-opacity="0.22"/>
+  <!-- Middle state plane -->
+  <path d="M12 9.4 L19.5 13 L12 16.5 L4.5 13 Z"/>
+  <!-- Diverging top branch planes -->
+  <path d="M7.2 3.2 L11.4 5.4 L7.2 7.6 L3 5.4 Z" fill="currentColor" fill-opacity="0.22"/>
+  <path d="M16.8 3.2 L21 5.4 L16.8 7.6 L12.6 5.4 Z" fill="currentColor" fill-opacity="0.22"/>
+  <!-- Connecting stems -->
+  <path d="M12 12.6 C12 10.2 7.5 10.6 7.2 8.2"/>
+  <path d="M12 12.6 C12 10.2 16.5 10.6 16.8 8.2"/>
+</svg>

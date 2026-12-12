@@ -1,0 +1,314 @@
+{
+  "name": "sheaf-vscode",
+  "displayName": "Sheaf",
+  "description": "Local-first editing timeline beneath Git: live timeline, side-by-side Sheet diffs, selective undo/redo, dirty-buffer hazards, pre-save drafts, time-travel grep, and overlay Views.",
+  "version": "0.2.0",
+  "publisher": "sheaf",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "SCM Providers",
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "sheaf",
+          "title": "Sheaf",
+          "icon": "media/sheaf-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "sheaf": [
+        {
+          "id": "sheaf.timeline",
+          "name": "Timeline",
+          "contextualTitle": "Sheaf Timeline"
+        },
+        {
+          "id": "sheaf.fileHistory",
+          "name": "Active File History",
+          "contextualTitle": "Active File History & Drafts"
+        },
+        {
+          "id": "sheaf.viewsAndBranches",
+          "name": "Views & Branches",
+          "contextualTitle": "Views, Branches & Health"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "sheaf.quickActions",
+        "title": "Sheaf: Quick Actions / Status",
+        "icon": "$(history)"
+      },
+      {
+        "command": "sheaf.refresh",
+        "title": "Sheaf: Refresh",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "sheaf.init",
+        "title": "Sheaf: Initialize Repository",
+        "icon": "$(add)"
+      },
+      {
+        "command": "sheaf.daemonStart",
+        "title": "Sheaf: Start Daemon",
+        "icon": "$(play)"
+      },
+      {
+        "command": "sheaf.daemonStop",
+        "title": "Sheaf: Stop Daemon",
+        "icon": "$(debug-stop)"
+      },
+      {
+        "command": "sheaf.mountUp",
+        "title": "Sheaf: Mount FUSE (up)",
+        "icon": "$(plug)"
+      },
+      {
+        "command": "sheaf.mountDown",
+        "title": "Sheaf: Unmount FUSE (down)",
+        "icon": "$(debug-disconnect)"
+      },
+      {
+        "command": "sheaf.createChapter",
+        "title": "Sheaf: Create Chapter...",
+        "icon": "$(bookmark)"
+      },
+      {
+        "command": "sheaf.undoCurrentFile",
+        "title": "Sheaf: Undo Last Change in Current File",
+        "icon": "$(discard)"
+      },
+      {
+        "command": "sheaf.redoCurrentFile",
+        "title": "Sheaf: Redo Last Undone Change in Current File",
+        "icon": "$(redo)"
+      },
+      {
+        "command": "sheaf.undoSheet",
+        "title": "Sheaf: Undo Sheet",
+        "icon": "$(discard)"
+      },
+      {
+        "command": "sheaf.redoSheet",
+        "title": "Sheaf: Redo Sheet",
+        "icon": "$(redo)"
+      },
+      {
+        "command": "sheaf.undoChapter",
+        "title": "Sheaf: Undo Chapter",
+        "icon": "$(discard)"
+      },
+      {
+        "command": "sheaf.rewindToLsn",
+        "title": "Sheaf: Rewind to Point...",
+        "icon": "$(history)"
+      },
+      {
+        "command": "sheaf.openSheetDiff",
+        "title": "Sheaf: Open Sheet Diff",
+        "icon": "$(diff)"
+      },
+      {
+        "command": "sheaf.openFileAtLsn",
+        "title": "Sheaf: Open File Snapshot at LSN",
+        "icon": "$(file-code)"
+      },
+      {
+        "command": "sheaf.grep",
+        "title": "Sheaf: Time-Travel Grep...",
+        "icon": "$(search)"
+      },
+      {
+        "command": "sheaf.recoverDraft",
+        "title": "Sheaf: Recover Unsaved Draft...",
+        "icon": "$(archive)"
+      },
+      {
+        "command": "sheaf.openDraftDiff",
+        "title": "Sheaf: Compare Draft with Live File",
+        "icon": "$(diff)"
+      },
+      {
+        "command": "sheaf.restoreDraftItem",
+        "title": "Sheaf: Restore Draft into Editor",
+        "icon": "$(reply)"
+      },
+      {
+        "command": "sheaf.doctor",
+        "title": "Sheaf: Run Doctor",
+        "icon": "$(heart)"
+      },
+      {
+        "command": "sheaf.spawnView",
+        "title": "Sheaf: Spawn Overlay View...",
+        "icon": "$(layers)"
+      },
+      {
+        "command": "sheaf.applyView",
+        "title": "Sheaf: Apply View",
+        "icon": "$(check)"
+      },
+      {
+        "command": "sheaf.dropView",
+        "title": "Sheaf: Drop View",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "sheaf.createBranch",
+        "title": "Sheaf: Create Branch...",
+        "icon": "$(git-branch)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "sheaf.createChapter",
+          "when": "view == sheaf.timeline",
+          "group": "navigation@1"
+        },
+        {
+          "command": "sheaf.grep",
+          "when": "view == sheaf.timeline",
+          "group": "navigation@2"
+        },
+        {
+          "command": "sheaf.refresh",
+          "when": "view == sheaf.timeline || view == sheaf.fileHistory || view == sheaf.viewsAndBranches",
+          "group": "navigation@3"
+        },
+        {
+          "command": "sheaf.undoCurrentFile",
+          "when": "view == sheaf.fileHistory",
+          "group": "navigation@1"
+        },
+        {
+          "command": "sheaf.recoverDraft",
+          "when": "view == sheaf.fileHistory",
+          "group": "navigation@2"
+        },
+        {
+          "command": "sheaf.spawnView",
+          "when": "view == sheaf.viewsAndBranches",
+          "group": "navigation@1"
+        },
+        {
+          "command": "sheaf.createBranch",
+          "when": "view == sheaf.viewsAndBranches",
+          "group": "navigation@2"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "sheaf.openSheetDiff",
+          "when": "viewItem == sheafSheetOn || viewItem == sheafSheetOff",
+          "group": "inline@1"
+        },
+        {
+          "command": "sheaf.undoSheet",
+          "when": "viewItem == sheafSheetOn",
+          "group": "inline@2"
+        },
+        {
+          "command": "sheaf.redoSheet",
+          "when": "viewItem == sheafSheetOff",
+          "group": "inline@2"
+        },
+        {
+          "command": "sheaf.openFileAtLsn",
+          "when": "viewItem == sheafSheetOn || viewItem == sheafSheetOff",
+          "group": "1_inspect@1"
+        },
+        {
+          "command": "sheaf.rewindToLsn",
+          "when": "viewItem == sheafSheetOn || viewItem == sheafSheetOff || viewItem == sheafChapter || viewItem == sheafBranch",
+          "group": "2_mutate@1"
+        },
+        {
+          "command": "sheaf.undoChapter",
+          "when": "viewItem == sheafChapter",
+          "group": "inline@1"
+        },
+        {
+          "command": "sheaf.openDraftDiff",
+          "when": "viewItem == sheafDraft",
+          "group": "inline@1"
+        },
+        {
+          "command": "sheaf.restoreDraftItem",
+          "when": "viewItem == sheafDraft",
+          "group": "inline@2"
+        },
+        {
+          "command": "sheaf.applyView",
+          "when": "viewItem == sheafView",
+          "group": "inline@1"
+        },
+        {
+          "command": "sheaf.dropView",
+          "when": "viewItem == sheafView",
+          "group": "inline@2"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Sheaf",
+      "properties": {
+        "sheaf.binaryPath": {
+          "type": "string",
+          "default": "sheaf",
+          "description": "Path to the sheaf v2 CLI binary (used for init/daemon start/stop)."
+        },
+        "sheaf.actorName": {
+          "type": "string",
+          "default": "human/vscode",
+          "description": "Actor label registered with sheafd for this VS Code window."
+        },
+        "sheaf.enableDirtyBufferHazards": {
+          "type": "boolean",
+          "default": true,
+          "description": "Report unsaved editor buffers to sheafd (§4.7) so undo/rewind surfaces a DirtyBuffer hazard before clobbering unsaved edits."
+        },
+        "sheaf.enableDraftCapture": {
+          "type": "boolean",
+          "default": true,
+          "description": "Periodically stream unsaved buffer snapshots to sheafd (§4.8) for crash recovery."
+        },
+        "sheaf.draftDebounceMs": {
+          "type": "number",
+          "default": 1500,
+          "minimum": 300,
+          "description": "Debounce interval (ms) before streaming a pre-save draft snapshot."
+        },
+        "sheaf.pollIntervalMs": {
+          "type": "number",
+          "default": 2500,
+          "minimum": 500,
+          "description": "Background polling interval (ms) to pick up external/agent edits in the timeline."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "test": "npm run compile && node --test test/*.test.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.6.0"
+  }
+}

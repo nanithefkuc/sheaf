@@ -110,6 +110,7 @@ struct RewindParams {
     target: Option<Value>,
     path: Option<String>,
     replace_untracked: Option<bool>,
+    force: Option<bool>,
     dry_run: Option<bool>,
     caller_actor: Option<String>,
     session: Option<String>,
@@ -121,6 +122,24 @@ struct RewindParams {
 struct RegisterSessionParams {
     session: String,
     actor: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DirtyBuffersParams {
+    session: String,
+    paths: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DraftParams {
+    action: String,
+    session: Option<String>,
+    path: Option<String>,
+    text: Option<String>,
+    version: Option<u64>,
+    index: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -285,6 +304,8 @@ impl Runtime {
             "down" => self.method_down(params),
             "discard_pending" => self.method_discard_pending(params),
             "register_session" => self.method_register_session(params),
+            "dirty_buffers" => self.method_dirty_buffers(params),
+            "draft" => self.method_draft(params),
             "compact" => self.method_compact(params),
             "gc" => self.method_gc(params),
             "branch" => self.method_branch(params),
@@ -370,6 +391,7 @@ impl Runtime {
                 .map(|w| w.to_json())
                 .collect::<Vec<_>>(),
             "git": self.git.status_json(&root, self.store().records()),
+            "dirty_buffers": self.dirty_buffers.all_entries(),
             "mount": mount,
             "holders": holders,
             "capture": {
@@ -875,6 +897,164 @@ impl Runtime {
         }))
     }
 
+    /// §4.7: editor integrations report their currently unsaved buffers so
+    /// undo/redo/rewind can surface a `DirtyBuffer` hazard before clobbering.
+    fn method_dirty_buffers(&mut self, params: &Value) -> Result<Value, sheaf_protocol::RpcError> {
+        let params: DirtyBuffersParams = parse_params(params)?;
+        if params.session.trim().is_empty() {
+            return Err(invalid_params("dirty_buffers requires non-empty session", None));
+        }
+        let mut set = std::collections::BTreeSet::new();
+        for raw in &params.paths {
+            if let Ok(rel) = RelPath::new(raw) {
+                set.insert(rel);
+            }
+        }
+        let count = self.dirty_buffers.set_session(params.session.clone(), set);
+        Ok(json!({
+            "root": root_json(self.root()),
+            "session": params.session,
+            "dirty_count": count,
+        }))
+    }
+
+    /// §4.8: pre-save editor buffer capture (`put`, `list`, `get`, `clear`),
+    /// stored under `.sheaf/volatile/drafts/` without touching WAL masks.
+    fn method_draft(&mut self, params: &Value) -> Result<Value, sheaf_protocol::RpcError> {
+        let params: DraftParams = parse_params(params)?;
+        let root = self.root().to_path_buf();
+        match params.action.as_str() {
+            "put" => {
+                let session = params
+                    .session
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| invalid_params("draft put requires non-empty session", None))?;
+                let path_str = params
+                    .path
+                    .as_deref()
+                    .ok_or_else(|| invalid_params("draft put requires path", None))?;
+                let rel = RelPath::new(path_str)
+                    .map_err(|err| invalid_params(format!("invalid draft path: {err}"), None))?;
+                let text = params
+                    .text
+                    .ok_or_else(|| invalid_params("draft put requires text", None))?;
+                let summary = crate::editor::put_draft(
+                    self.store_fs(),
+                    &root,
+                    session,
+                    &rel,
+                    text,
+                    params.version,
+                    crate::capture::now_ns(),
+                )
+                .map_err(|err| io_error_to_rpc("draft put failed", err))?;
+                Ok(json!({
+                    "root": root_json(&root),
+                    "draft": summary,
+                }))
+            }
+            "list" => {
+                let filter_path = match params.path.as_deref() {
+                    Some(p) => Some(
+                        RelPath::new(p)
+                            .map_err(|err| invalid_params(format!("invalid draft path: {err}"), None))?,
+                    ),
+                    None => None,
+                };
+                let drafts = crate::editor::list_drafts(
+                    self.store_fs(),
+                    &root,
+                    filter_path.as_ref(),
+                    params.session.as_deref(),
+                )
+                .map_err(|err| io_error_to_rpc("draft list failed", err))?;
+                Ok(json!({
+                    "root": root_json(&root),
+                    "drafts": drafts,
+                }))
+            }
+            "get" => {
+                let path_str = params
+                    .path
+                    .as_deref()
+                    .ok_or_else(|| invalid_params("draft get requires path", None))?;
+                let rel = RelPath::new(path_str)
+                    .map_err(|err| invalid_params(format!("invalid draft path: {err}"), None))?;
+                let detail = crate::editor::get_draft(
+                    self.store_fs(),
+                    &root,
+                    &rel,
+                    params.session.as_deref(),
+                    params.index.unwrap_or(0),
+                )
+                .map_err(|err| io_error_to_rpc("draft get failed", err))?;
+                Ok(json!({
+                    "root": root_json(&root),
+                    "draft": detail,
+                }))
+            }
+            "clear" => {
+                let session = params
+                    .session
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| invalid_params("draft clear requires non-empty session", None))?;
+                let filter_path = match params.path.as_deref() {
+                    Some(p) => Some(
+                        RelPath::new(p)
+                            .map_err(|err| invalid_params(format!("invalid draft path: {err}"), None))?,
+                    ),
+                    None => None,
+                };
+                let removed = crate::editor::clear_drafts(
+                    self.store_fs(),
+                    &root,
+                    session,
+                    filter_path.as_ref(),
+                )
+                .map_err(|err| io_error_to_rpc("draft clear failed", err))?;
+                Ok(json!({
+                    "root": root_json(&root),
+                    "removed": removed,
+                }))
+            }
+            other => Err(invalid_params(
+                format!("unknown draft action {other:?}; expected put, list, get, or clear"),
+                None,
+            )),
+        }
+    }
+
+    fn check_dirty_buffer_hazards(
+        &self,
+        planned: &sheaf_core::timeline::Planned,
+        force: bool,
+    ) -> Result<(), sheaf_protocol::RpcError> {
+        if force || self.dirty_buffers.is_empty() {
+            return Ok(());
+        }
+        let affected: Vec<&RelPath> = planned
+            .plan
+            .writes
+            .iter()
+            .map(|w| &w.path)
+            .collect();
+        let hazards = self.dirty_buffers.conflicts_for(affected);
+        if hazards.is_empty() {
+            return Ok(());
+        }
+        let paths: Vec<&str> = hazards.iter().map(|h| h.path.as_str()).collect();
+        Err(sheaf_protocol::RpcError {
+            code: codes::REJECTED.to_owned(),
+            message: format!(
+                "refused: unsaved dirty editor buffer(s) on {} (save or pass force)",
+                paths.join(", ")
+            ),
+            data: Some(json!({ "hazards": hazards })),
+        })
+    }
+
     // -- undo / redo ---------------------------------------------------------------
 
     fn method_toggle(
@@ -922,13 +1102,17 @@ impl Runtime {
             enforce,
         )?;
         if dry_run {
-            return Ok(auth::dry_run_plan_json(
+            let mut val = auth::dry_run_plan_json(
                 self.root(),
                 timeline,
                 &planned,
                 &auth_summary.actors_involved,
-            ));
+            );
+            let affected: Vec<&RelPath> = planned.plan.writes.iter().map(|w| &w.path).collect();
+            val["dirty_buffer_hazards"] = json!(self.dirty_buffers.conflicts_for(affected));
+            return Ok(val);
         }
+        self.check_dirty_buffer_hazards(&planned, params.force.unwrap_or(false))?;
         let mut resp = self.commit_mutation(
             planned,
             if undo { "nothing to undo" } else { "nothing to redo" },
@@ -1015,13 +1199,20 @@ impl Runtime {
             enforce,
         )?;
         if dry_run {
-            return Ok(auth::dry_run_plan_json(
+            let mut val = auth::dry_run_plan_json(
                 self.root(),
                 timeline,
                 &planned,
                 &auth_summary.actors_involved,
-            ));
+            );
+            let affected: Vec<&RelPath> = planned.plan.writes.iter().map(|w| &w.path).collect();
+            val["dirty_buffer_hazards"] = json!(self.dirty_buffers.conflicts_for(affected));
+            return Ok(val);
         }
+        self.check_dirty_buffer_hazards(
+            &planned,
+            params.force.unwrap_or(false) || params.replace_untracked.unwrap_or(false),
+        )?;
         let mut resp = self.commit_mutation(planned, "already at the requested state", true)?;
         resp["target_lsn"] = json!(target_lsn);
         resp["actors_involved"] = json!(auth_summary.actors_involved);

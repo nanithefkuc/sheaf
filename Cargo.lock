@@ -1263,6 +1263,7 @@ dependencies = [
 name = "sheaf-store"
 version = "0.2.0-dev"
 dependencies = [
+ "blake3",
  "crc32c",
  "libc",
  "postcard",
@@ -1279,8 +1280,14 @@ dependencies = [
 name = "sheafd"
 version = "0.2.0-dev"
 dependencies = [
+ "blake3",
  "clap",
+ "imara-diff",
  "libc",
+ "postcard",
+ "regex",
+ "regex-syntax",
+ "roaring",
  "serde",
  "serde_json",
  "sheaf-capture",

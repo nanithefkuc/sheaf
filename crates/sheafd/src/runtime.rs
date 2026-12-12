@@ -269,6 +269,8 @@ pub struct Runtime {
     pub(crate) trigram_index: crate::grep::TrigramIndex,
     /// Direct `gitdir` observer & state machine (§5.4).
     pub(crate) git: crate::git_interop::GitObserver,
+    /// §4.7 editor-reported unsaved dirty buffers (hazard check on mutations).
+    pub(crate) dirty_buffers: crate::editor::DirtyBufferRegistry,
     last_git_poll: Instant,
     server: ControlServer,
     lock: WriterLock,
@@ -425,6 +427,7 @@ impl Runtime {
             reuse_window_ms,
             trigram_index,
             git,
+            dirty_buffers: crate::editor::DirtyBufferRegistry::default(),
             last_git_poll: Instant::now(),
             server,
             lock,
@@ -913,6 +916,12 @@ impl Runtime {
 
     pub(crate) fn store_mut(&mut self) -> &mut Store {
         &mut self.store
+    }
+
+    /// Filesystem handle used for `.sheaf/` metadata I/O (bypasses FUSE while
+    /// mounted so editor drafts never recurse through the mount).
+    pub(crate) fn store_fs(&self) -> &dyn sheaf_store::fs::Fs {
+        self.store_fs.as_ref()
     }
 
     /// Rebinds the daemon's open [`Store`] after a generation switch (e.g.

@@ -23,6 +23,7 @@
 
 pub mod auth;
 pub mod capture;
+pub mod editor;
 pub mod error;
 pub mod git_interop;
 pub mod grep;
