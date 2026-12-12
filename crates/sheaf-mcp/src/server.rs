@@ -12,16 +12,24 @@
 //! history-mutating request so `[agents].may_undo_actors` is enforced on the
 //! final plan (never bypassed by `force`).
 //!
+//! Supports two root modes:
+//! - **Pinned (`run(&root)`):** bound to one validated v2 repository at startup.
+//! - **Dynamic (`run_dynamic()`):** resolves the nearest v2 store per tool call
+//!   from an optional `root` argument (or current working directory), while
+//!   still strictly refusing legacy v1 or uninitialized directories.
+//!
 //! stdout carries JSON-RPC messages only. All diagnostics go to stderr via
 //! tracing. Notifications never receive a response; malformed input produces
 //! an explicit parse error.
 
+use std::collections::HashSet;
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 use sheaf_protocol::{PROTOCOL_VERSION, Request, call, socket_path};
+use sheaf_store::format::{StoreProbe, probe};
 
 /// MCP protocol version this server speaks.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
@@ -33,10 +41,11 @@ struct ServerConfig {
     allow_write: bool,
     actor: String,
     session: String,
+    dynamic_root: bool,
 }
 
 impl ServerConfig {
-    fn from_env() -> Self {
+    fn from_env(dynamic_root: bool) -> Self {
         let allow_write = std::env::var("SHEAF_MCP_ALLOW_WRITE").as_deref() == Ok("1");
         let actor = std::env::var("SHEAF_ACTOR")
             .ok()
@@ -50,6 +59,7 @@ impl ServerConfig {
             allow_write,
             actor,
             session,
+            dynamic_root,
         }
     }
 }
@@ -62,17 +72,19 @@ enum ArgType {
     IntegerArray,
     StringArray,
     RefOrInteger,
+    Enum(&'static [&'static str]),
 }
 
 struct ArgSpec {
     name: &'static str,
     kind: ArgType,
     required: bool,
+    description: &'static str,
 }
 
 impl ArgSpec {
     fn schema(&self) -> Value {
-        match self.kind {
+        let mut s = match self.kind {
             ArgType::String => json!({ "type": "string" }),
             ArgType::Integer => json!({ "type": "integer", "minimum": 0 }),
             ArgType::Boolean => json!({ "type": "boolean" }),
@@ -90,7 +102,47 @@ impl ArgSpec {
                     { "type": "string" }
                 ]
             }),
-        }
+            ArgType::Enum(values) => json!({
+                "type": "string",
+                "enum": values,
+            }),
+        };
+        s["description"] = json!(self.description);
+        s
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ToolAnnotations {
+    read_only: bool,
+    destructive: bool,
+    idempotent: bool,
+}
+
+impl ToolAnnotations {
+    const READ_ONLY: Self = Self {
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+    };
+    const WRITE_SAFE: Self = Self {
+        read_only: false,
+        destructive: false,
+        idempotent: false,
+    };
+    const WRITE_DESTRUCTIVE: Self = Self {
+        read_only: false,
+        destructive: true,
+        idempotent: false,
+    };
+
+    fn to_json(self) -> Value {
+        json!({
+            "readOnlyHint": self.read_only,
+            "destructiveHint": self.destructive,
+            "idempotentHint": self.idempotent,
+            "openWorldHint": false,
+        })
     }
 }
 
@@ -101,6 +153,7 @@ struct Tool {
     args: Vec<ArgSpec>,
     /// Whether this tool enforces agent actor policy on the final plan.
     enforce_policy: bool,
+    annotations: ToolAnnotations,
 }
 
 fn read_only_tools() -> Vec<Tool> {
@@ -108,68 +161,219 @@ fn read_only_tools() -> Vec<Tool> {
         Tool {
             name: "sheaf_v2_status",
             method: "status",
-            description: "Read-only sheaf v2 tool: store and daemon status (protocol method `status`).",
+            description: "Inspect store and daemon status: active backend (watcher/fuse), last LSN, watched file count, chapters, branches, open conflicts, guarded dirty editor buffers, and pending capture queue.",
             args: vec![],
             enforce_policy: false,
+            annotations: ToolAnnotations::READ_ONLY,
         },
         Tool {
             name: "sheaf_v2_log",
             method: "log",
-            description: "Read-only sheaf v2 tool: recorded history entries with [ON]/[OFF] state, actors, and diff stats.",
+            description: "List recorded timeline history newest-first: Sheets (with [ON]/[OFF] state, actor, diff stats, stale/conflict flags), DirOps, Chapters, Branches, and Git commit frames.",
             args: vec![
-                ArgSpec { name: "path", kind: ArgType::String, required: false },
-                ArgSpec { name: "limit", kind: ArgType::Integer, required: false },
-                ArgSpec { name: "follow", kind: ArgType::Boolean, required: false },
+                ArgSpec {
+                    name: "path",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Optional repo-relative file or directory path prefix filter.",
+                },
+                ArgSpec {
+                    name: "limit",
+                    kind: ArgType::Integer,
+                    required: false,
+                    description: "Maximum entries to return (default 200, max 10000).",
+                },
+                ArgSpec {
+                    name: "follow",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "When true with `path`, follow file identity across renames.",
+                },
+                ArgSpec {
+                    name: "git_branch",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Filter entries to spans covered by Git commit frames on this branch.",
+                },
             ],
             enforce_policy: false,
+            annotations: ToolAnnotations::READ_ONLY,
         },
         Tool {
             name: "sheaf_v2_diff",
             method: "diff",
-            description: "Read-only sheaf v2 tool: unified diff and projections between two timeline refs or Lsns.",
+            description: "Compute unified diffs and projected text images either between two timeline refs (`from`..`to`) or for one exact Sheet (`sheet`, comparing `sheet.parents` vs `sheet.parents ∪ {sheet}`).",
             args: vec![
-                ArgSpec { name: "path", kind: ArgType::String, required: false },
-                ArgSpec { name: "from", kind: ArgType::RefOrInteger, required: false },
-                ArgSpec { name: "to", kind: ArgType::RefOrInteger, required: false },
+                ArgSpec {
+                    name: "path",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Optional repo-relative path prefix filter (used with `from`/`to`).",
+                },
+                ArgSpec {
+                    name: "from",
+                    kind: ArgType::RefOrInteger,
+                    required: false,
+                    description: "Start timeline ref: integer LSN, \"@\", \"@~N\", \"chapter:<label>\", \"branch:<name>\", or relative time (e.g. \"10 minutes ago\"). Defaults to 0 (genesis).",
+                },
+                ArgSpec {
+                    name: "to",
+                    kind: ArgType::RefOrInteger,
+                    required: false,
+                    description: "End timeline ref (same syntax as `from`). Defaults to latest LSN.",
+                },
+                ArgSpec {
+                    name: "sheet",
+                    kind: ArgType::Integer,
+                    required: false,
+                    description: "Exact SheetId to inspect (`before` = sheet parents, `after` = parents ∪ {sheet}); works even for undone [OFF] Sheets and multi-file transactions.",
+                },
             ],
             enforce_policy: false,
+            annotations: ToolAnnotations::READ_ONLY,
         },
         Tool {
             name: "sheaf_v2_doctor",
             method: "doctor",
-            description: "Read-only sheaf v2 tool: integrity sweep report (protocol method `doctor`).",
+            description: "Run a read-only store integrity sweep verifying WAL framing, blobs, pending transactions, and preserved orphan staging archives.",
             args: vec![],
             enforce_policy: false,
+            annotations: ToolAnnotations::READ_ONLY,
         },
         Tool {
             name: "sheaf_v2_recover",
             method: "recover",
-            description: "Read-only sheaf v2 tool: export recoverable artifacts, never overwriting worktree files.",
+            description: "Read/export recoverable bytes from the volatile recovery ring (by `path`) or staging/orphan archives (by `txn`). Never modifies worktree files.",
             args: vec![
-                ArgSpec { name: "path", kind: ArgType::String, required: false },
-                ArgSpec { name: "txn", kind: ArgType::Integer, required: false },
+                ArgSpec {
+                    name: "path",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Repo-relative path to peek in the volatile recovery ring.",
+                },
+                ArgSpec {
+                    name: "txn",
+                    kind: ArgType::Integer,
+                    required: false,
+                    description: "Transaction id whose staging or orphan archive artifacts to inspect.",
+                },
             ],
             enforce_policy: false,
+            annotations: ToolAnnotations::READ_ONLY,
         },
         Tool {
             name: "sheaf_v2_grep",
             method: "grep",
-            description: "Read-only sheaf v2 tool: time-travel full-text regex/literal search across live, undone, overwritten, and View states.",
+            description: "Time-travel full-text regex or literal search across live, historical, undone, overwritten, and overlay View states using the trigram index.",
             args: vec![
-                ArgSpec { name: "pattern", kind: ArgType::String, required: true },
-                ArgSpec { name: "fixed_strings", kind: ArgType::Boolean, required: false },
-                ArgSpec { name: "ignore_case", kind: ArgType::Boolean, required: false },
-                ArgSpec { name: "undone", kind: ArgType::Boolean, required: false },
-                ArgSpec { name: "history", kind: ArgType::Boolean, required: false },
-                ArgSpec { name: "chapter", kind: ArgType::String, required: false },
-                ArgSpec { name: "actor", kind: ArgType::String, required: false },
-                ArgSpec { name: "all_views", kind: ArgType::Boolean, required: false },
-                ArgSpec { name: "include_conflicts", kind: ArgType::Boolean, required: false },
-                ArgSpec { name: "since", kind: ArgType::RefOrInteger, required: false },
-                ArgSpec { name: "path", kind: ArgType::String, required: false },
-                ArgSpec { name: "limit", kind: ArgType::Integer, required: false },
+                ArgSpec {
+                    name: "pattern",
+                    kind: ArgType::String,
+                    required: true,
+                    description: "Regex pattern (or literal string when `fixed_strings: true`).",
+                },
+                ArgSpec {
+                    name: "fixed_strings",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "Treat `pattern` as a literal substring instead of a regex.",
+                },
+                ArgSpec {
+                    name: "ignore_case",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "Case-insensitive matching.",
+                },
+                ArgSpec {
+                    name: "undone",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "Return ONLY undone/overwritten historical matches (excludes live lines).",
+                },
+                ArgSpec {
+                    name: "history",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "Search both live files and all retained historical/undone states.",
+                },
+                ArgSpec {
+                    name: "chapter",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Restrict matches to Sheets inside the named Chapter span.",
+                },
+                ArgSpec {
+                    name: "actor",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Restrict matches to Sheets authored by this actor (e.g. \"human/vscode\", \"agent/claude\").",
+                },
+                ArgSpec {
+                    name: "all_views",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "Search across all active overlay Views in addition to main.",
+                },
+                ArgSpec {
+                    name: "include_conflicts",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "Include lines from conflict-flagged Sheets (excluded by default).",
+                },
+                ArgSpec {
+                    name: "since",
+                    kind: ArgType::RefOrInteger,
+                    required: false,
+                    description: "Lower-bound timeline ref (LSN, chapter:<label>, or relative time).",
+                },
+                ArgSpec {
+                    name: "path",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Repo-relative path prefix filter.",
+                },
+                ArgSpec {
+                    name: "limit",
+                    kind: ArgType::Integer,
+                    required: false,
+                    description: "Maximum matches to return (default 200, max 5000).",
+                },
             ],
             enforce_policy: false,
+            annotations: ToolAnnotations::READ_ONLY,
+        },
+        Tool {
+            name: "sheaf_v2_drafts",
+            method: "draft",
+            description: "Read-only inspection of unsaved pre-save editor buffer drafts (§4.8) streamed by VS Code / editor integrations.",
+            args: vec![
+                ArgSpec {
+                    name: "action",
+                    kind: ArgType::Enum(&["list", "get"]),
+                    required: true,
+                    description: "\"list\" summarizes active drafts; \"get\" returns full text for `path`.",
+                },
+                ArgSpec {
+                    name: "path",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Repo-relative file path (optional filter for `list`, required for `get`).",
+                },
+                ArgSpec {
+                    name: "session",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Optional editor session id filter.",
+                },
+                ArgSpec {
+                    name: "index",
+                    kind: ArgType::Integer,
+                    required: false,
+                    description: "Snapshot index for `get` (0 = newest, 1 = previous, ...).",
+                },
+            ],
+            enforce_policy: false,
+            annotations: ToolAnnotations::READ_ONLY,
         },
     ]
 }
@@ -179,156 +383,469 @@ fn write_tools() -> Vec<Tool> {
         Tool {
             name: "sheaf_v2_chapter",
             method: "chapter",
-            description: "Stamp a named Chapter boundary (optionally scoped and/or pinned).",
+            description: "Stamp a named Chapter boundary on the timeline (recommended at the start of every agent turn so the whole turn can be inspected or undone cleanly).",
             args: vec![
-                ArgSpec { name: "label", kind: ArgType::String, required: true },
-                ArgSpec { name: "scope", kind: ArgType::String, required: false },
-                ArgSpec { name: "pinned", kind: ArgType::Boolean, required: false },
+                ArgSpec {
+                    name: "label",
+                    kind: ArgType::String,
+                    required: true,
+                    description: "Non-empty Chapter label (e.g. \"before-auth-refactor\").",
+                },
+                ArgSpec {
+                    name: "scope",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Optional scope: \"all\" (default), \"actor:<name>\", or \"session:<key>\".",
+                },
+                ArgSpec {
+                    name: "pinned",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "When true, protects history at this boundary from retention GC.",
+                },
             ],
             enforce_policy: false,
+            annotations: ToolAnnotations::WRITE_SAFE,
         },
         Tool {
             name: "sheaf_v2_undo",
             method: "undo",
-            description: "Non-linear undo: turn target Sheets OFF while preserving later edits. Supports dry_run and enforces [agents].may_undo_actors.",
+            description: "Non-linear selective undo: turn target Sheets OFF while preserving later edits. Always preview with `dry_run: true` first. Enforces `[agents].may_undo_actors` and refuses unsaved editor buffers (`DirtyBuffer`).",
             args: vec![
-                ArgSpec { name: "chapter", kind: ArgType::String, required: false },
-                ArgSpec { name: "sheets", kind: ArgType::IntegerArray, required: false },
-                ArgSpec { name: "op_group", kind: ArgType::Integer, required: false },
-                ArgSpec { name: "path", kind: ArgType::String, required: false },
-                ArgSpec { name: "all_actors", kind: ArgType::Boolean, required: false },
-                ArgSpec { name: "force", kind: ArgType::Boolean, required: false },
-                ArgSpec { name: "dry_run", kind: ArgType::Boolean, required: false },
+                ArgSpec {
+                    name: "chapter",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Undo all Sheets in this Chapter span (preferred for reverting a turn).",
+                },
+                ArgSpec {
+                    name: "sheets",
+                    kind: ArgType::IntegerArray,
+                    required: false,
+                    description: "Specific SheetIds to turn OFF.",
+                },
+                ArgSpec {
+                    name: "op_group",
+                    kind: ArgType::Integer,
+                    required: false,
+                    description: "Undo all Sheets belonging to one multi-file OpGroup.",
+                },
+                ArgSpec {
+                    name: "path",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Restrict undo to files under this repo-relative path prefix.",
+                },
+                ArgSpec {
+                    name: "all_actors",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "Widen chapter undo to include all actors in the span (still subject to `[agents].may_undo_actors`).",
+                },
+                ArgSpec {
+                    name: "force",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "Override cascade/dirty-buffer hazards ONLY; never bypasses actor authorization.",
+                },
+                ArgSpec {
+                    name: "dry_run",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "Preview affected files, actors involved, and hazards without modifying disk.",
+                },
             ],
             enforce_policy: true,
+            annotations: ToolAnnotations::WRITE_SAFE,
         },
         Tool {
             name: "sheaf_v2_redo",
             method: "redo",
-            description: "Non-linear redo: turn target Sheets back ON. Supports dry_run and enforces [agents].may_undo_actors.",
+            description: "Non-linear selective redo: turn previously undone [OFF] Sheets back ON. Preview with `dry_run: true` first; enforces `[agents].may_undo_actors`.",
             args: vec![
-                ArgSpec { name: "chapter", kind: ArgType::String, required: false },
-                ArgSpec { name: "sheets", kind: ArgType::IntegerArray, required: false },
-                ArgSpec { name: "op_group", kind: ArgType::Integer, required: false },
-                ArgSpec { name: "path", kind: ArgType::String, required: false },
-                ArgSpec { name: "all_actors", kind: ArgType::Boolean, required: false },
-                ArgSpec { name: "force", kind: ArgType::Boolean, required: false },
-                ArgSpec { name: "dry_run", kind: ArgType::Boolean, required: false },
+                ArgSpec {
+                    name: "chapter",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Redo undone Sheets in this Chapter span.",
+                },
+                ArgSpec {
+                    name: "sheets",
+                    kind: ArgType::IntegerArray,
+                    required: false,
+                    description: "Specific undone SheetIds to turn back ON.",
+                },
+                ArgSpec {
+                    name: "op_group",
+                    kind: ArgType::Integer,
+                    required: false,
+                    description: "Redo all undone Sheets in this OpGroup.",
+                },
+                ArgSpec {
+                    name: "path",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Restrict redo to files under this repo-relative path prefix.",
+                },
+                ArgSpec {
+                    name: "all_actors",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "Widen chapter redo to all actors (still subject to authorization).",
+                },
+                ArgSpec {
+                    name: "force",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "Override cascade/dirty-buffer hazards ONLY; never bypasses authorization.",
+                },
+                ArgSpec {
+                    name: "dry_run",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "Preview affected files and hazards without modifying disk.",
+                },
             ],
             enforce_policy: true,
+            annotations: ToolAnnotations::WRITE_SAFE,
         },
         Tool {
             name: "sheaf_v2_rewind",
             method: "rewind",
-            description: "Linear rewind to a historical timeline reference or Lsn. Supports dry_run and enforces [agents].may_undo_actors.",
+            description: "Linear non-destructive rewind to an exact historical timeline ref or LSN. Prefer `sheaf_v2_undo` for selective rollback; always check `dry_run: true` first.",
             args: vec![
-                ArgSpec { name: "target", kind: ArgType::RefOrInteger, required: false },
-                ArgSpec { name: "lsn", kind: ArgType::Integer, required: false },
-                ArgSpec { name: "path", kind: ArgType::String, required: false },
-                ArgSpec { name: "replace_untracked", kind: ArgType::Boolean, required: false },
-                ArgSpec { name: "dry_run", kind: ArgType::Boolean, required: false },
+                ArgSpec {
+                    name: "target",
+                    kind: ArgType::RefOrInteger,
+                    required: false,
+                    description: "Timeline ref: LSN, \"@~N\", \"chapter:<label>\", \"branch:<name>\", or relative timestamp.",
+                },
+                ArgSpec {
+                    name: "lsn",
+                    kind: ArgType::Integer,
+                    required: false,
+                    description: "Explicit target LSN (alternative to `target`).",
+                },
+                ArgSpec {
+                    name: "path",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Restrict rewind to files under this repo-relative path prefix.",
+                },
+                ArgSpec {
+                    name: "replace_untracked",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "Allow replacing untracked files occupying a target path.",
+                },
+                ArgSpec {
+                    name: "force",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "Override dirty-buffer hazards ONLY; never bypasses actor authorization.",
+                },
+                ArgSpec {
+                    name: "dry_run",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "Preview affected files, actors, and hazards without modifying disk.",
+                },
             ],
             enforce_policy: true,
+            annotations: ToolAnnotations::WRITE_SAFE,
         },
         Tool {
             name: "sheaf_v2_compact",
             method: "compact",
-            description: "Compact (squash) historical Sheets in a range. Supports dry_run and enforces [agents].may_undo_actors.",
+            description: "Compact (squash) historical Sheets in a range while preserving actor provenance. Supports `dry_run: true` and enforces `[agents].may_undo_actors`.",
             args: vec![
-                ArgSpec { name: "range", kind: ArgType::String, required: false },
-                ArgSpec { name: "from", kind: ArgType::RefOrInteger, required: false },
-                ArgSpec { name: "to", kind: ArgType::RefOrInteger, required: false },
-                ArgSpec { name: "path", kind: ArgType::String, required: false },
-                ArgSpec { name: "merge_chapters", kind: ArgType::Boolean, required: false },
-                ArgSpec { name: "dry_run", kind: ArgType::Boolean, required: false },
+                ArgSpec {
+                    name: "range",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Range expression (e.g. \"chapter:start..@\").",
+                },
+                ArgSpec {
+                    name: "from",
+                    kind: ArgType::RefOrInteger,
+                    required: false,
+                    description: "Start timeline ref.",
+                },
+                ArgSpec {
+                    name: "to",
+                    kind: ArgType::RefOrInteger,
+                    required: false,
+                    description: "End timeline ref.",
+                },
+                ArgSpec {
+                    name: "path",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Restrict compaction to this repo-relative path prefix.",
+                },
+                ArgSpec {
+                    name: "merge_chapters",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "Allow compacting across Chapter boundaries.",
+                },
+                ArgSpec {
+                    name: "dry_run",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "Preview compaction without rewriting history.",
+                },
             ],
             enforce_policy: true,
+            annotations: ToolAnnotations::WRITE_DESTRUCTIVE,
         },
         Tool {
             name: "sheaf_v2_gc",
             method: "gc",
-            description: "Run retention and garbage collection (or dry_run preview).",
+            description: "Run retention garbage collection (respects pinned Chapters) or preview with `dry_run: true`.",
             args: vec![
-                ArgSpec { name: "dry_run", kind: ArgType::Boolean, required: false },
-                ArgSpec { name: "horizon_days", kind: ArgType::Integer, required: false },
+                ArgSpec {
+                    name: "dry_run",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "Preview what would be reclaimed without deleting blobs or segments.",
+                },
+                ArgSpec {
+                    name: "horizon_days",
+                    kind: ArgType::Integer,
+                    required: false,
+                    description: "Override retention horizon in days.",
+                },
             ],
             enforce_policy: false,
+            annotations: ToolAnnotations::WRITE_DESTRUCTIVE,
         },
         Tool {
             name: "sheaf_v2_branch",
             method: "branch",
-            description: "List, create, rename, or delete named branch snapshots.",
+            description: "List, create, rename, or delete lightweight named timeline branch snapshots.",
             args: vec![
-                ArgSpec { name: "action", kind: ArgType::String, required: true },
-                ArgSpec { name: "name", kind: ArgType::String, required: false },
-                ArgSpec { name: "new_name", kind: ArgType::String, required: false },
-                ArgSpec { name: "at", kind: ArgType::RefOrInteger, required: false },
+                ArgSpec {
+                    name: "action",
+                    kind: ArgType::Enum(&["list", "create", "rename", "delete"]),
+                    required: true,
+                    description: "Operation to perform on Sheaf branches.",
+                },
+                ArgSpec {
+                    name: "name",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Branch name (required for create, rename, delete).",
+                },
+                ArgSpec {
+                    name: "new_name",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "New branch name (required for rename).",
+                },
+                ArgSpec {
+                    name: "at",
+                    kind: ArgType::RefOrInteger,
+                    required: false,
+                    description: "Optional historical ref to branch at (defaults to live state).",
+                },
             ],
             enforce_policy: false,
+            annotations: ToolAnnotations::WRITE_SAFE,
         },
         Tool {
             name: "sheaf_v2_reconcile",
             method: "reconcile",
-            description: "Trigger synchronous worktree reconciliation on the daemon.",
+            description: "Trigger synchronous worktree reconciliation on the daemon so recent filesystem edits are guaranteed captured before reading log/diff or stamping a chapter.",
             args: vec![],
             enforce_policy: false,
+            annotations: ToolAnnotations::WRITE_SAFE,
         },
         Tool {
             name: "sheaf_v2_view",
             method: "view",
-            description: "Manage isolated overlay Views (list, spawn, diff, exec, apply, drop). Supports dry_run and verify hooks on apply.",
+            description: "Manage isolated copy-on-divergence overlay Views for speculative edits or parallel agent experiments without touching the main worktree.",
             args: vec![
-                ArgSpec { name: "action", kind: ArgType::String, required: true },
-                ArgSpec { name: "name", kind: ArgType::String, required: false },
-                ArgSpec { name: "no_git_worktree", kind: ArgType::Boolean, required: false },
-                ArgSpec { name: "path", kind: ArgType::String, required: false },
-                ArgSpec { name: "paths", kind: ArgType::StringArray, required: false },
-                ArgSpec { name: "command", kind: ArgType::StringArray, required: false },
-                ArgSpec { name: "timeout_s", kind: ArgType::Integer, required: false },
-                ArgSpec { name: "dry_run", kind: ArgType::Boolean, required: false },
-                ArgSpec { name: "force", kind: ArgType::Boolean, required: false },
-                ArgSpec { name: "verify", kind: ArgType::Boolean, required: false },
+                ArgSpec {
+                    name: "action",
+                    kind: ArgType::Enum(&["list", "spawn", "diff", "exec", "apply", "drop"]),
+                    required: true,
+                    description: "View lifecycle action.",
+                },
+                ArgSpec {
+                    name: "name",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "View name (required for spawn, diff, exec, apply, drop).",
+                },
+                ArgSpec {
+                    name: "no_git_worktree",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "For `spawn`: skip stub gitfile setup.",
+                },
+                ArgSpec {
+                    name: "path",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "For `diff`: optional repo-relative path prefix filter.",
+                },
+                ArgSpec {
+                    name: "paths",
+                    kind: ArgType::StringArray,
+                    required: false,
+                    description: "For `apply`: specific repo-relative paths to apply (defaults to all diverged paths).",
+                },
+                ArgSpec {
+                    name: "command",
+                    kind: ArgType::StringArray,
+                    required: false,
+                    description: "For `exec`: argv array to run inside the View root (e.g. [\"cargo\", \"test\"]).",
+                },
+                ArgSpec {
+                    name: "timeout_s",
+                    kind: ArgType::Integer,
+                    required: false,
+                    description: "For `exec`: timeout in seconds.",
+                },
+                ArgSpec {
+                    name: "dry_run",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "For `apply`: preview apply plan and verify hook without modifying main.",
+                },
+                ArgSpec {
+                    name: "force",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "For `apply`: override cascade hazards (never bypasses actor authorization).",
+                },
+                ArgSpec {
+                    name: "verify",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "For `apply`: override whether to run the `[verify]` hook inside the View before applying.",
+                },
             ],
             enforce_policy: true,
+            annotations: ToolAnnotations::WRITE_SAFE,
         },
         Tool {
             name: "sheaf_v2_verify",
             method: "verify",
-            description: "Run the configured [verify] command in the live worktree, a named View, or a fresh frozen scratch View.",
+            description: "Run the configured `[verify]` command (or explicit `command`) in the live worktree (advisory), inside a named View, or in a fresh frozen scratch View (`scratch: true`).",
             args: vec![
-                ArgSpec { name: "command", kind: ArgType::String, required: false },
-                ArgSpec { name: "timeout_s", kind: ArgType::Integer, required: false },
-                ArgSpec { name: "scratch", kind: ArgType::Boolean, required: false },
-                ArgSpec { name: "view", kind: ArgType::String, required: false },
+                ArgSpec {
+                    name: "command",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Shell command to run (defaults to `[verify].command` in `.sheaf/config.toml`).",
+                },
+                ArgSpec {
+                    name: "timeout_s",
+                    kind: ArgType::Integer,
+                    required: false,
+                    description: "Timeout in seconds.",
+                },
+                ArgSpec {
+                    name: "scratch",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "When true, runs inside a fresh ephemeral frozen View so concurrent edits cannot taint results.",
+                },
+                ArgSpec {
+                    name: "view",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Run inside this named existing View.",
+                },
             ],
             enforce_policy: false,
+            annotations: ToolAnnotations::WRITE_SAFE,
         },
         Tool {
             name: "sheaf_v2_commit",
             method: "commit",
-            description: "Record a Sheaf commit frame and invoke `git commit` (supports dry_run).",
+            description: "Record a Sheaf commit frame spanning recent Sheets and invoke `git commit` (supports `dry_run: true`).",
             args: vec![
-                ArgSpec { name: "range", kind: ArgType::String, required: false },
-                ArgSpec { name: "from", kind: ArgType::RefOrInteger, required: false },
-                ArgSpec { name: "to", kind: ArgType::RefOrInteger, required: false },
-                ArgSpec { name: "git_args", kind: ArgType::StringArray, required: false },
-                ArgSpec { name: "dry_run", kind: ArgType::Boolean, required: false },
+                ArgSpec {
+                    name: "range",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Timeline range covered by the commit frame.",
+                },
+                ArgSpec {
+                    name: "from",
+                    kind: ArgType::RefOrInteger,
+                    required: false,
+                    description: "Start timeline ref for the commit frame.",
+                },
+                ArgSpec {
+                    name: "to",
+                    kind: ArgType::RefOrInteger,
+                    required: false,
+                    description: "End timeline ref for the commit frame.",
+                },
+                ArgSpec {
+                    name: "git_args",
+                    kind: ArgType::StringArray,
+                    required: false,
+                    description: "Arguments forwarded to `git commit` (e.g. [\"-m\", \"feat: ...\"]).",
+                },
+                ArgSpec {
+                    name: "dry_run",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "Preview the commit frame without running `git commit`.",
+                },
             ],
             enforce_policy: false,
+            annotations: ToolAnnotations::WRITE_SAFE,
         },
         Tool {
             name: "sheaf_v2_purge",
             method: "purge",
-            description: "Redact secret bytes across all WAL history, snapshots, blobs, ring, and optionally live files via an atomic generation switch.",
+            description: "Permanently redact secret bytes across all WAL generations, snapshots, blobs, recovery ring, drafts, and optionally live files via an atomic generation switch. Always run with `dry_run: true` first.",
             args: vec![
-                ArgSpec { name: "pattern", kind: ArgType::String, required: false },
-                ArgSpec { name: "sheet", kind: ArgType::Integer, required: false },
-                ArgSpec { name: "regex", kind: ArgType::Boolean, required: false },
-                ArgSpec { name: "live", kind: ArgType::Boolean, required: false },
-                ArgSpec { name: "dry_run", kind: ArgType::Boolean, required: false },
-                ArgSpec { name: "delete_undecodable_quarantine", kind: ArgType::Boolean, required: false },
+                ArgSpec {
+                    name: "pattern",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Literal or regex secret pattern to redact.",
+                },
+                ArgSpec {
+                    name: "sheet",
+                    kind: ArgType::Integer,
+                    required: false,
+                    description: "Specific SheetId whose inserted bytes to redact.",
+                },
+                ArgSpec {
+                    name: "regex",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "Interpret `pattern` as a regex instead of a literal string.",
+                },
+                ArgSpec {
+                    name: "live",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "Also redact matched bytes in live worktree files.",
+                },
+                ArgSpec {
+                    name: "dry_run",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "Preview matched Sheets and projections without modifying the store.",
+                },
+                ArgSpec {
+                    name: "delete_undecodable_quarantine",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "Explicitly authorize deleting undecodable quarantined WAL tails.",
+                },
             ],
             enforce_policy: false,
+            annotations: ToolAnnotations::WRITE_DESTRUCTIVE,
         },
     ]
 }
@@ -338,7 +855,89 @@ fn tool_definitions(config: &ServerConfig) -> Vec<Tool> {
     if config.allow_write {
         tools.extend(write_tools());
     }
+    if config.dynamic_root {
+        for tool in &mut tools {
+            tool.args.push(ArgSpec {
+                name: "root",
+                kind: ArgType::String,
+                required: false,
+                description: "Path to or inside a Sheaf v2 repository (defaults to the server's current working directory).",
+            });
+        }
+    }
     tools
+}
+
+/// Validates that `path` is a directory containing a supported Sheaf v2 store;
+/// legacy v1 and unknown layouts are strictly refused.
+pub fn validate_v2_root(path: &Path) -> Result<PathBuf, String> {
+    let canonical = path
+        .canonicalize()
+        .map_err(|err| format!("cannot resolve --root {}: {err}", path.display()))?;
+    if !canonical.is_dir() {
+        return Err(format!("--root is not a directory: {}", canonical.display()));
+    }
+    match probe(&canonical) {
+        Ok(StoreProbe::V2 { .. }) => Ok(canonical),
+        Ok(StoreProbe::Legacy) => Err(format!(
+            "legacy v1 store at {}; sheaf-mcp refuses v1 stores and never falls back to the v1 protocol. Archive it with `sheaf init --archive-legacy`.",
+            canonical.join(".sheaf").display()
+        )),
+        Ok(StoreProbe::Unrecognized { reason }) => {
+            Err(format!("unrecognized store at {}: {reason}", canonical.display()))
+        }
+        Ok(StoreProbe::Absent) => Err(format!(
+            "no sheaf store at {}; run `sheaf init` first",
+            canonical.display()
+        )),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+/// Walks upward from `start` to find the nearest Sheaf store root, strictly
+/// refusing legacy v1 or unrecognized stores.
+pub fn find_v2_root(start: &Path) -> Result<PathBuf, String> {
+    let canonical = start
+        .canonicalize()
+        .map_err(|err| format!("cannot resolve root {}: {err}", start.display()))?;
+    let mut cur = if canonical.is_file() {
+        canonical
+            .parent()
+            .ok_or_else(|| format!("invalid path: {}", canonical.display()))?
+            .to_path_buf()
+    } else {
+        canonical
+    };
+    loop {
+        match probe(&cur) {
+            Ok(StoreProbe::V2 { .. }) => return Ok(cur),
+            Ok(StoreProbe::Legacy) => {
+                return Err(format!(
+                    "legacy v1 store at {}; sheaf-mcp refuses v1 stores. Archive it with `sheaf init --archive-legacy`.",
+                    cur.join(".sheaf").display()
+                ));
+            }
+            Ok(StoreProbe::Unrecognized { reason }) => {
+                return Err(format!("unrecognized store at {}: {reason}", cur.display()));
+            }
+            Ok(StoreProbe::Absent) => {
+                let Some(parent) = cur.parent() else {
+                    return Err(format!(
+                        "no Sheaf v2 store found at or above {}; run `sheaf init` first",
+                        start.display()
+                    ));
+                };
+                if parent == cur {
+                    return Err(format!(
+                        "no Sheaf v2 store found at or above {}; run `sheaf init` first",
+                        start.display()
+                    ));
+                }
+                cur = parent.to_path_buf();
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+    }
 }
 
 enum MessageIn {
@@ -348,15 +947,24 @@ enum MessageIn {
     Eof,
 }
 
-/// Serve stdin/stdout until EOF or a write failure (client gone).
+/// Serve stdin/stdout pinned to a single validated v2 repository root.
 pub fn run(root: &Path) -> io::Result<()> {
-    let config = ServerConfig::from_env();
+    run_loop(Some(root), ServerConfig::from_env(false))
+}
+
+/// Serve stdin/stdout in dynamic multi-repo mode (`--dynamic`): each tool call
+/// resolves the nearest v2 repository from its optional `root` argument or CWD.
+pub fn run_dynamic() -> io::Result<()> {
+    run_loop(None, ServerConfig::from_env(true))
+}
+
+fn run_loop(pinned_root: Option<&Path>, config: ServerConfig) -> io::Result<()> {
     let stdin = io::stdin();
     let mut reader = io::BufReader::new(stdin.lock());
     let stdout = io::stdout();
     let mut stdout = stdout.lock();
     let next_id = AtomicU64::new(0);
-    let mut session_registered = false;
+    let mut registered_roots: HashSet<PathBuf> = HashSet::new();
     loop {
         match read_message(&mut reader)? {
             MessageIn::Eof => return Ok(()),
@@ -383,10 +991,10 @@ pub fn run(root: &Path) -> io::Result<()> {
             MessageIn::Line(line) => dispatch(
                 &mut stdout,
                 &line,
-                root,
+                pinned_root,
                 &config,
                 &next_id,
-                &mut session_registered,
+                &mut registered_roots,
             )?,
         }
         stdout.flush()?;
@@ -397,9 +1005,9 @@ fn ensure_session_registered(
     root: &Path,
     config: &ServerConfig,
     next_id: &AtomicU64,
-    registered: &mut bool,
+    registered_roots: &mut HashSet<PathBuf>,
 ) {
-    if !config.allow_write || *registered {
+    if !config.allow_write || registered_roots.contains(root) {
         return;
     }
     let request = Request {
@@ -413,7 +1021,7 @@ fn ensure_session_registered(
     };
     if let Ok(resp) = call(root, &request) {
         if resp.error.is_none() {
-            *registered = true;
+            registered_roots.insert(root.to_path_buf());
         }
     }
 }
@@ -470,10 +1078,10 @@ fn finish_line(buf: &[u8]) -> io::Result<Option<MessageIn>> {
 fn dispatch(
     stdout: &mut impl Write,
     line: &str,
-    root: &Path,
+    pinned_root: Option<&Path>,
     config: &ServerConfig,
     next_id: &AtomicU64,
-    session_registered: &mut bool,
+    registered_roots: &mut HashSet<PathBuf>,
 ) -> io::Result<()> {
     let message: Value = match serde_json::from_str(line) {
         Ok(value) => value,
@@ -530,8 +1138,10 @@ fn dispatch(
     let params = object.get("params").cloned().unwrap_or_else(|| json!({}));
     match method {
         "initialize" => {
-            ensure_session_registered(root, config, next_id, session_registered);
-            send_result(stdout, &id, &initialize_result(root, config))
+            if let Some(root) = pinned_root {
+                ensure_session_registered(root, config, next_id, registered_roots);
+            }
+            send_result(stdout, &id, &initialize_result(pinned_root, config))
         }
         "ping" => send_result(stdout, &id, &json!({})),
         "tools/list" => send_result(stdout, &id, &tools_list_result(config)),
@@ -539,10 +1149,10 @@ fn dispatch(
             stdout,
             &id,
             &params,
-            root,
+            pinned_root,
             config,
             next_id,
-            session_registered,
+            registered_roots,
         ),
         _ => send_error(
             stdout,
@@ -554,21 +1164,30 @@ fn dispatch(
     }
 }
 
-fn initialize_result(root: &Path, config: &ServerConfig) -> Value {
+fn initialize_result(pinned_root: Option<&Path>, config: &ServerConfig) -> Value {
     let mut sheaf = json!({
         "protocol_version": PROTOCOL_VERSION,
         "tool_set": if config.allow_write { "v2_read_write" } else { "v2_read_only" },
         "allow_write": config.allow_write,
-        "root": root.display().to_string(),
+        "dynamic_root": config.dynamic_root,
     });
+    if let Some(root) = pinned_root {
+        sheaf["root"] = json!(root.display().to_string());
+    }
     if config.allow_write {
         sheaf["actor"] = json!(config.actor);
         sheaf["session"] = json!(config.session);
     }
+    let instructions = if config.allow_write {
+        "Sheaf v2 records local worktree history beneath Git. Start every editing turn with `sheaf_v2_chapter`, check `sheaf_v2_status` for open conflicts or unsaved editor `dirty_buffers`, preview every mutation with `dry_run: true`, prefer selective `sheaf_v2_undo` (by chapter/sheets/op_group) over `sheaf_v2_rewind`, and use `sheaf_v2_view` for speculative experiments."
+    } else {
+        "Sheaf v2 read-only MCP server. Inspect worktree timeline (`sheaf_v2_status`, `sheaf_v2_log`, `sheaf_v2_diff`), search live and undone history (`sheaf_v2_grep`), inspect unsaved editor drafts (`sheaf_v2_drafts`), and check store integrity (`sheaf_v2_doctor`). Set SHEAF_MCP_ALLOW_WRITE=1 to enable write tools."
+    };
     json!({
         "protocolVersion": MCP_PROTOCOL_VERSION,
         "capabilities": { "tools": { "listChanged": false } },
         "serverInfo": { "name": "sheaf-mcp", "version": env!("CARGO_PKG_VERSION") },
+        "instructions": instructions,
         "sheaf": sheaf,
     })
 }
@@ -597,6 +1216,7 @@ fn tools_list_result(config: &ServerConfig) -> Value {
                 "name": tool.name,
                 "description": tool.description,
                 "inputSchema": input_schema,
+                "annotations": tool.annotations.to_json(),
             })
         })
         .collect();
@@ -607,10 +1227,10 @@ fn tools_call(
     stdout: &mut impl Write,
     id: &Value,
     params: &Value,
-    root: &Path,
+    pinned_root: Option<&Path>,
     config: &ServerConfig,
     next_id: &AtomicU64,
-    session_registered: &mut bool,
+    registered_roots: &mut HashSet<PathBuf>,
 ) -> io::Result<()> {
     let name = match params.get("name").and_then(Value::as_str) {
         Some(name) => name.to_owned(),
@@ -661,8 +1281,35 @@ fn tools_call(
         Err(message) => return send_error(stdout, id, -32602, &message, None),
     };
 
+    // Resolve the target v2 repository root (pinned or dynamic).
+    let resolved_root: PathBuf = if let Some(root) = pinned_root {
+        root.to_path_buf()
+    } else {
+        let requested = validated
+            .as_object_mut()
+            .and_then(|map| map.remove("root"))
+            .and_then(|val| val.as_str().map(PathBuf::from));
+        let start = match requested {
+            Some(p) => p,
+            None => match std::env::current_dir() {
+                Ok(cwd) => cwd,
+                Err(err) => {
+                    return send_tool_error(
+                        stdout,
+                        id,
+                        &format!("cannot determine current working directory: {err}"),
+                    );
+                }
+            },
+        };
+        match find_v2_root(&start) {
+            Ok(root) => root,
+            Err(message) => return send_tool_error(stdout, id, &message),
+        }
+    };
+
     if config.allow_write {
-        ensure_session_registered(root, config, next_id, session_registered);
+        ensure_session_registered(&resolved_root, config, next_id, registered_roots);
     }
     if tool.enforce_policy {
         if let Some(map) = validated.as_object_mut() {
@@ -678,7 +1325,7 @@ fn tools_call(
         method: tool.method.to_owned(),
         params: validated,
     };
-    match call(root, &request) {
+    match call(&resolved_root, &request) {
         Ok(response) if response.version == PROTOCOL_VERSION => match response.error {
             Some(err) => {
                 let mut text = format!("{}: {}", err.code, err.message);
@@ -701,7 +1348,7 @@ fn tools_call(
                 response.version, PROTOCOL_VERSION
             ),
         ),
-        Err(err) => send_tool_error(stdout, id, &connection_diagnosis(root, &err)),
+        Err(err) => send_tool_error(stdout, id, &connection_diagnosis(&resolved_root, &err)),
     }
 }
 
@@ -735,6 +1382,23 @@ fn validate_arguments(tool: &Tool, arguments: &Value) -> Result<Value, String> {
                     validated.insert(key.clone(), json!(text));
                 }
                 None => return Err(format!("invalid params: `{key}` must be a string")),
+            },
+            ArgType::Enum(allowed) => match value.as_str() {
+                Some(text) if allowed.contains(&text) => {
+                    validated.insert(key.clone(), json!(text));
+                }
+                Some(other) => {
+                    return Err(format!(
+                        "invalid params: `{key}` must be one of {:?}, got {other:?}",
+                        allowed
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "invalid params: `{key}` must be a string in {:?}",
+                        allowed
+                    ));
+                }
             },
             ArgType::Integer => match value.as_u64() {
                 Some(number) => {

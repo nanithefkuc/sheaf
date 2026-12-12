@@ -1,39 +1,54 @@
-//! `sheaf-mcp` binary entry: require an explicit v2 root, initialize stderr
-//! logging once, then serve JSON-RPC on stdio.
+//! `sheaf-mcp` binary entry: validate a v2 root (or run in `--dynamic`
+//! multi-repo mode), initialize stderr logging once, then serve MCP JSON-RPC
+//! on stdio.
 
 use sheaf_mcp::server;
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
-use sheaf_store::format::{StoreProbe, probe};
 
 #[derive(Parser)]
 #[command(
     name = "sheaf-mcp",
     version,
-    about = "Sheaf v2 MCP stdio server: strictly read-only tools over the versioned v2 control protocol"
+    about = "Sheaf v2 MCP stdio server: read-only by default, write-gated with SHEAF_MCP_ALLOW_WRITE=1"
 )]
 struct Cli {
-    /// Repository root to serve (required). Must contain a supported v2
-    /// store; legacy v1 roots are refused.
-    #[arg(short = 'C', long = "root", value_name = "PATH")]
-    root: PathBuf,
+    /// Repository root to serve. Must contain a supported v2 store; legacy v1
+    /// roots are refused. Required unless `--dynamic` is set.
+    #[arg(short = 'C', long = "root", value_name = "PATH", conflicts_with = "dynamic")]
+    root: Option<PathBuf>,
+
+    /// Dynamic multi-repo mode: resolve the nearest Sheaf v2 repository per
+    /// tool call from each tool's optional `root` argument (or current working
+    /// directory). Legacy v1 stores are still strictly refused.
+    #[arg(long)]
+    dynamic: bool,
 }
 
 fn main() -> ExitCode {
     init_logging();
     let cli = Cli::parse();
-    let root = match validate_root(&cli.root) {
-        Ok(root) => root,
-        Err(message) => {
-            eprintln!("sheaf-mcp: {message}");
+    let result = if cli.dynamic {
+        server::run_dynamic()
+    } else {
+        let Some(root_arg) = cli.root else {
+            eprintln!("sheaf-mcp: --root <PATH> (or --dynamic) is required");
             return ExitCode::FAILURE;
-        }
+        };
+        let root = match server::validate_v2_root(&root_arg) {
+            Ok(root) => root,
+            Err(message) => {
+                eprintln!("sheaf-mcp: {message}");
+                return ExitCode::FAILURE;
+            }
+        };
+        server::run(&root)
     };
-    match server::run(&root) {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         // Client disconnected: a clean end, not a failure.
         Err(err) if err.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
@@ -41,32 +56,6 @@ fn main() -> ExitCode {
             eprintln!("sheaf-mcp: stdio failure: {err}");
             ExitCode::FAILURE
         }
-    }
-}
-
-/// The served root must be a supported v2 store; v1 and unknown layouts are
-/// refused at startup, never silently served.
-fn validate_root(path: &Path) -> Result<PathBuf, String> {
-    let canonical = path
-        .canonicalize()
-        .map_err(|err| format!("cannot resolve --root {}: {err}", path.display()))?;
-    if !canonical.is_dir() {
-        return Err(format!("--root is not a directory: {}", canonical.display()));
-    }
-    match probe(&canonical) {
-        Ok(StoreProbe::V2 { .. }) => Ok(canonical),
-        Ok(StoreProbe::Legacy) => Err(format!(
-            "legacy v1 store at {}; sheaf-mcp refuses v1 stores and never falls back to the v1 protocol. Archive it with `sheaf init --archive-legacy`.",
-            canonical.join(".sheaf").display()
-        )),
-        Ok(StoreProbe::Unrecognized { reason }) => {
-            Err(format!("unrecognized store at {}: {reason}", canonical.display()))
-        }
-        Ok(StoreProbe::Absent) => Err(format!(
-            "no sheaf store at {}; run `sheaf init` first",
-            canonical.display()
-        )),
-        Err(err) => Err(err.to_string()),
     }
 }
 

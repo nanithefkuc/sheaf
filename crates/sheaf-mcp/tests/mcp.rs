@@ -212,6 +212,7 @@ fn tools_list_is_versioned_and_read_only() {
         "sheaf_v2_doctor",
         "sheaf_v2_recover",
         "sheaf_v2_grep",
+        "sheaf_v2_drafts",
     ];
     expected.sort();
     let mut got = names.clone();
@@ -220,6 +221,16 @@ fn tools_list_is_versioned_and_read_only() {
     for tool in tools {
         assert_eq!(tool["inputSchema"]["additionalProperties"], json!(false));
         assert_eq!(tool["inputSchema"]["type"], json!("object"));
+        assert_eq!(tool["annotations"]["readOnlyHint"], json!(true));
+        assert_eq!(tool["annotations"]["destructiveHint"], json!(false));
+        let props = tool["inputSchema"]["properties"].as_object().unwrap();
+        for (arg_name, schema) in props {
+            assert!(
+                schema["description"].as_str().is_some_and(|s| !s.is_empty()),
+                "missing description for arg `{arg_name}` on `{}`",
+                tool["name"]
+            );
+        }
         let name = tool["name"].as_str().unwrap();
         assert!(name.starts_with("sheaf_v2_"), "versioned tool names required: {name}");
         for forbidden in ["undo", "redo", "chapter", "rewind", "up", "down", "shutdown"] {
@@ -299,6 +310,14 @@ fn tools_call_rejects_bad_params_and_method_injection() {
                  "params": { "name": "sheaf_v2_diff", "arguments": { "from": 1.5 } } }),
     );
     expect_error(&mut server, json!(4), -32602);
+
+    // Enum enforcement: read-only drafts tool must reject write actions (`put`/`clear`).
+    send(
+        &mut server,
+        &json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                 "params": { "name": "sheaf_v2_drafts", "arguments": { "action": "clear" } } }),
+    );
+    expect_error(&mut server, json!(5), -32602);
 }
 
 #[test]
@@ -618,6 +637,131 @@ fn write_mode_exposes_mutating_tools_and_enforces_agent_permissions() {
     assert_eq!(gc["result"]["isError"], json!(false), "gc failed: {gc}");
     let pins = gc["result"]["structuredContent"]["pinned_chapters"].as_array().unwrap();
     assert!(pins.iter().any(|p| p["label"] == "turn-1"), "pinned chapter missing: {gc}");
+
+    // Exact per-sheet diff via MCP returns distinct before/after for the edit sheet.
+    send(
+        &mut server,
+        &json!({ "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                 "params": { "name": "sheaf_v2_diff",
+                             "arguments": { "sheet": newest_sheet } } }),
+    );
+    let sdiff = recv(&server);
+    assert_eq!(sdiff["result"]["isError"], json!(false), "sheet diff failed: {sdiff}");
+    let f = &sdiff["result"]["structuredContent"]["files"][0];
+    assert_eq!(f["changed"], json!(true));
+    assert_ne!(f["before"]["text"], f["after"]["text"]);
+
+    drop(daemon);
+}
+
+#[test]
+fn dynamic_mode_resolves_v2_subdirectories_and_refuses_v1() {
+    let repo = initialized_repo();
+    let subdir = repo.path().join("nested/dir");
+    std::fs::create_dir_all(&subdir).expect("mkdir nested");
+
+    let mut daemon_cmd = Command::new(sheafd_bin());
+    let daemon = DaemonGuard(
+        daemon_cmd
+            .args([
+                "run",
+                "--root",
+                &repo.path().display().to_string(),
+                "--backend",
+                "watcher",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sheafd"),
+    );
+
+    // Spawn sheaf-mcp in --dynamic mode (no --root required).
+    let mut child = Command::new(mcp_bin())
+        .arg("--dynamic")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn sheaf-mcp --dynamic");
+    let stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (sender, received) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let reader = std::io::BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            if sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut server = Server {
+        child,
+        stdin,
+        received,
+        reader: Some(reader),
+    };
+
+    // initialize advertises dynamic_root: true and non-empty instructions.
+    send(&mut server, &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }));
+    let init = recv(&server);
+    assert_eq!(init["result"]["sheaf"]["dynamic_root"], json!(true));
+    assert!(init["result"]["instructions"].as_str().is_some_and(|s| !s.is_empty()));
+
+    // tools/list includes optional `root` argument on every tool.
+    send(&mut server, &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }));
+    let list = recv(&server);
+    for tool in list["result"]["tools"].as_array().unwrap() {
+        assert!(
+            tool["inputSchema"]["properties"].get("root").is_some(),
+            "dynamic mode must expose `root` property on {}",
+            tool["name"]
+        );
+    }
+
+    // Wait for daemon readiness via nested subdirectory `root`.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        send(
+            &mut server,
+            &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                     "params": { "name": "sheaf_v2_status",
+                                 "arguments": { "root": subdir.display().to_string() } } }),
+        );
+        let resp = recv(&server);
+        if resp["result"]["isError"] == json!(false) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "daemon never ready via dynamic root: {resp}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    // Read-only drafts list works cleanly.
+    send(
+        &mut server,
+        &json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                 "params": { "name": "sheaf_v2_drafts",
+                             "arguments": { "action": "list", "root": subdir.display().to_string() } } }),
+    );
+    let drafts = recv(&server);
+    assert_eq!(drafts["result"]["isError"], json!(false), "drafts list failed: {drafts}");
+    assert_eq!(drafts["result"]["structuredContent"]["drafts"], json!([]));
+
+    // Legacy v1 root passed to dynamic mode is strictly refused.
+    let v1 = tempfile::tempdir().expect("temp v1");
+    std::fs::create_dir(v1.path().join(".sheaf")).unwrap();
+    std::fs::write(v1.path().join(".sheaf/config.toml"), "format_version = 2\n").unwrap();
+    send(
+        &mut server,
+        &json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                 "params": { "name": "sheaf_v2_status",
+                             "arguments": { "root": v1.path().display().to_string() } } }),
+    );
+    let v1_resp = recv(&server);
+    assert_eq!(v1_resp["result"]["isError"], json!(true));
+    let msg = v1_resp["result"]["content"][0]["text"].as_str().unwrap().to_lowercase();
+    assert!(msg.contains("legacy") || msg.contains("v1"), "unexpected error: {msg}");
 
     drop(daemon);
 }

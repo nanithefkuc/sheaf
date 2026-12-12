@@ -1,6 +1,6 @@
 [package]
 name = "sheaf-mcp"
-description = "Sheaf v2 MCP stdio server: strictly read-only tools over the v2 control protocol"
+description = "Sheaf v2 MCP stdio server: read-only by default, write-gated with SHEAF_MCP_ALLOW_WRITE=1"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
