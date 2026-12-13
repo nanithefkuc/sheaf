@@ -189,6 +189,12 @@ impl Backing {
 
     /// `renameat2(dirfd, from, dirfd, to, 0)` — same-filesystem rename.
     pub fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.rename_flags(from, to, 0)
+    }
+
+    /// `renameat2(dirfd, from, dirfd, to, flags)` — same-filesystem rename
+    /// supporting Linux `RENAME_NOREPLACE` and `RENAME_EXCHANGE`.
+    pub fn rename_flags(&self, from: &Path, to: &Path, flags: u32) -> io::Result<()> {
         let from_c = c_path(from)?;
         let to_c = c_path(to)?;
         let rc = unsafe {
@@ -197,7 +203,7 @@ impl Backing {
                 from_c.as_ptr(),
                 self.raw(),
                 to_c.as_ptr(),
-                0u32,
+                flags,
             )
         };
         if rc < 0 {

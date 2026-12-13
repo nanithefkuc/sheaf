@@ -871,10 +871,6 @@ fn dispatch(
                 return;
             }
             let arg = unsafe { read_pod::<WireRename2In>(body) };
-            if arg.flags != 0 {
-                reply_err(fd, unique, libc::ENOSYS);
-                return;
-            }
             let rest = &body[size_of::<WireRename2In>()..];
             let Some((old_name, rest)) = split_cstr(rest) else {
                 reply_err(fd, unique, libc::EINVAL);
@@ -884,11 +880,12 @@ fn dispatch(
                 reply_err(fd, unique, libc::EINVAL);
                 return;
             };
-            match vfs.rename(
+            match vfs.rename_flags(
                 hdr.nodeid,
                 OsStr::from_bytes(old_name),
                 arg.newdir,
                 OsStr::from_bytes(new_name),
+                arg.flags,
                 hdr.pid,
             ) {
                 Ok(()) => reply_ok(fd, unique),

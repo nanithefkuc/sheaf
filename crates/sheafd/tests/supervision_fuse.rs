@@ -439,3 +439,195 @@ fn fuse_reconcile_and_concurrent_mutations_keep_mount_alive() {
     let exit = daemon.0.wait().expect("daemon exits");
     assert!(exit.success(), "clean shutdown: {exit}");
 }
+
+#[test]
+fn fuse_view_apply_and_undo_redo_commit_cleanly_without_orphans() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().to_path_buf();
+    std::fs::create_dir_all(root.join("api")).unwrap();
+    std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
+    std::fs::write(root.join("Cargo.lock"), "# lock v1\n").unwrap();
+    std::fs::write(root.join("api/surface.py"), "VERSION = 1\n").unwrap();
+    init_store(&root);
+    let mut daemon = spawn_daemon(&root, "watcher", None);
+    wait_daemon(&root);
+
+    let up = call_ok(&root, "up", json!({"force": false}));
+    assert_eq!(up["mounted"], json!(true), "up: {up}");
+    wait_mounted(&root);
+
+    call_ok(&root, "chapter", json!({"label": "start-v5-development"}));
+    let spawned = call_ok(
+        &root,
+        "view",
+        json!({
+            "action": "spawn",
+            "name": "uow-00-workspace",
+            "no_git_worktree": true
+        }),
+    );
+    let view_root = std::path::PathBuf::from(
+        spawned["view"]["root"].as_str().expect("view root path"),
+    );
+
+    // Modify existing files and create new files in new directories inside the View,
+    // plus an unselected file to ensure selective apply works cleanly.
+    std::fs::write(
+        view_root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/fgf-core\"]\n",
+    )
+    .unwrap();
+    std::fs::write(view_root.join("Cargo.lock"), "# lock v2\n").unwrap();
+    std::fs::write(view_root.join("api/surface.py"), "VERSION = 2\n").unwrap();
+    std::fs::create_dir_all(view_root.join("crates/fgf-core/src")).unwrap();
+    std::fs::write(
+        view_root.join("crates/fgf-core/Cargo.toml"),
+        "[package]\nname = \"fgf-core\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        view_root.join("crates/fgf-core/src/lib.rs"),
+        "pub fn hello() -> u32 { 42 }\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(view_root.join("api/__pycache__")).unwrap();
+    std::fs::write(view_root.join("api/__pycache__/surface.pyc"), b"\x00pyc").unwrap();
+
+    let diff = call_ok(&root, "view", json!({"action": "diff", "name": "uow-00-workspace"}));
+    assert!(
+        diff["synced_commits"].as_u64().unwrap_or(0) >= 5,
+        "view diff synced edits: {diff}"
+    );
+
+    call_ok(&root, "chapter", json!({"label": "before-apply-uow-00-workspace"}));
+
+    let selected = json!([
+        "Cargo.lock",
+        "Cargo.toml",
+        "api/surface.py",
+        "crates/fgf-core/Cargo.toml",
+        "crates/fgf-core/src/lib.rs"
+    ]);
+    let preview = call_ok(
+        &root,
+        "view",
+        json!({
+            "action": "apply",
+            "name": "uow-00-workspace",
+            "dry_run": true,
+            "paths": selected
+        }),
+    );
+    assert_eq!(preview["empty"], json!(false), "preview: {preview}");
+
+    // Apply under FUSE exercises both RENAME_EXCHANGE (modified files) and
+    // RENAME_NOREPLACE (created files).
+    let applied = call_ok(
+        &root,
+        "view",
+        json!({
+            "action": "apply",
+            "name": "uow-00-workspace",
+            "dry_run": false,
+            "paths": selected
+        }),
+    );
+    assert_eq!(applied["drift"], json!([]), "apply drift: {applied}");
+    assert_eq!(
+        applied["applied"].as_array().map(|a| a.len()),
+        Some(5),
+        "all 5 selected paths applied: {applied}"
+    );
+
+    // Live FUSE worktree reflects every applied edit and omits the unselected file.
+    assert_eq!(
+        std::fs::read_to_string(root.join("Cargo.lock")).unwrap(),
+        "# lock v2\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("Cargo.toml")).unwrap(),
+        "[workspace]\nmembers = [\"crates/fgf-core\"]\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("api/surface.py")).unwrap(),
+        "VERSION = 2\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("crates/fgf-core/src/lib.rs")).unwrap(),
+        "pub fn hello() -> u32 { 42 }\n"
+    );
+    assert!(!root.join("api/__pycache__/surface.pyc").exists());
+
+    // No orphaned .sheaf-txn-* staging dirs, doctor is clean, mount stays healthy.
+    let leftover_staging: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".sheaf-txn-"))
+        .collect();
+    assert!(
+        leftover_staging.is_empty(),
+        "no leftover staging dirs: {leftover_staging:?}"
+    );
+
+    let doctor = call_ok(&root, "doctor", json!({}));
+    assert_eq!(doctor["clean"], json!(true), "doctor after apply: {doctor}");
+    assert_eq!(doctor["pending_transactions"], json!([]), "doctor: {doctor}");
+
+    let status = call_ok(&root, "status", json!({}));
+    assert_eq!(status["backend"], json!("fuse"), "status: {status}");
+    assert_eq!(status["mount"]["mounted"], json!(true), "status: {status}");
+    assert_eq!(
+        status["capture"]["commit_uncertain"],
+        json!(false),
+        "status: {status}"
+    );
+
+    // Rewind to before-apply under FUSE exercises RENAME_NOREPLACE (removes of
+    // newly created files) + RENAME_EXCHANGE (restores of modified files).
+    let rewound = call_ok(
+        &root,
+        "rewind",
+        json!({"target": "chapter:before-apply-uow-00-workspace"}),
+    );
+    assert_eq!(rewound["drift"], json!([]), "rewind drift: {rewound}");
+    assert_eq!(
+        rewound["applied"].as_array().map(|a| a.len()),
+        Some(5),
+        "rewind applied 5 paths: {rewound}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("Cargo.lock")).unwrap(),
+        "# lock v1\n"
+    );
+    assert!(!root.join("crates/fgf-core/src/lib.rs").exists());
+    assert!(!root.join("crates/fgf-core/Cargo.toml").exists());
+
+    // Direct edit through FUSE + undo + redo exercises RENAME_EXCHANGE both ways.
+    call_ok(&root, "chapter", json!({"label": "before-direct-edit"}));
+    std::fs::write(root.join("Cargo.lock"), "# lock v3\n").unwrap();
+    call_ok(&root, "reconcile", json!({}));
+    let undo = call_ok(&root, "undo", json!({"chapter": "before-direct-edit"}));
+    assert_eq!(undo["drift"], json!([]), "undo drift: {undo}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("Cargo.lock")).unwrap(),
+        "# lock v1\n"
+    );
+    let redo = call_ok(&root, "redo", json!({"chapter": "before-direct-edit"}));
+    assert_eq!(redo["drift"], json!([]), "redo drift: {redo}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("Cargo.lock")).unwrap(),
+        "# lock v3\n"
+    );
+
+    call_ok(
+        &root,
+        "view",
+        json!({"action": "drop", "name": "uow-00-workspace"}),
+    );
+    let down = call_ok(&root, "down", json!({"lazy": false}));
+    assert_eq!(down["unmounted"], json!(true), "down: {down}");
+    wait_watcher_restored(&root);
+    shutdown_daemon(&root);
+    let exit = daemon.0.wait().expect("daemon exits");
+    assert!(exit.success(), "clean shutdown: {exit}");
+}

@@ -28,7 +28,7 @@
 //! never restarts the loop, and the path stays pending.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use sheaf_core::dirop::RelPath;
 use sheaf_core::ids::{Lsn, TxnId};
@@ -51,8 +51,25 @@ pub enum MaterializeError {
     Blob(#[from] BlobStoreError),
     #[error("worktree: {0}")]
     Worktree(#[from] WorktreeError),
+    #[error("io ({op} {} -> {}): {source}", .from.display(), .to.display())]
+    Rename {
+        op: &'static str,
+        from: PathBuf,
+        to: PathBuf,
+        #[source]
+        source: io::Error,
+    },
     #[error("io: {0}")]
     Io(#[from] io::Error),
+}
+
+fn rename_err(op: &'static str, from: &Path, to: &Path, source: io::Error) -> MaterializeError {
+    MaterializeError::Rename {
+        op,
+        from: from.to_path_buf(),
+        to: to.to_path_buf(),
+        source,
+    }
 }
 
 /// The outcome of applying (or inspecting) one write step.
@@ -182,7 +199,9 @@ impl<'a> Materializer<'a> {
         // The path holds the expected initial image: apply the step.
         if mat.write.is_none() {
             // Remove: move the path into the (empty) slot.
-            self.fs.rename_noreplace(&path_abs, &slot_abs)?;
+            self.fs
+                .rename_noreplace(&path_abs, &slot_abs)
+                .map_err(|err| rename_err("rename_noreplace", &path_abs, &slot_abs, err))?;
             self.fsync_rename_dirs(&path_abs, &slot_abs);
             return Ok(StepOutcome::Applied);
         }
@@ -194,6 +213,10 @@ impl<'a> Materializer<'a> {
             self.worktree.materialize(&slot_rel, &write, &bytes)?;
         }
         if mat.expect.is_none() {
+            // Create: ensure parent directories exist on disk before the
+            // atomic no-replace move (e.g. `view apply` creating files in new
+            // directories, or `redo`/`rewind` recreating removed subtrees).
+            self.worktree.ensure_parent(&path_rel)?;
             // Create: no-replace move; an occupant is drift.
             match self.fs.rename_noreplace(&slot_abs, &path_abs) {
                 Ok(()) => {
@@ -208,11 +231,13 @@ impl<'a> Materializer<'a> {
                     let observation = self.publish_deduped(txn, step, image)?;
                     Ok(StepOutcome::Drift { observation })
                 }
-                Err(err) => Err(err.into()),
+                Err(err) => Err(rename_err("rename_noreplace", &slot_abs, &path_abs, err)),
             }
         } else {
             // Replace: exchange, then inspect the displaced entry.
-            self.fs.rename_exchange(&slot_abs, &path_abs)?;
+            self.fs
+                .rename_exchange(&slot_abs, &path_abs)
+                .map_err(|err| rename_err("rename_exchange", &slot_abs, &path_abs, err))?;
             self.fsync_rename_dirs(&path_abs, &slot_abs);
             let displaced = self.worktree.drift_image(&slot_rel, self.blobs)?;
             if drift_image_matches_expect(&displaced, mat.expect.as_ref()) {
@@ -334,6 +359,7 @@ impl<'a> Materializer<'a> {
         write: Option<&FileImage>,
     ) -> Result<SwapBack, MaterializeError> {
         for _ in 0..self.max_exchanges {
+            self.worktree.ensure_parent(path_rel)?;
             match self.fs.rename_noreplace(slot_abs, path_abs) {
                 Ok(()) => {
                     self.fsync_rename_dirs(path_abs, slot_abs);
@@ -342,7 +368,9 @@ impl<'a> Materializer<'a> {
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                     // Exchange the two existing entries; the path now holds the
                     // parked image and the slot the newly displaced one.
-                    self.fs.rename_exchange(slot_abs, path_abs)?;
+                    self.fs
+                        .rename_exchange(slot_abs, path_abs)
+                        .map_err(|err| rename_err("rename_exchange", slot_abs, path_abs, err))?;
                     self.fsync_rename_dirs(path_abs, slot_abs);
                     // Publish a newly displaced *user* image before returning;
                     // our own staged image is not re-published.
@@ -357,7 +385,7 @@ impl<'a> Materializer<'a> {
                     // A concurrent deletion made the path absent: retry.
                     continue;
                 }
-                Err(err) => return Err(err.into()),
+                Err(err) => return Err(rename_err("rename_noreplace", slot_abs, path_abs, err)),
             }
         }
         // Budget exhausted: publish `Drift { exhausted: true }` with whatever

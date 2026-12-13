@@ -1462,18 +1462,20 @@ impl FuseVfs {
                 rec.primary_path = Some(path.clone());
             }
         }
-        let attribution = st.attribute(pid);
-        let event = CaptureEvent::Mkdir {
-            path: path.clone(),
-            mode: s.st_mode,
-            meta: meta_of(&attribution, Provenance::Unknown),
-        };
-        if let Err(e) = st.emit_structural(&event) {
-            warn!(errno = e.raw_os_error(), "mkdir capture failed; retained for retry");
+        let is_daemon = st.is_daemon_task(pid);
+        if !is_daemon {
+            let attribution = st.attribute(pid);
+            let event = CaptureEvent::Mkdir {
+                path: path.clone(),
+                mode: s.st_mode,
+                meta: meta_of(&attribution, Provenance::Unknown),
+            };
+            if let Err(e) = st.emit_structural(&event) {
+                warn!(errno = e.raw_os_error(), "mkdir capture failed; retained for retry");
+            }
         }
-        let deliver = !st.is_daemon_task(pid);
         drop(st);
-        if deliver {
+        if !is_daemon {
             self.request_delivery();
         }
         Ok((nodeid, FuseAttr::from_stat(nodeid, &s)))
@@ -1502,14 +1504,17 @@ impl FuseVfs {
                 .rec_of(nodeid)
                 .map(|r| r.primary_path.as_deref() == Some(path.as_path()))
                 .unwrap_or(false);
+            let is_daemon = st.is_daemon_task(pid);
             if is_primary {
-                let attribution = st.attribute(pid);
-                let event = CaptureEvent::Remove {
-                    path: path.clone(),
-                    meta: meta_of(&attribution, Provenance::Unknown),
-                };
-                if let Err(e) = st.emit_structural(&event) {
-                    warn!(errno = e.raw_os_error(), "unlink capture failed; retained for retry");
+                if !is_daemon {
+                    let attribution = st.attribute(pid);
+                    let event = CaptureEvent::Remove {
+                        path: path.clone(),
+                        meta: meta_of(&attribution, Provenance::Unknown),
+                    };
+                    if let Err(e) = st.emit_structural(&event) {
+                        warn!(errno = e.raw_os_error(), "unlink capture failed; retained for retry");
+                    }
                 }
                 if let Some(rec) = st.inodes.get_mut(&nodeid) {
                     rec.primary_path = None;
@@ -1682,12 +1687,46 @@ impl FuseVfs {
         newname: &OsStr,
         pid: u32,
     ) -> io::Result<()> {
+        self.rename_flags(parent, name, newparent, newname, 0, pid)
+    }
+
+    pub fn rename_flags(
+        &self,
+        parent: u64,
+        name: &OsStr,
+        newparent: u64,
+        newname: &OsStr,
+        flags: u32,
+        pid: u32,
+    ) -> io::Result<()> {
+        // Support plain rename (0), RENAME_NOREPLACE, and RENAME_EXCHANGE.
+        // Reject unsupported flag combinations (e.g. RENAME_WHITEOUT or
+        // RENAME_NOREPLACE|RENAME_EXCHANGE) with EINVAL — never ENOSYS,
+        // which causes Linux fuse_rename2() to latch fc->no_rename2 = 1 for
+        // the lifetime of the mount.
+        let supported = flags == 0
+            || flags == libc::RENAME_NOREPLACE
+            || flags == libc::RENAME_EXCHANGE;
+        if !supported {
+            return Err(err(libc::EINVAL));
+        }
+
         let mut st = state_lock(&self.state);
         let src_parent_path = st.path_of(parent)?;
         let dst_parent_path = st.path_of(newparent)?;
         let src_path = FuseState::join_name(&src_parent_path, name);
         let dst_path = FuseState::join_name(&dst_parent_path, newname);
+
+        if flags == libc::RENAME_EXCHANGE {
+            return self.finish_rename_exchange(st, src_path, dst_path, pid);
+        }
+
         if src_path == dst_path {
+            if flags == libc::RENAME_NOREPLACE {
+                // Linux RENAME_NOREPLACE on an existing identical path returns EEXIST
+                // (or ENOENT if absent); delegate to the backing syscall.
+                st.backing.rename_flags(&src_path, &dst_path, flags)?;
+            }
             return Ok(());
         }
         // Pre-state (exact errnos from the rename itself propagate below).
@@ -1696,13 +1735,14 @@ impl FuseVfs {
         let src_key = src_stat.as_ref().map(|s| (s.st_dev as u64, s.st_ino));
         let dst_key = dst_stat.as_ref().map(|s| (s.st_dev as u64, s.st_ino));
 
-        st.backing.rename(&src_path, &dst_path)?;
+        st.backing.rename_flags(&src_path, &dst_path, flags)?;
 
         let dst_new_stat = st.backing.stat(&dst_path, true)?;
         let dst_new_kind = NodeKind::from_mode(dst_new_stat.st_mode);
         let src_nodeid = src_key.and_then(|k| st.by_key.get(&k).copied());
         let dst_old_nodeid = dst_key.and_then(|k| st.by_key.get(&k).copied());
         let attribution = st.attribute(pid);
+        let is_daemon = st.is_daemon_task(pid);
 
         // Snapshot the event-relevant source state before mutation.
         let src_snapshot = src_nodeid.and_then(|n| st.rec_of(n)).map(|r| (
@@ -1728,49 +1768,31 @@ impl FuseVfs {
                     rec.unlinked = true;
                     rec.dirty = false;
                 }
+                if let Some(k) = dst_key {
+                    if st.by_key.get(&k) == Some(&old_n) {
+                        st.by_key.remove(&k);
+                    }
+                }
                 st.pending.remove(&old_n);
             }
         }
 
         // 2. Source inode moves to dst_path (or is registered when the
         //    source was never observed — a bypass temp or unseen file).
-        let moved_nodeid = if let Some(src_n) = src_nodeid {
-            st.evict_fast_inode(src_n);
-            st.evict_dir_fd(src_n);
-            if let Some(rec) = st.inodes.get_mut(&src_n) {
-                let src_was_primary = rec
-                    .primary_path
-                    .as_deref()
-                    .map(|p| p == src_path.as_path())
-                    .unwrap_or(false);
-                if src_was_primary {
-                    rec.primary_path = Some(dst_path.clone());
-                } else {
-                    // Renamed an extra (hard-link) name: move it in extras.
-                    rec.extra_paths.retain(|p| *p != src_path);
-                    if !rec.extra_paths.iter().any(|p| *p == dst_path) {
-                        rec.extra_paths.push(dst_path.clone());
-                    }
-                }
-                rec.unlinked = false;
-                rec.mode = dst_new_stat.st_mode;
-                rec.kind = dst_new_kind;
-                rec.observed = Some(Observed::from_stat(&dst_new_stat));
+        let moved_nodeid = move_inode_to_path(&mut st, src_nodeid, &src_path, &dst_path, &dst_new_stat);
+
+        if is_daemon {
+            // §4.7: daemon materialisation renames (e.g. RENAME_NOREPLACE from
+            // `.sheaf-txn-<txn>/<step>` into the worktree or parking a removed
+            // path into staging) are already planned/committed by the Store;
+            // update projection state without emitting duplicate capture events.
+            st.pending.remove(&moved_nodeid);
+            if dst_new_kind.is_content() {
+                let _ = st.resync_projection(moved_nodeid);
             }
-            src_n
-        } else {
-            let n =
-                st.alloc_nodeid((dst_new_stat.st_dev as u64, dst_new_stat.st_ino), dst_new_kind, dst_new_stat.st_mode);
-            if let Some(rec) = st.inodes.get_mut(&n) {
-                rec.primary_path = Some(dst_path.clone());
-                rec.observed = Some(Observed::from_stat(&dst_new_stat));
-                rec.mode = dst_new_stat.st_mode;
-                rec.kind = dst_new_kind;
-                // Not created through the mount: no settle pipeline; the
-                // first through-the-mount trigger captures directly.
-            }
-            n
-        };
+            drop(st);
+            return Ok(());
+        }
 
         // Content attribution: the temp writer if the source was written
         // through the mount, else the renamer.
@@ -1936,13 +1958,150 @@ dst_path.clone(),
         // daemon's reply (dispatch is single-threaded: the reply can
         // never come). Queued invalidations exist for changes the kernel
         // did not initiate (materialization writes, bypass drift).
-        let deliver = !st.is_daemon_task(pid);
-        drop(st);
         // Queued structural/content observations are committed by the
         // delivery loop, never inside this handler.
-        if deliver {
-            self.request_delivery();
+        drop(st);
+        self.request_delivery();
+        Ok(())
+    }
+
+    /// Atomic `renameat2(RENAME_EXCHANGE)` between two existing entries.
+    /// Neither inode is unlinked: both swap paths in `FuseState`.
+    fn finish_rename_exchange(
+        &self,
+        mut st: std::sync::MutexGuard<'_, FuseState>,
+        src_path: PathBuf,
+        dst_path: PathBuf,
+        pid: u32,
+    ) -> io::Result<()> {
+        let src_stat = st.backing.stat(&src_path, true).ok();
+        let dst_stat = st.backing.stat(&dst_path, true).ok();
+        let src_key = src_stat.as_ref().map(|s| (s.st_dev as u64, s.st_ino));
+        let dst_key = dst_stat.as_ref().map(|s| (s.st_dev as u64, s.st_ino));
+
+        st.backing
+            .rename_flags(&src_path, &dst_path, libc::RENAME_EXCHANGE)?;
+
+        if src_path == dst_path {
+            return Ok(());
         }
+
+        let dst_after_stat = st.backing.stat(&dst_path, true)?;
+        let src_after_stat = st.backing.stat(&src_path, true)?;
+        let dst_after_kind = NodeKind::from_mode(dst_after_stat.st_mode);
+        let src_after_kind = NodeKind::from_mode(src_after_stat.st_mode);
+
+        let src_nodeid = src_key.and_then(|k| st.by_key.get(&k).copied());
+        let dst_nodeid = dst_key.and_then(|k| st.by_key.get(&k).copied());
+        let src_old_proj = src_nodeid
+            .and_then(|n| st.rec_of(n))
+            .and_then(|r| r.projection.clone());
+        let dst_old_proj = dst_nodeid
+            .and_then(|n| st.rec_of(n))
+            .and_then(|r| r.projection.clone());
+        let src_last_writer = src_nodeid
+            .and_then(|n| st.rec_of(n))
+            .and_then(|r| r.last_writer.clone());
+        let dst_last_writer = dst_nodeid
+            .and_then(|n| st.rec_of(n))
+            .and_then(|r| r.last_writer.clone());
+
+        let attribution = st.attribute(pid);
+        let is_daemon = st.is_daemon_task(pid);
+
+        let (dst_moved_nodeid, src_moved_nodeid) =
+            if src_nodeid.is_some() && src_nodeid == dst_nodeid {
+                let n = src_nodeid.expect("checked Some");
+                st.evict_fast_inode(n);
+                st.evict_dir_fd(n);
+                if let Some(rec) = st.inodes.get_mut(&n) {
+                    rec.mode = dst_after_stat.st_mode;
+                    rec.kind = dst_after_kind;
+                    rec.observed = Some(Observed::from_stat(&dst_after_stat));
+                }
+                (n, n)
+            } else {
+                let dst_n =
+                    move_inode_to_path(&mut st, src_nodeid, &src_path, &dst_path, &dst_after_stat);
+                let src_n =
+                    move_inode_to_path(&mut st, dst_nodeid, &dst_path, &src_path, &src_after_stat);
+                (dst_n, src_n)
+            };
+
+        if is_daemon {
+            st.pending.remove(&dst_moved_nodeid);
+            st.pending.remove(&src_moved_nodeid);
+            if dst_after_kind.is_content() {
+                let _ = st.resync_projection(dst_moved_nodeid);
+            }
+            if src_after_kind.is_content() {
+                let _ = st.resync_projection(src_moved_nodeid);
+            }
+            drop(st);
+            return Ok(());
+        }
+
+        // Non-daemon RENAME_EXCHANGE: emit upserts for whichever tracked
+        // endpoints changed content/projection.
+        for (moved_n, path, stat, kind, prev_proj_at_path, writer) in [
+            (
+                dst_moved_nodeid,
+                dst_path,
+                dst_after_stat,
+                dst_after_kind,
+                dst_old_proj,
+                src_last_writer,
+            ),
+            (
+                src_moved_nodeid,
+                src_path,
+                src_after_stat,
+                src_after_kind,
+                src_old_proj,
+                dst_last_writer,
+            ),
+        ] {
+            st.pending.remove(&moved_n);
+            if kind.is_content() {
+                match st.read_image(moved_n) {
+                    Ok(bytes) => {
+                        let new_proj = super::inodes::Projection {
+                            hash: hash_image(&bytes),
+                            size: bytes.len() as u64,
+                            mode: stat.st_mode,
+                            kind,
+                        };
+                        if prev_proj_at_path.as_ref() != Some(&new_proj) {
+                            let content_attr = writer.unwrap_or_else(|| attribution.clone());
+                            let (prov, base) = st.episode_provenance(&content_attr, &path);
+                            st.queue_upsert(
+                                moved_n,
+                                path,
+                                bytes,
+                                kind == NodeKind::Symlink,
+                                stat.st_mode,
+                                CaptureMeta {
+                                    actor: content_attr.actor.clone(),
+                                    session: content_attr.session.clone(),
+                                    read_base: base,
+                                    op_group: None,
+                                    provenance: prov,
+                                },
+                                new_proj,
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        warn!(
+                            errno = e.raw_os_error(),
+                            "rename_exchange: post-exchange image unreadable"
+                        );
+                    }
+                }
+            }
+        }
+        drop(st);
+        self.request_delivery();
         Ok(())
     }
 
@@ -2197,6 +2356,56 @@ fn log_structural(st: &mut FuseState, event: &CaptureEvent) {
     }
 }
 
+/// Updates (or registers) the `FuseState` inode record for an entry that moved
+/// from `old_path` to `new_path` during a rename or exchange.
+fn move_inode_to_path(
+    st: &mut FuseState,
+    existing_nodeid: Option<u64>,
+    old_path: &Path,
+    new_path: &Path,
+    new_stat: &libc::stat,
+) -> u64 {
+    let new_kind = NodeKind::from_mode(new_stat.st_mode);
+    if let Some(n) = existing_nodeid {
+        st.evict_fast_inode(n);
+        st.evict_dir_fd(n);
+        if let Some(rec) = st.inodes.get_mut(&n) {
+            let old_was_primary = rec
+                .primary_path
+                .as_deref()
+                .map(|p| p == old_path)
+                .unwrap_or(false);
+            if old_was_primary {
+                rec.primary_path = Some(new_path.to_path_buf());
+            } else {
+                // Renamed an extra (hard-link) name: move it in extras.
+                rec.extra_paths.retain(|p| p != old_path);
+                if !rec.extra_paths.iter().any(|p| p == new_path) {
+                    rec.extra_paths.push(new_path.to_path_buf());
+                }
+            }
+            rec.unlinked = false;
+            rec.mode = new_stat.st_mode;
+            rec.kind = new_kind;
+            rec.observed = Some(Observed::from_stat(new_stat));
+        }
+        n
+    } else {
+        let n = st.alloc_nodeid(
+            (new_stat.st_dev as u64, new_stat.st_ino),
+            new_kind,
+            new_stat.st_mode,
+        );
+        if let Some(rec) = st.inodes.get_mut(&n) {
+            rec.primary_path = Some(new_path.to_path_buf());
+            rec.observed = Some(Observed::from_stat(new_stat));
+            rec.mode = new_stat.st_mode;
+            rec.kind = new_kind;
+        }
+        n
+    }
+}
+
 fn c_os_str(s: &OsStr) -> io::Result<CString> {
     CString::new(s.as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in xattr name"))
@@ -2407,12 +2616,10 @@ impl Filesystem for FuseVfs {
         name: &OsStr,
         newparent: u64,
         newname: &OsStr,
-        _flags: u32,
+        flags: u32,
         reply: ReplyEmpty,
     ) {
-        // fuser hard-codes rename flags to 0 (no RENAME_NOREPLACE/EXCHANGE
-        // support in the dispatch layer); plain rename semantics apply.
-        match FuseVfs::rename(self, parent, name, newparent, newname, req.pid()) {
+        match FuseVfs::rename_flags(self, parent, name, newparent, newname, flags, req.pid()) {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(errno_of(&e)),
         }

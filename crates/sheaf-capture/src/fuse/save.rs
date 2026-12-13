@@ -1489,7 +1489,7 @@ impl FuseState {
 
     /// Resync the projection after a daemon materialization write (§4.7):
     /// update without emitting. Failure keeps `daemon_pending` for retry.
-    fn resync_projection(&mut self, nodeid: u64) -> io::Result<()> {
+    pub(crate) fn resync_projection(&mut self, nodeid: u64) -> io::Result<()> {
         match self.read_image(nodeid) {
             Ok(bytes) => {
                 if let Some(r) = self.inodes.get_mut(&nodeid) {
