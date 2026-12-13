@@ -1516,6 +1516,9 @@ impl FuseVfs {
                     rec.unlinked = true;
                     rec.dirty = false;
                 }
+                if st.by_key.get(&key) == Some(&nodeid) {
+                    st.by_key.remove(&key);
+                }
                 st.pending.remove(&nodeid);
                 // The inode may stay alive through open handles (pathless);
                 // the record persists for them.

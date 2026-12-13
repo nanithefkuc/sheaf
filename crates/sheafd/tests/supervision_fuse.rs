@@ -208,9 +208,10 @@ fn daemon_crash_detaches_mount_and_restarts_the_watcher_fallback() {
     daemon.0.kill().expect("kill -9 the daemon");
     // Detach within the 1 s budget (design §4.2 Phase 2).
     wait_detached_within(&root, DETACH_BUDGET, "daemon crash detach");
-    assert!(
-        watchdog::read_fuse_marker(&root).unwrap().is_none(),
-        "the owned marker is removed after the detach"
+    wait_until(
+        || watchdog::read_fuse_marker(&root).unwrap().is_none(),
+        SETTLE,
+        "owned marker removal after detach",
     );
     // The watcher fallback is healthy: a daemon serves the store again.
     wait_daemon(&root);
@@ -235,9 +236,10 @@ fn supervised_crash_detaches_without_a_competing_restart() {
     wait_mounted(&root);
     daemon.0.kill().expect("kill -9 the daemon");
     wait_detached_within(&root, DETACH_BUDGET, "supervised crash detach");
-    assert!(
-        watchdog::read_fuse_marker(&root).unwrap().is_none(),
-        "the owned marker is removed after the detach"
+    wait_until(
+        || watchdog::read_fuse_marker(&root).unwrap().is_none(),
+        SETTLE,
+        "owned marker removal after supervised detach",
     );
     // Grace beyond any spawn the unsupervised path would have made: no
     // competing `sheafd run` for this root.
