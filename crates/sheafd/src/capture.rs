@@ -87,7 +87,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::{Arc, mpsc};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sheaf_capture::opgroup::OpGroupTracker;
 use sheaf_capture::{CaptureEvent, CaptureMeta, CaptureSink, Provenance};
@@ -100,9 +100,9 @@ use sheaf_core::mask::Mask;
 use sheaf_core::pathmap::{DirBuildError, PathState};
 use sheaf_core::sheet::{Sheet, SheetFlags, SheetPayload};
 use sheaf_core::timeline::{
-    DEFAULT_DIR_MODE, DEFAULT_FILE_MODE, PlanCtx, Planned, ReadBase, TimelineError,
+    DEFAULT_FILE_MODE, PlanCtx, Planned, ReadBase, TimelineError,
 };
-use sheaf_core::txn::{DirPlan, DirStep, FilePlan, TxnKind, TxnPlan};
+use sheaf_core::txn::{DirPlan, FilePlan, TxnKind, TxnPlan};
 use sheaf_store::exec::ExecError;
 use sheaf_store::fs::PERMISSION_MASK;
 use sheaf_store::store::{Store, StoreError};
@@ -267,6 +267,10 @@ impl ReuseDrive<'_> {
     }
 }
 
+/// Minimum interval between repeated log lines when the same retained FIFO
+/// head keeps failing on retry, preventing unbounded `sheafd.log` growth.
+const RETAINED_FAIL_LOG_INTERVAL: Duration = Duration::from_secs(30);
+
 /// Retained-but-uncommitted capture events, in arrival order.
 ///
 /// The exact event is retained until its commit succeeds or the user
@@ -278,6 +282,8 @@ impl ReuseDrive<'_> {
 #[derive(Clone, Debug, Default)]
 pub struct CapturePending {
     events: VecDeque<RetainedCapture>,
+    last_fail_log: Option<Instant>,
+    suppressed_fail_logs: u64,
 }
 
 impl CapturePending {
@@ -300,7 +306,33 @@ impl CapturePending {
     /// retained observations. The retention guarantee ends for them here.
     pub fn discard_oldest(&mut self, count: usize) -> Vec<RetainedCapture> {
         let n = count.min(self.events.len());
+        if n > 0 {
+            self.last_fail_log = None;
+            self.suppressed_fail_logs = 0;
+        }
         (0..n).filter_map(|_| self.events.pop_front()).collect()
+    }
+
+    /// Returns `Some(suppressed_count)` when a repeated retained-head failure
+    /// should be logged now, or `None` when suppressed by the rate limit.
+    fn should_log_retained_failure(&mut self) -> Option<u64> {
+        let now = Instant::now();
+        match self.last_fail_log {
+            Some(prev) if now.duration_since(prev) < RETAINED_FAIL_LOG_INTERVAL => {
+                self.suppressed_fail_logs = self.suppressed_fail_logs.saturating_add(1);
+                None
+            }
+            _ => {
+                let suppressed = std::mem::take(&mut self.suppressed_fail_logs);
+                self.last_fail_log = Some(now);
+                Some(suppressed)
+            }
+        }
+    }
+
+    fn reset_failure_log(&mut self) {
+        self.last_fail_log = None;
+        self.suppressed_fail_logs = 0;
     }
 
     /// Inspection for `status`: a short description of every retained event.
@@ -420,12 +452,15 @@ pub fn process_event(
         reuse.as_deref_mut(),
     ) {
         stats.events_deferred += 1;
-        tracing::error!(
-            reason = failure.reason,
-            detail = %failure.detail,
-            retained = pending.len(),
-            "retained capture event still failing; queue blocked until committed or discarded"
-        );
+        if let Some(suppressed) = pending.should_log_retained_failure() {
+            tracing::error!(
+                reason = failure.reason,
+                detail = %failure.detail,
+                retained = pending.len(),
+                suppressed,
+                "retained capture event still failing; queue blocked until committed or discarded"
+            );
+        }
         return Err(failure.into_io());
     }
     // The queue settled: process the incoming event, retaining it on failure.
@@ -514,6 +549,7 @@ fn drain_queue(
         ) {
             Ok(()) => {
                 pending.events.pop_front();
+                pending.reset_failure_log();
                 stats.events_processed += 1;
             }
             Err(failure) => return Err(failure),
@@ -654,8 +690,23 @@ fn handle_remove(
                 Ok(())
             }
             EntryKind::Dir => {
-                // A tracked empty directory disappeared: record its Unlink.
-                // The executor skips (drift-reports) a non-empty directory.
+                // Path reuse / rapid replacement (e.g. `rm -rf dir && cp -r src dir`
+                // or `rm -rf dir && mkdir dir`): if a directory already exists
+                // at `rel` on disk, the path is still a live directory (already
+                // tracked as `EntryKind::Dir`) — no-op. If a file/symlink took
+                // its place, record the kind change directly.
+                if holds_dir(store.root(), &rel)? {
+                    return Ok(());
+                }
+                if holds_file_image(store.root(), &rel)? {
+                    let (bytes, is_symlink, mode) = read_disk_image(store.root(), &rel)?;
+                    return replace_dir_with_file(
+                        store, stats, file, &rel, &bytes, is_symlink, mode, meta, opgroups,
+                    );
+                }
+                // The directory is genuinely gone: record its Unlink in the
+                // WAL. Capture transactions observe what the tool already did
+                // and never materialize `DirStep`s onto the worktree.
                 let txn = store.next_lsn();
                 let dir_mask = store.timeline().dir_mask(0)?;
                 let op = store.timeline().dir_log().unlink(txn + 1, file, &dir_mask)?;
@@ -666,15 +717,11 @@ fn handle_remove(
                         view: 0,
                         files: Vec::new(),
                         dir: DirPlan {
-                            off: vec![op.id],
-                            on: Vec::new(),
+                            off: Vec::new(),
+                            on: vec![op.id],
                         },
                         writes: Vec::new(),
-                        dirs: vec![DirStep {
-                            path: rel.clone(),
-                            create: false,
-                            mode: DEFAULT_DIR_MODE,
-                        }],
+                        dirs: Vec::new(),
                     },
                     sheets: Vec::new(),
                     dirops: vec![op],
@@ -702,6 +749,12 @@ fn handle_mkdir(
     // table must never revive across a structural change).
     if let Some(drive) = reuse.as_deref_mut() {
         drive.clear(&rel);
+    }
+    // If the directory already vanished or was replaced by a file before this
+    // Mkdir observation drained (e.g. rapid `mkdir d && rmdir d`), skip it —
+    // capture never resurrects removed directories or conflicts with a file.
+    if !holds_dir(store.root(), &rel)? {
+        return Ok(());
     }
     match path_state(store)?.owner(&rel) {
         None => link_dir(store, stats, &rel, mode),
@@ -760,10 +813,14 @@ fn handle_rename(
             ));
         }
         let ctx = plan_base(store);
-        let planned = store
+        let mut planned = store
             .timeline()
             .plan_move_dir(0, &from_rel, &to_rel, &ctx)
             .map_err(plan_err)?;
+        // Capture observes a rename the tool already completed on disk: do not
+        // ask the executor to preflight-verify or rmdir/mkdir on the worktree
+        // (avoids preflight drift if `from` was immediately recreated).
+        planned.plan.dirs.clear();
         return commit_planned(store, stats, planned);
     }
 
@@ -1010,12 +1067,13 @@ fn rename_overwrite(
     Ok(())
 }
 
-/// Links a fresh tracked empty directory (Mkdir on an untracked path).
+/// Links a fresh tracked directory (Mkdir on an untracked path).
+/// Capture transactions never materialize `DirStep`s onto the worktree.
 fn link_dir(
     store: &mut Store,
     stats: &mut RuntimeStats,
     rel: &RelPath,
-    mode: u32,
+    _mode: u32,
 ) -> Result<(), CaptureFailure> {
     let txn = store.next_lsn();
     let dir_mask = store.timeline().dir_mask(0)?;
@@ -1035,11 +1093,7 @@ fn link_dir(
                 on: vec![op.id],
             },
             writes: Vec::new(),
-            dirs: vec![DirStep {
-                path: rel.clone(),
-                create: true,
-                mode,
-            }],
+            dirs: Vec::new(),
         },
         sheets: Vec::new(),
         dirops: vec![op],
@@ -1060,7 +1114,7 @@ fn unlink_and_link_dir(
     stats: &mut RuntimeStats,
     file: u64,
     rel: &RelPath,
-    mode: u32,
+    _mode: u32,
 ) -> Result<(), CaptureFailure> {
     let txn = store.next_lsn();
     let dir_mask = store.timeline().dir_mask(0)?;
@@ -1077,15 +1131,11 @@ fn unlink_and_link_dir(
             view: 0,
             files: Vec::new(),
             dir: DirPlan {
-                off: vec![unlink_op.id],
-                on: vec![link_op.id],
+                off: Vec::new(),
+                on: vec![unlink_op.id, link_op.id],
             },
             writes: Vec::new(),
-            dirs: vec![DirStep {
-                path: rel.clone(),
-                create: true,
-                mode,
-            }],
+            dirs: Vec::new(),
         },
         sheets: Vec::new(),
         dirops: vec![unlink_op, link_op],
@@ -1180,8 +1230,8 @@ fn replace_dir_with_file(
                 on,
             }],
             dir: DirPlan {
-                off: vec![unlink_op.id],
-                on: vec![link_op.id],
+                off: Vec::new(),
+                on: vec![unlink_op.id, link_op.id],
             },
             writes: Vec::new(),
             dirs: Vec::new(),
@@ -1400,6 +1450,18 @@ fn holds_file_image(root: &Path, rel: &RelPath) -> Result<bool, CaptureFailure> 
     let path = root.join(rel.as_str());
     match std::fs::symlink_metadata(&path) {
         Ok(meta) => Ok(meta.is_file() || meta.file_type().is_symlink()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(CaptureFailure::new(
+            "image_read_failed",
+            format!("{}: {err}", path.display()),
+        )),
+    }
+}
+
+fn holds_dir(root: &Path, rel: &RelPath) -> Result<bool, CaptureFailure> {
+    let path = root.join(rel.as_str());
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => Ok(meta.is_dir()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(CaptureFailure::new(
             "image_read_failed",
@@ -1756,5 +1818,172 @@ mod tests {
             Some(REUSE_TABLE_CAP as u64 - 1)
         );
         assert_eq!(d.take(&p("overflow.txt")), Some(9999));
+    }
+
+    #[test]
+    fn dir_remove_and_mkdir_handle_recreated_deleted_and_kind_changed_paths() {
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use sheaf_store::fs::RealFs;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir_all(root.join("api/inventory")).unwrap();
+        std::fs::write(root.join("api/inventory/a.txt"), b"v1").unwrap();
+
+        Store::init(Arc::new(RealFs), &root).unwrap();
+        let mut store = Store::open(Arc::new(RealFs), root.clone()).unwrap();
+        let mut stats = RuntimeStats::default();
+        let mut pending = CapturePending::new();
+
+        // Track `api/inventory` as a directory.
+        process_event(
+            &mut store,
+            &mut stats,
+            &mut pending,
+            CaptureEvent::Mkdir {
+                path: PathBuf::from("api/inventory"),
+                mode: 0o755,
+                meta: CaptureMeta::default(),
+            },
+            None,
+            None,
+        )
+        .expect("track dir");
+        assert!(
+            store
+                .timeline()
+                .path_state(0)
+                .unwrap()
+                .owner(&p("api/inventory"))
+                .is_some()
+        );
+
+        // 1. Stale Remove while directory is non-empty on disk (rm -rf && cp -r):
+        //    must succeed as a no-op without preflight drift or wedging pending.
+        process_event(
+            &mut store,
+            &mut stats,
+            &mut pending,
+            CaptureEvent::Remove {
+                path: PathBuf::from("api/inventory"),
+                meta: CaptureMeta::default(),
+            },
+            None,
+            None,
+        )
+        .expect("stale dir remove while recreated non-empty must not deadlock");
+        assert!(pending.is_empty());
+        assert!(root.join("api/inventory/a.txt").exists());
+
+        // 2. Stale Remove while directory is empty on disk (rm -rf && mkdir):
+        //    must NOT delete the recreated empty directory from disk.
+        std::fs::remove_file(root.join("api/inventory/a.txt")).unwrap();
+        process_event(
+            &mut store,
+            &mut stats,
+            &mut pending,
+            CaptureEvent::Remove {
+                path: PathBuf::from("api/inventory"),
+                meta: CaptureMeta::default(),
+            },
+            None,
+            None,
+        )
+        .expect("stale dir remove while recreated empty must not rmdir");
+        assert!(root.join("api/inventory").is_dir());
+
+        // 3. Genuine Remove once absent on disk: actually unlinks from path_state.
+        std::fs::remove_dir(root.join("api/inventory")).unwrap();
+        process_event(
+            &mut store,
+            &mut stats,
+            &mut pending,
+            CaptureEvent::Remove {
+                path: PathBuf::from("api/inventory"),
+                meta: CaptureMeta::default(),
+            },
+            None,
+            None,
+        )
+        .expect("genuine dir remove");
+        assert!(
+            store
+                .timeline()
+                .path_state(0)
+                .unwrap()
+                .owner(&p("api/inventory"))
+                .is_none(),
+            "dir Unlink DirOp must be turned ON so path_state clears"
+        );
+
+        // 4. Stale Mkdir for an already-removed directory: must NOT resurrect on disk.
+        process_event(
+            &mut store,
+            &mut stats,
+            &mut pending,
+            CaptureEvent::Mkdir {
+                path: PathBuf::from("api/inventory"),
+                mode: 0o755,
+                meta: CaptureMeta::default(),
+            },
+            None,
+            None,
+        )
+        .expect("stale mkdir is no-op");
+        assert!(!root.join("api/inventory").exists());
+
+        // 5. Kind changes: dir -> file and file -> dir must cleanly update path_state.
+        std::fs::create_dir(root.join("api/swap")).unwrap();
+        process_event(
+            &mut store,
+            &mut stats,
+            &mut pending,
+            CaptureEvent::Mkdir {
+                path: PathBuf::from("api/swap"),
+                mode: 0o755,
+                meta: CaptureMeta::default(),
+            },
+            None,
+            None,
+        )
+        .expect("track swap dir");
+        std::fs::remove_dir(root.join("api/swap")).unwrap();
+        std::fs::write(root.join("api/swap"), b"now a file").unwrap();
+        process_event(
+            &mut store,
+            &mut stats,
+            &mut pending,
+            CaptureEvent::Remove {
+                path: PathBuf::from("api/swap"),
+                meta: CaptureMeta::default(),
+            },
+            None,
+            None,
+        )
+        .expect("dir replaced by file");
+        let ps = store.timeline().path_state(0).unwrap();
+        let swap_id = ps.owner(&p("api/swap")).expect("swap tracked as file");
+        assert_eq!(ps.get(swap_id).unwrap().entry, EntryKind::File);
+
+        std::fs::remove_file(root.join("api/swap")).unwrap();
+        std::fs::create_dir(root.join("api/swap")).unwrap();
+        process_event(
+            &mut store,
+            &mut stats,
+            &mut pending,
+            CaptureEvent::Mkdir {
+                path: PathBuf::from("api/swap"),
+                mode: 0o755,
+                meta: CaptureMeta::default(),
+            },
+            None,
+            None,
+        )
+        .expect("file replaced by dir");
+        let ps = store.timeline().path_state(0).unwrap();
+        let swap_id = ps.owner(&p("api/swap")).expect("swap tracked as dir");
+        assert_eq!(ps.get(swap_id).unwrap().entry, EntryKind::Dir);
+        assert!(pending.is_empty());
     }
 }

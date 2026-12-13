@@ -365,6 +365,10 @@ pub struct FuseState {
     pending_inval: Vec<InvalOp>,
     pub root_nodeid: u64,
     pub stop: Arc<AtomicBool>,
+    /// Rate-limit repeated delivery-failure warnings while the same FIFO head
+    /// stays blocked, preventing unbounded daemon log growth.
+    last_delivery_warn: Option<Instant>,
+    suppressed_delivery_warns: u64,
 }
 
 impl FuseState {
@@ -451,6 +455,8 @@ impl FuseState {
             pending_inval: Vec::new(),
             root_nodeid: 1,
             stop: Arc::new(AtomicBool::new(false)),
+            last_delivery_warn: None,
+            suppressed_delivery_warns: 0,
         })
     }
 
@@ -1479,14 +1485,36 @@ impl FuseState {
             };
             match result {
                 Ok(()) => {
+                    let mut st = state_lock(state);
+                    st.last_delivery_warn = None;
+                    st.suppressed_delivery_warns = 0;
                     if let Some(c) = item.commit {
-                        state_lock(state).commit_capture(c);
+                        st.commit_capture(c);
                     }
                 }
                 Err(e) => {
                     let mut st = state_lock(state);
                     st.outbox.push_front(item);
-                    warn!(errno = e.raw_os_error(), "delivery failed; observation retained at FIFO head");
+                    let now = Instant::now();
+                    let should_log = match st.last_delivery_warn {
+                        Some(prev) if now.duration_since(prev) < Duration::from_secs(30) => {
+                            st.suppressed_delivery_warns =
+                                st.suppressed_delivery_warns.saturating_add(1);
+                            false
+                        }
+                        _ => {
+                            st.last_delivery_warn = Some(now);
+                            true
+                        }
+                    };
+                    if should_log {
+                        let suppressed = std::mem::take(&mut st.suppressed_delivery_warns);
+                        warn!(
+                            errno = e.raw_os_error(),
+                            suppressed,
+                            "delivery failed; observation retained at FIFO head"
+                        );
+                    }
                     last_err = Some(e);
                     break;
                 }
