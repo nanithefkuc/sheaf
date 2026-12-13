@@ -809,11 +809,11 @@ impl Runtime {
     /// reply wait (the loop IS this thread), exactly the loop design
     /// `down`'s unmount uses.
     pub(crate) fn reconcile_fuse_backing(&mut self) -> Result<u64, sheaf_protocol::RpcError> {
-        let handle = match self.fuse_state_mut() {
-            Some(state) => state.handle.take(),
+        let control = match self.fuse_state() {
+            Some(state) => state.handle.as_ref().map(|h| h.reconcile_control()),
             None => None,
         };
-        let Some(handle) = handle else {
+        let Some(control) = control else {
             let message = match self.fuse_state().is_some() {
                 true => "the mount is unmounting; reconcile cannot run".to_owned(),
                 false => "no FUSE mount is active for this root".to_owned(),
@@ -826,41 +826,52 @@ impl Runtime {
         };
         let before = self.stats().events_processed;
         let (tx, rx) = mpsc::channel();
-        std::thread::scope(|scope| {
-            scope.spawn(move || {
+        let (outcome, join_result) = std::thread::scope(|scope| {
+            let worker = scope.spawn(move || {
                 // The FUSE worker's sanctioned daemon pattern: the control
                 // handle runs the passes + delivery on a helper thread, so
                 // the bridge replies are pumped by the Store thread (this
                 // scope's drain loop), never by the calling thread itself.
-                let outcome = handle.reconcile_control().reconcile_now();
-                let _ = tx.send((outcome, Some(handle)));
+                // Leaving `state.handle` in place keeps the MountHandle owned
+                // by FuseState (never dropped on failure) and keeps §4.6
+                // projection feedback active while draining deliveries.
+                let outcome = control.reconcile_now();
+                let _ = tx.send(outcome);
             });
             // Keep the delivery path alive while the reconcile thread waits
             // on capture replies (loop design, §4.2).
-            loop {
+            let outcome = loop {
                 match rx.try_recv() {
-                    Ok(_) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => break,
+                    Ok(outcome) => break Some(outcome),
+                    Err(mpsc::TryRecvError::Disconnected) => break None,
                     Err(mpsc::TryRecvError::Empty) => {
                         self.drain_fuse_sink();
                         std::thread::sleep(Duration::from_millis(1));
                     }
                 }
-            }
+            };
+            // Explicitly join so any panic is captured rather than unwinding
+            // out of `std::thread::scope` and crashing the daemon loop.
+            (outcome, worker.join())
         });
-        match rx.recv() {
-            Ok((outcome, Some(handle))) => {
-                if let Some(state) = self.fuse_state_mut() {
-                    state.handle = Some(handle);
-                }
-                outcome.map_err(|err| {
-                    crate::error::io_error_to_rpc("fuse backing reconcile failed", err)
-                })?;
-                Ok(self.stats().events_processed - before)
+        match (outcome, join_result) {
+            (Some(Ok(())), Ok(())) => Ok(self.stats().events_processed - before),
+            (Some(Err(err)), Ok(())) => Err(crate::error::io_error_to_rpc(
+                "fuse backing reconcile failed",
+                err,
+            )),
+            (_, Err(payload)) => {
+                let reason = panic_payload_message(&payload);
+                tracing::error!(panic = %reason, "fuse reconcile thread panicked");
+                Err(sheaf_protocol::RpcError {
+                    code: sheaf_protocol::codes::INTERNAL.to_owned(),
+                    message: format!("fuse reconcile thread panicked: {reason}"),
+                    data: None,
+                })
             }
-            _ => Err(sheaf_protocol::RpcError {
+            (None, Ok(())) => Err(sheaf_protocol::RpcError {
                 code: sheaf_protocol::codes::INTERNAL.to_owned(),
-                message: "fuse reconcile thread panicked; the mount handle was lost (`down` can lazy-detach)".to_owned(),
+                message: "fuse reconcile thread ended without reporting a result".to_owned(),
                 data: None,
             }),
         }
@@ -1329,6 +1340,14 @@ fn mount_fuse_state(root: &Path, force: bool) -> Result<FuseState, DaemonError> 
 fn stop_owned_watchdog(mut child: Child) {
     let _ = child.kill();
     let _ = child.wait();
+}
+
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string panic payload")
 }
 
 // ---------------------------------------------------------------------------

@@ -107,10 +107,39 @@ fn main() {
     }
 }
 
-/// Initializes the stderr subscriber once with an EnvFilter.
+/// Initializes the stderr subscriber once with an EnvFilter, and installs a
+/// panic hook so thread panic payloads and backtraces land in `sheafd.log`.
 fn init_logging() {
     use tracing_subscriber::{fmt, EnvFilter};
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("sheafd=info,warn"));
     fmt().with_writer(std::io::stderr).with_env_filter(filter).init();
+    install_panic_hook();
+}
+
+fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        let thread_name = thread.name().unwrap_or("<unnamed>");
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<unknown>".to_owned());
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("non-string panic payload");
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        tracing::error!(
+            thread = %thread_name,
+            location = %location,
+            payload = %payload,
+            backtrace = %backtrace,
+            "sheafd thread panicked"
+        );
+        previous(info);
+    }));
 }
