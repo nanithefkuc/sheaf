@@ -535,3 +535,126 @@ fn rename2_exchange_and_noreplace_work_through_fuse_mount() {
     assert_eq!(std::fs::read(root.join("dst.txt")).unwrap(), b"source-bytes");
     assert_eq!(std::fs::read(root.join("fresh.txt")).unwrap(), b"dest-bytes");
 }
+
+#[test]
+fn parent_dir_rename_and_hardlink_primary_unlink_keep_inodes_accessible() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+
+    let mut test = match MountTest::mount("dir-rename-hardlink", false) {
+        Err(reason) => {
+            skip(&reason);
+            return;
+        }
+        Ok(t) => t,
+    };
+    let root = test.fixture.path.clone();
+
+    // Case 1 (Issue #10): Rename parent directory, then read, write, and
+    // hard-link children (including nested grandchildren).
+    let d1w = root.join("c1-working");
+    let d1f = root.join("c1-final");
+    let d2w = root.join("c1-dest");
+    std::fs::create_dir_all(d1w.join("sub")).unwrap();
+    std::fs::create_dir_all(&d2w).unwrap();
+    let p1w = d1w.join("child.txt");
+    let nested_w = d1w.join("sub/deep.txt");
+    std::fs::write(&p1w, b"hello").unwrap();
+    std::fs::write(&nested_w, b"deep-v1").unwrap();
+    let ino_before = std::fs::metadata(&p1w).unwrap().ino();
+
+    std::fs::rename(&d1w, &d1f).unwrap();
+    let p1f = d1f.join("child.txt");
+    let nested_f = d1f.join("sub/deep.txt");
+    assert_eq!(std::fs::metadata(&p1f).unwrap().ino(), ino_before);
+    assert_eq!(std::fs::read(&p1f).unwrap(), b"hello");
+    std::fs::write(&p1f, b"new").unwrap();
+    assert_eq!(std::fs::read(&p1f).unwrap(), b"new");
+    assert_eq!(std::fs::read(&nested_f).unwrap(), b"deep-v1");
+    std::fs::write(&nested_f, b"deep-v2").unwrap();
+    assert_eq!(std::fs::read(&nested_f).unwrap(), b"deep-v2");
+    let linked = d2w.join("child.txt");
+    std::fs::hard_link(&p1f, &linked).expect("hard_link after parent dir rename");
+    assert_eq!(std::fs::read(&linked).unwrap(), b"new");
+
+    // Case 2a (Issue #10): Hard-link a -> b, unlink original primary a,
+    // then stat/read/write/link surviving b.
+    let c2a = root.join("c2a");
+    let c2b = root.join("c2b");
+    std::fs::create_dir_all(&c2a).unwrap();
+    std::fs::create_dir_all(&c2b).unwrap();
+    let fa = c2a.join("f.txt");
+    let fb = c2b.join("f.txt");
+    std::fs::write(&fa, b"v1").unwrap();
+    std::fs::hard_link(&fa, &fb).unwrap();
+    assert_eq!(
+        std::fs::metadata(&fa).unwrap().ino(),
+        std::fs::metadata(&fb).unwrap().ino()
+    );
+    std::fs::remove_file(&fa).unwrap();
+    assert_eq!(std::fs::metadata(&fb).unwrap().nlink(), 1);
+    assert_eq!(std::fs::read(&fb).unwrap(), b"v1");
+    std::fs::write(&fb, b"v2").unwrap();
+    assert_eq!(std::fs::read(&fb).unwrap(), b"v2");
+
+    // Case 2b: Overwrite-rename onto primary hard link must also preserve
+    // the surviving alias.
+    let fc = c2a.join("c.txt");
+    let fd = c2b.join("c.txt");
+    let tmp = c2a.join("tmp.txt");
+    std::fs::write(&fc, b"orig").unwrap();
+    std::fs::hard_link(&fc, &fd).unwrap();
+    std::fs::write(&tmp, b"replacement").unwrap();
+    std::fs::rename(&tmp, &fc).unwrap();
+    assert_eq!(std::fs::read(&fc).unwrap(), b"replacement");
+    assert_eq!(std::fs::read(&fd).unwrap(), b"orig");
+    std::fs::write(&fd, b"orig-v2").unwrap();
+    assert_eq!(std::fs::read(&fd).unwrap(), b"orig-v2");
+
+    // Case 3: Combined rustc incremental compilation sequence (rename session
+    // dir -> hard-link into new -working dir -> unlink old session dir link
+    // -> rewrite artifact in -working dir).
+    let s1w = root.join("s-1-working");
+    let s1f = root.join("s-1-final");
+    let s2w = root.join("s-2-working");
+    std::fs::create_dir_all(&s1w).unwrap();
+    std::fs::write(s1w.join("cgu.pre-lto.bc"), b"bc-v1").unwrap();
+    std::fs::rename(&s1w, &s1f).unwrap();
+    std::fs::create_dir_all(&s2w).unwrap();
+    std::fs::hard_link(s1f.join("cgu.pre-lto.bc"), s2w.join("cgu.pre-lto.bc")).unwrap();
+    std::fs::remove_file(s1f.join("cgu.pre-lto.bc")).unwrap();
+    std::fs::write(s2w.join("cgu.pre-lto.bc"), b"bc-v2").unwrap();
+    assert_eq!(std::fs::read(s2w.join("cgu.pre-lto.bc")).unwrap(), b"bc-v2");
+
+    // Case 4: RENAME_EXCHANGE swapping two directories rewrites both subtrees.
+    let ex_a = root.join("ex-a");
+    let ex_b = root.join("ex-b");
+    std::fs::create_dir_all(&ex_a).unwrap();
+    std::fs::create_dir_all(&ex_b).unwrap();
+    std::fs::write(ex_a.join("item.txt"), b"from-a").unwrap();
+    std::fs::write(ex_b.join("item.txt"), b"from-b").unwrap();
+    let ex_a_c = CString::new(ex_a.as_os_str().as_bytes()).unwrap();
+    let ex_b_c = CString::new(ex_b.as_os_str().as_bytes()).unwrap();
+    let rc = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            ex_a_c.as_ptr(),
+            libc::AT_FDCWD,
+            ex_b_c.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    assert_eq!(rc, 0, "RENAME_EXCHANGE of dirs failed: {}", io::Error::last_os_error());
+    assert_eq!(std::fs::read(ex_a.join("item.txt")).unwrap(), b"from-b");
+    assert_eq!(std::fs::read(ex_b.join("item.txt")).unwrap(), b"from-a");
+    std::fs::write(ex_a.join("item.txt"), b"from-b-v2").unwrap();
+    std::fs::write(ex_b.join("item.txt"), b"from-a-v2").unwrap();
+    assert_eq!(std::fs::read(ex_a.join("item.txt")).unwrap(), b"from-b-v2");
+    assert_eq!(std::fs::read(ex_b.join("item.txt")).unwrap(), b"from-a-v2");
+
+    test.unmount(false).expect("eager unmount");
+    assert_eq!(std::fs::read(root.join("c1-final/child.txt")).unwrap(), b"new");
+    assert_eq!(std::fs::read(root.join("c2b/f.txt")).unwrap(), b"v2");
+    assert_eq!(std::fs::read(root.join("s-2-working/cgu.pre-lto.bc")).unwrap(), b"bc-v2");
+}

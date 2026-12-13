@@ -200,6 +200,10 @@ impl FuseState {
                     };
                     if rec.primary_path.is_none() && !rec.unlinked {
                         rec.primary_path = Some(path.clone());
+                    } else if rec.primary_path.as_deref() != Some(path.as_path())
+                        && !rec.extra_paths.iter().any(|p| p == &path)
+                    {
+                        rec.extra_paths.push(path.clone());
                     }
                     rec.observed = Some(observed.clone());
                     rec.mode = mode;
@@ -603,15 +607,33 @@ impl FuseState {
             if let Err(e) = self.emit_structural(&event) {
                 warn!(errno = e.raw_os_error(), "bypass removal capture failed");
             }
-            if let Some(rec) = self.inodes.get_mut(&nodeid) {
-                rec.primary_path = None;
-                rec.unlinked = true;
-                rec.dirty = false;
+            let became_pathless = if let Some(rec) = self.inodes.get_mut(&nodeid) {
+                rec.extra_paths.retain(|p| p != &path && out.visited.contains(p));
                 rec.verified_clean = None;
-            }
+                if !rec.extra_paths.is_empty() {
+                    let next_primary = rec.extra_paths.remove(0);
+                    rec.primary_path = Some(next_primary);
+                    rec.unlinked = false;
+                    false
+                } else {
+                    rec.primary_path = None;
+                    rec.unlinked = true;
+                    rec.dirty = false;
+                    true
+                }
+            } else {
+                false
+            };
             self.evict_fast_inode(nodeid);
             self.evict_dir_fd(nodeid);
-            self.pending.remove(&nodeid);
+            if became_pathless {
+                if let Some(key) = self.inodes.get(&nodeid).map(|r| r.key) {
+                    if self.by_key.get(&key) == Some(&nodeid) {
+                        self.by_key.remove(&key);
+                    }
+                }
+                self.pending.remove(&nodeid);
+            }
             self.invalidate_path(&path);
         }
 
