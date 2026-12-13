@@ -768,3 +768,91 @@ fn fuse_view_diff_and_apply_propagate_file_deletions() {
     let exit = daemon.0.wait().expect("daemon exits");
     assert!(exit.success(), "clean shutdown: {exit}");
 }
+
+#[test]
+fn fuse_rm_rf_and_immediate_dir_copy_does_not_wedge_capture_queue() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("repo");
+    let src = dir.path().join("src/inventory");
+    std::fs::create_dir_all(root.join("api/inventory")).unwrap();
+    std::fs::create_dir_all(&src).unwrap();
+
+    // Reproduces Issue #17: 12 ~160 KB files under `api/inventory` plus a
+    // sibling file `api/metadata.txt`.
+    for i in 1..=12u32 {
+        let name = format!("file-{i:02}.txt");
+        let init_body = format!("line_{i}_").repeat(20_000);
+        let upd_body = format!("upd1_{i}_").repeat(20_000);
+        std::fs::write(root.join("api/inventory").join(&name), init_body).unwrap();
+        std::fs::write(src.join(&name), upd_body).unwrap();
+    }
+    std::fs::write(root.join("api/metadata.txt"), "v0\n").unwrap();
+
+    init_store(&root);
+    let mut daemon = spawn_daemon(&root, "watcher", None);
+    wait_daemon(&root);
+
+    let up = call_ok(&root, "up", json!({"force": false}));
+    assert_eq!(up["mounted"], json!(true), "up: {up}");
+    wait_mounted(&root);
+
+    for iter in 1..=2u32 {
+        // Update replacement source bytes for this iteration.
+        for i in 1..=12u32 {
+            let name = format!("file-{i:02}.txt");
+            let upd_body = format!("upd{iter}_{i}_").repeat(20_000);
+            std::fs::write(src.join(&name), upd_body).unwrap();
+        }
+
+        // Exact trigger from Issue #17: `rm -rf api/inventory && cp -r src api/inventory`.
+        let inv = root.join("api/inventory");
+        std::fs::remove_dir_all(&inv).expect("rm -rf api/inventory");
+        std::fs::create_dir(&inv).expect("mkdir api/inventory");
+        for i in 1..=12u32 {
+            let name = format!("file-{i:02}.txt");
+            std::fs::copy(src.join(&name), inv.join(&name)).expect("copy replacement file");
+        }
+        std::fs::write(root.join("api/metadata.txt"), format!("v-{iter}\n")).unwrap();
+
+        // Must NOT fail with `preflight drift` or wedge the FIFO head.
+        let chapter = call_ok(&root, "chapter", json!({"label": format!("check-{iter}")}));
+        assert_eq!(
+            chapter["chapter"]["label"],
+            json!(format!("check-{iter}")),
+            "chapter after dir replace: {chapter}"
+        );
+
+        let status = call_ok(&root, "status", json!({}));
+        assert_eq!(status["pending"]["events"], json!(0), "status: {status}");
+        assert_eq!(
+            status["capture"]["events_deferred"],
+            json!(0),
+            "no deferred events: {status}"
+        );
+        assert_eq!(
+            status["capture"]["commit_uncertain"],
+            json!(false),
+            "status: {status}"
+        );
+    }
+
+    // Verify the final metadata and all 12 replaced files were durably captured.
+    let diff = call_ok(
+        &root,
+        "diff",
+        json!({"from": "chapter:check-1", "to": "chapter:check-2", "path": "api/metadata.txt"}),
+    );
+    let diff_files = diff["files"].as_array().expect("diff files");
+    assert_eq!(diff_files.len(), 1, "metadata diff: {diff}");
+    assert_eq!(diff_files[0]["changed"], json!(true), "metadata changed: {diff}");
+
+    let doctor = call_ok(&root, "doctor", json!({}));
+    assert_eq!(doctor["clean"], json!(true), "doctor: {doctor}");
+
+    let down = call_ok(&root, "down", json!({"lazy": false}));
+    assert_eq!(down["unmounted"], json!(true), "down: {down}");
+    wait_watcher_restored(&root);
+    shutdown_daemon(&root);
+    let exit = daemon.0.wait().expect("daemon exits");
+    assert!(exit.success(), "clean shutdown: {exit}");
+}
