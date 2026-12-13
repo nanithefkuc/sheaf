@@ -1609,9 +1609,12 @@ fn preserve_orphan_staging(
     Ok(())
 }
 
-/// Removes empty `OWNER`-only staging directories belonging to transactions
-/// that have already committed. Non-empty directories (parked drift entries)
-/// and directories owned by a different store are retained intact (§3.9).
+/// Removes staging entries belonging to transactions that have already
+/// committed when those entries are either empty (`OWNER`-only) or match the
+/// committed plan step's expected initial typed image (already durable in the
+/// blob store, e.g. Remove slots left behind by earlier builds). Genuine
+/// parked drift entries and directories owned by a different store are
+/// retained intact (§3.9).
 fn cleanup_committed_staging(
     staging: &Staging,
     store_id: u64,
@@ -1620,10 +1623,17 @@ fn cleanup_committed_staging(
     worktree: &Worktree,
     records: &[crate::wal::WalRecord],
 ) {
+    let mut plans: BTreeMap<TxnId, &sheaf_core::txn::TxnPlan> = BTreeMap::new();
     let mut committed: BTreeSet<TxnId> = BTreeSet::new();
     for entry in records {
-        if let Record::TxnCommit { txn, .. } = &entry.record {
-            committed.insert(*txn);
+        match &entry.record {
+            Record::TxnBegin(plan) => {
+                plans.insert(plan.id, plan);
+            }
+            Record::TxnCommit { txn, .. } => {
+                committed.insert(*txn);
+            }
+            _ => {}
         }
     }
     let Ok(artifacts) = staging.inventory() else {
@@ -1633,12 +1643,29 @@ fn cleanup_committed_staging(
         if !committed.contains(&artifact.txn) {
             continue;
         }
+        let plan = plans.get(&artifact.txn).copied();
         let owner = crate::staging::StagingOwner {
             store_id,
             generation,
             txn: artifact.txn,
         };
-        let _ = staging.cleanup(&owner, blobs, worktree, &|_, _| false);
+        let _ = staging.cleanup(&owner, blobs, worktree, &|entry, image| {
+            let Some(plan) = plan else {
+                return false;
+            };
+            let Some(step_idx) = entry
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|s| s.parse::<usize>().ok())
+            else {
+                return false;
+            };
+            let Some(step) = plan.writes.get(step_idx) else {
+                return false;
+            };
+            step.expect.is_some()
+                && crate::worktree::drift_image_matches_expect(image, step.expect.as_ref())
+        });
     }
 }
 

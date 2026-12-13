@@ -247,3 +247,116 @@ fn committed_txns_leave_no_staging_dirs_and_reopen_cleans_empty_leftovers() {
     assert_eq!(remaining, vec![format!("{STAGING_PREFIX}{}", r2.txn)]);
     assert!(staging.slot_path(r2.txn, 0).exists());
 }
+
+#[test]
+fn remove_txn_leaves_no_staging_dir_and_reopen_cleans_committed_expect_slots() {
+    use std::sync::Arc;
+    use sheaf_core::dirop::RelPath;
+    use sheaf_store::fs::RealFs;
+    use sheaf_store::staging::{Staging, StagingOwner, STAGING_PREFIX};
+    use sheaf_store::store::Store;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("a.txt"), b"keep\n").unwrap();
+
+    let mut store = Store::init(Arc::new(RealFs), root).unwrap();
+    let actor = store.intern_actor("human/test").unwrap();
+
+    // Capture a.txt as the baseline before b.txt exists.
+    let ctx0 = store.plan_ctx().with_timestamp(50);
+    let p0 = store
+        .timeline()
+        .plan_capture(
+            0,
+            &RelPath::new("a.txt").unwrap(),
+            b"keep\n",
+            false,
+            0o644,
+            actor,
+            None,
+            None,
+            &ctx0,
+        )
+        .unwrap();
+    let r0 = store.commit(p0).unwrap();
+    let anchor_lsn = store.timeline().last_lsn();
+
+    // Capture creation of b.txt.
+    std::fs::write(root.join("b.txt"), b"remove-me\n").unwrap();
+    let ctx1 = store.plan_ctx().with_timestamp(100);
+    let p1 = store
+        .timeline()
+        .plan_capture(
+            0,
+            &RelPath::new("b.txt").unwrap(),
+            b"remove-me\n",
+            false,
+            0o644,
+            actor,
+            None,
+            None,
+            &ctx1,
+        )
+        .unwrap();
+    let r1 = store.commit(p1).unwrap();
+
+    // Rewind to before b.txt existed -> materializes a Remove step for b.txt.
+    let ctx2 = store.plan_ctx().with_timestamp(200);
+    let p2 = store.timeline().plan_rewind(0, anchor_lsn, &ctx2).unwrap();
+    let r_remove = store.commit(p2).unwrap();
+
+    let staging_dirs = |dir: &std::path::Path| -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| {
+                let name = e.ok()?.file_name().to_string_lossy().into_owned();
+                name.starts_with(STAGING_PREFIX).then_some(name)
+            })
+            .collect()
+    };
+
+    assert!(!root.join("b.txt").exists(), "b.txt should be removed");
+    assert!(
+        staging_dirs(root).is_empty(),
+        "Remove txn must not leave .sheaf-txn-* behind, found: {:?}",
+        staging_dirs(root)
+    );
+
+    // Simulate two committed leftovers on disk:
+    // 1. r_remove.txn: slot 0 holds the exact expected removed image (e.g. from
+    //    an earlier build) -> must be cleaned up on reopen.
+    // 2. r1.txn: slot 0 holds arbitrary unmatched bytes -> must be retained.
+    let _ = r0;
+    let store_id: u64 = std::fs::read_to_string(root.join(".sheaf/STORE_ID"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let staging = Staging::new(Arc::new(RealFs), root);
+    staging
+        .reserve(&StagingOwner {
+            store_id,
+            generation: 1,
+            txn: r_remove.txn,
+        })
+        .unwrap();
+    std::fs::write(staging.slot_path(r_remove.txn, 0), b"remove-me\n").unwrap();
+
+    staging
+        .reserve(&StagingOwner {
+            store_id,
+            generation: 1,
+            txn: r1.txn,
+        })
+        .unwrap();
+    std::fs::write(staging.slot_path(r1.txn, 0), b"unmatched drift bytes").unwrap();
+
+    drop(store);
+    let _reopened = Store::open(Arc::new(RealFs), root).unwrap();
+
+    let remaining = staging_dirs(root);
+    assert_eq!(remaining, vec![format!("{STAGING_PREFIX}{}", r1.txn)]);
+    assert!(!root.join(format!("{STAGING_PREFIX}{}", r_remove.txn)).exists());
+    assert!(staging.slot_path(r1.txn, 0).exists());
+}
