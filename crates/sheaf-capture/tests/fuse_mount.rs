@@ -468,3 +468,70 @@ fn mount_refuses_double_mount() {
     assert!(handle.unmount(true).is_ok());
     let _ = std::fs::remove_dir_all(&path);
 }
+
+#[test]
+fn rename2_exchange_and_noreplace_work_through_fuse_mount() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    fn call_renameat2(from: &Path, to: &Path, flags: u32) -> io::Result<()> {
+        let from_c = CString::new(from.as_os_str().as_bytes()).unwrap();
+        let to_c = CString::new(to.as_os_str().as_bytes()).unwrap();
+        let rc = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                from_c.as_ptr(),
+                libc::AT_FDCWD,
+                to_c.as_ptr(),
+                flags,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    let mut test = match MountTest::mount("rename2", false) {
+        Err(reason) => {
+            skip(&reason);
+            return;
+        }
+        Ok(t) => t,
+    };
+    let root = test.fixture.path.clone();
+
+    let src = root.join("src.txt");
+    let dst = root.join("dst.txt");
+    std::fs::write(&src, b"source-bytes").unwrap();
+    std::fs::write(&dst, b"dest-bytes").unwrap();
+
+    // Unsupported flag combinations must return EINVAL without poisoning
+    // subsequent RENAME_EXCHANGE / RENAME_NOREPLACE calls on the mount.
+    let err = call_renameat2(&src, &dst, libc::RENAME_EXCHANGE | libc::RENAME_NOREPLACE)
+        .expect_err("mutually exclusive flags must fail");
+    assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+
+    // RENAME_NOREPLACE onto an existing target returns EEXIST without touching either file.
+    let err = call_renameat2(&src, &dst, libc::RENAME_NOREPLACE)
+        .expect_err("RENAME_NOREPLACE onto existing dst must fail");
+    assert_eq!(err.raw_os_error(), Some(libc::EEXIST));
+    assert_eq!(std::fs::read(&src).unwrap(), b"source-bytes");
+    assert_eq!(std::fs::read(&dst).unwrap(), b"dest-bytes");
+
+    // RENAME_EXCHANGE atomically swaps both entries.
+    call_renameat2(&src, &dst, libc::RENAME_EXCHANGE).expect("RENAME_EXCHANGE succeeds");
+    assert_eq!(std::fs::read(&src).unwrap(), b"dest-bytes");
+    assert_eq!(std::fs::read(&dst).unwrap(), b"source-bytes");
+
+    // RENAME_NOREPLACE onto a fresh path moves cleanly.
+    let fresh = root.join("fresh.txt");
+    call_renameat2(&src, &fresh, libc::RENAME_NOREPLACE).expect("RENAME_NOREPLACE to fresh path");
+    assert!(!src.exists());
+    assert_eq!(std::fs::read(&fresh).unwrap(), b"dest-bytes");
+
+    test.unmount(false).expect("eager unmount");
+    assert_eq!(std::fs::read(root.join("dst.txt")).unwrap(), b"source-bytes");
+    assert_eq!(std::fs::read(root.join("fresh.txt")).unwrap(), b"dest-bytes");
+}

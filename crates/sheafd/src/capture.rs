@@ -1348,9 +1348,12 @@ pub(crate) fn classify_commit_uncertain(err: &StoreError) -> bool {
         StoreError::Timeline(_) => true,
         // Direct WAL/blob failures: publication state unknown.
         StoreError::Wal(_) | StoreError::Blob(_) => true,
-        // Mid-execute WAL/blob failures (the pre-WAL validation failures —
-        // drift, missing blobs, Lsn mismatches — wrote nothing).
-        StoreError::Exec(ExecError::Wal(_) | ExecError::Blob(_)) => true,
+        // Mid-execute WAL/blob/materialization failures (the pre-WAL
+        // validation failures — drift, missing blobs, Lsn mismatches — wrote
+        // nothing; Materialize runs only after TxnBegin is durably published).
+        StoreError::Exec(ExecError::Wal(_) | ExecError::Blob(_) | ExecError::Materialize(_)) => {
+            true
+        }
         _ => false,
     }
 }

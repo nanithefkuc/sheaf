@@ -387,7 +387,7 @@ impl Worktree {
     }
 
     /// Creates missing ancestors of `path` and makes every new entry durable.
-    fn ensure_parent(&self, path: &RelPath) -> Result<PathBuf, WorktreeError> {
+    pub(crate) fn ensure_parent(&self, path: &RelPath) -> Result<PathBuf, WorktreeError> {
         let Some((parent, _)) = path.as_str().rsplit_once('/') else {
             return Ok(self.root.clone());
         };

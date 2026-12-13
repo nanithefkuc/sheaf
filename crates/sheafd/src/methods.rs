@@ -1647,6 +1647,9 @@ impl Runtime {
                 }))
             }
             "spawn" => {
+                if self.stats().commit_uncertain {
+                    return Err(store_uncertain_error());
+                }
                 let name = params
                     .name
                     .as_deref()
@@ -1839,6 +1842,9 @@ impl Runtime {
                 Ok(resp)
             }
             "drop" => {
+                if self.stats().commit_uncertain {
+                    return Err(store_uncertain_error());
+                }
                 let name = params
                     .name
                     .as_deref()
@@ -2353,6 +2359,8 @@ impl Runtime {
                         error = %err,
                         "mutation commit left the store in an uncertain state; mutations halted under the lock"
                     );
+                } else {
+                    tracing::warn!(error = %err, "mutation transaction rejected");
                 }
                 match err {
                     StoreError::Exec(exec_err) => Err(exec_error_to_rpc(exec_err)),

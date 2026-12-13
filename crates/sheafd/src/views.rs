@@ -396,9 +396,20 @@ pub fn problem_json(problem: &VerifyProblem) -> Value {
 /// from `orphan_archives()`; a failed scan is never hidden — the caller
 /// appends [`orphan_archives_problem`] and sets `clean` false.
 pub fn doctor_json(root: &Path, report: &VerifyReport, orphans: &[OrphanArchive]) -> Value {
+    let mut problems: Vec<Value> = report.problems.iter().map(problem_json).collect();
+    for pending in &report.pending_transactions {
+        problems.push(json!({
+            "severity": "warning",
+            "kind": "pending_transaction",
+            "txn": pending.txn,
+            "begin_lsn": pending.begin_lsn,
+            "txn_kind": txn_kind_name(pending.kind),
+        }));
+    }
+    let clean = report.is_clean() && report.pending_transactions.is_empty();
     json!({
         "root": root_json(root),
-        "clean": report.is_clean(),
+        "clean": clean,
         "records": report.records,
         "last_lsn": report.last_lsn,
         "next_lsn": report.info.next_lsn,
@@ -416,7 +427,7 @@ pub fn doctor_json(root: &Path, report: &VerifyReport, orphans: &[OrphanArchive]
             "valid_bytes": tail.valid_bytes,
             "removed_bytes": tail.removed_bytes(),
         })),
-        "problems": report.problems.iter().map(problem_json).collect::<Vec<_>>(),
+        "problems": problems,
         "pending_transactions": report.pending_transactions.iter().map(|pending| json!({
             "txn": pending.txn,
             "begin_lsn": pending.begin_lsn,
