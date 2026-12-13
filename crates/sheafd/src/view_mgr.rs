@@ -23,7 +23,6 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use sheaf_core::content::resolve;
 use sheaf_core::dirop::{EntryKind, RelPath};
 use sheaf_core::ids::{Lsn, ViewId};
 use sheaf_core::sheet::ContentKind;
@@ -259,11 +258,11 @@ fn materialize_view_tree(store: &Store, view_id: ViewId, view_root: &Path) -> Re
         if mask.is_empty() {
             continue;
         }
-        let (Some(dag), Some(tree)) = (timeline.file_dag(file_id), timeline.file_tree(file_id))
-        else {
+        if timeline.file_dag(file_id).is_none() {
             continue;
-        };
-        let resolved = resolve(dag, tree, &mask, store.blobs())
+        }
+        let resolved = timeline
+            .resolve_mask(file_id, &mask, store.blobs())
             .map_err(|err| format!("project {}: {err}", rel.as_str()))?;
         if dst.exists() || dst.symlink_metadata().is_ok() {
             let _ = fs::remove_file(&dst);
@@ -317,14 +316,10 @@ pub fn sync_view(store: &mut Store, meta: &ViewMeta, actor_name: &str) -> Result
         let unchanged = if let Some(&(fid, EntryKind::File)) = tracked_now.get(rel) {
             let tl = store.timeline();
             let mask = tl.mask(meta.id, fid).unwrap_or_default();
-            if let (Some(dag), Some(tree)) = (tl.file_dag(fid), tl.file_tree(fid)) {
-                if let Ok(resolved) = resolve(dag, tree, &mask, store.blobs()) {
-                    resolved.bytes == *bytes
-                        && (resolved.kind == ContentKind::Symlink) == *is_symlink
-                        && (resolved.mode.unwrap_or(0o644) & 0o111) == (*mode & 0o111)
-                } else {
-                    false
-                }
+            if let Ok(resolved) = tl.resolve_mask(fid, &mask, store.blobs()) {
+                resolved.bytes == *bytes
+                    && (resolved.kind == ContentKind::Symlink) == *is_symlink
+                    && (resolved.mode.unwrap_or(0o644) & 0o111) == (*mode & 0o111)
             } else {
                 false
             }
@@ -451,18 +446,18 @@ pub fn diff_view(
         if m_mask == v_mask && m_path == v_path {
             continue;
         }
-        let (Some(dag), Some(tree)) = (timeline.file_dag(file), timeline.file_tree(file)) else {
+        if timeline.file_dag(file).is_none() {
             continue;
-        };
+        }
         let before = if m_path.is_none() || m_mask.is_empty() {
             None
         } else {
-            resolve(dag, tree, &m_mask, store.blobs()).ok()
+            timeline.resolve_mask(file, &m_mask, store.blobs()).ok()
         };
         let after = if v_path.is_none() || v_mask.is_empty() {
             None
         } else {
-            resolve(dag, tree, &v_mask, store.blobs()).ok()
+            timeline.resolve_mask(file, &v_mask, store.blobs()).ok()
         };
         if before == after && m_path == v_path {
             continue;

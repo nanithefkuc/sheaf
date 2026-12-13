@@ -66,6 +66,7 @@ enum BackendArg {
 }
 
 fn main() {
+    tune_allocator();
     let cli = Cli::parse();
     match cli.command {
         Command::Run { root, backend } => {
@@ -106,6 +107,30 @@ fn main() {
         }
     }
 }
+
+/// Bounds glibc per-thread malloc arenas and disables dynamic mmap/trim
+/// threshold inflation before any worker threads spawn, preventing
+/// multi-threaded FUSE workers and transient large-file reads from pinning
+/// hundreds of MiB in idle arenas.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn tune_allocator() {
+    // SAFETY: `mallopt` is called single-threaded at process start with valid
+    // glibc constants and bounded positive byte/arena counts.
+    unsafe {
+        if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+            libc::mallopt(libc::M_ARENA_MAX, 2);
+        }
+        if std::env::var_os("MALLOC_MMAP_THRESHOLD_").is_none() {
+            libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
+        }
+        if std::env::var_os("MALLOC_TRIM_THRESHOLD_").is_none() {
+            libc::mallopt(libc::M_TRIM_THRESHOLD, 128 * 1024);
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn tune_allocator() {}
 
 /// Initializes the stderr subscriber once with an EnvFilter, and installs a
 /// panic hook so thread panic payloads and backtraces land in `sheafd.log`.

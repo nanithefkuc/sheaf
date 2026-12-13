@@ -168,21 +168,24 @@ fn remove_line(bytes: &[u8], line: &[u8]) -> Vec<u8> {
 /// conflict is open iff a run whose full inserted bytes are a marker literal
 /// has a visible fragment. The "theirs" text is its own run, so keeping it
 /// does not count.
-fn marker_visible(tl: &Timeline, view: u32, file: u64, conflict: u64) -> bool {
+fn marker_visible(tl: &Timeline, blobs: &MemBlobs, view: u32, file: u64, conflict: u64) -> bool {
     let mask = tl.mask(view, file).unwrap();
-    let tree = tl.file_tree(file).unwrap();
-    let mut runs: BTreeMap<RunId, (Vec<u8>, bool)> = BTreeMap::new();
-    for span in tree.spans() {
-        if span.origin != conflict {
-            continue;
+    tl.with_file_tree(file, blobs, |tree| {
+        let mut runs: BTreeMap<RunId, (Vec<u8>, bool)> = BTreeMap::new();
+        for span in tree.spans() {
+            if span.origin != conflict {
+                continue;
+            }
+            let entry = runs.entry(span.run).or_insert_with(|| (Vec::new(), false));
+            entry.0.extend_from_slice(span.bytes);
+            entry.1 |= span.visible(&mask);
         }
-        let entry = runs.entry(span.run).or_insert_with(|| (Vec::new(), false));
-        entry.0.extend_from_slice(span.bytes);
-        entry.1 |= span.visible(&mask);
-    }
-    runs.values().any(|(bytes, visible)| {
-        *visible && (bytes == MARKER_OURS || bytes == MARKER_SEP || bytes == MARKER_THEIRS)
+        runs.values().any(|(bytes, visible)| {
+            *visible && (bytes == MARKER_OURS || bytes == MARKER_SEP || bytes == MARKER_THEIRS)
+        })
     })
+    .unwrap()
+    .unwrap()
 }
 
 /// The two sides of the diff3 block: bytes between the opening marker and the
@@ -203,7 +206,7 @@ fn sides(disk: &[u8]) -> (Vec<u8>, Vec<u8>) {
 fn conflict_is_open_exactly_while_marker_bytes_are_visible() {
     let (mut world, conflict, _record, resolved) = conflict_scenario();
     let file = world.file(1, "f.txt");
-    assert!(marker_visible(&world.tl, 1, file, conflict));
+    assert!(marker_visible(&world.tl, &world.blobs, 1, file, conflict));
 
     // Partial resolution: drop only the opening marker line. The separator
     // and closing marker remain visible, so the conflict stays open.
@@ -211,7 +214,7 @@ fn conflict_is_open_exactly_while_marker_bytes_are_visible() {
     let partial = remove_line(&disk, MARKER_OURS);
     world.capture_at(1, "f.txt", &partial);
     assert_eq!(world.tl.open_conflicts(1).unwrap().len(), 1);
-    assert!(marker_visible(&world.tl, 1, file, conflict));
+    assert!(marker_visible(&world.tl, &world.blobs, 1, file, conflict));
 
     // Deleting only *part* of one marker line leaves the run's remaining
     // bytes visible and keeps the conflict open.
@@ -223,13 +226,13 @@ fn conflict_is_open_exactly_while_marker_bytes_are_visible() {
     let open = world.tl.open_conflicts(1).unwrap();
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].sheet, conflict);
-    assert!(marker_visible(&world.tl, 1, file, conflict));
+    assert!(marker_visible(&world.tl, &world.blobs, 1, file, conflict));
 
     // Full resolution to "ours": every marker byte is hidden.
     let resolution = world.capture_at(1, "f.txt", &resolved);
     assert_eq!(world.disk(1, "f.txt"), resolved);
     assert!(world.tl.open_conflicts(1).unwrap().is_empty());
-    assert!(!marker_visible(&world.tl, 1, file, conflict));
+    assert!(!marker_visible(&world.tl, &world.blobs, 1, file, conflict));
 
     // Undo the resolution: the markers return, so the conflict reopens.
     let undo_resolution = world
@@ -238,7 +241,7 @@ fn conflict_is_open_exactly_while_marker_bytes_are_visible() {
         .expect("undo of the resolution plans");
     world.commit(undo_resolution);
     assert_eq!(world.tl.open_conflicts(1).unwrap().len(), 1);
-    assert!(marker_visible(&world.tl, 1, file, conflict));
+    assert!(marker_visible(&world.tl, &world.blobs, 1, file, conflict));
     assert_eq!(
         world.tl.open_conflicts(1).unwrap()[0].sheet,
         conflict,
@@ -252,7 +255,7 @@ fn conflict_is_open_exactly_while_marker_bytes_are_visible() {
         .expect("undo of the conflict Sheet plans");
     world.commit(undo_conflict);
     assert!(world.tl.open_conflicts(1).unwrap().is_empty());
-    assert!(!marker_visible(&world.tl, 1, file, conflict));
+    assert!(!marker_visible(&world.tl, &world.blobs, 1, file, conflict));
     assert_eq!(world.disk(1, "f.txt"), resolved);
 }
 
@@ -261,11 +264,11 @@ fn keeping_theirs_closes_the_conflict() {
     let (mut world, conflict, _record, _resolved) = conflict_scenario();
     let file = world.file(1, "f.txt");
     let (_, theirs) = sides(&world.disk(1, "f.txt"));
-    assert!(marker_visible(&world.tl, 1, file, conflict));
+    assert!(marker_visible(&world.tl, &world.blobs, 1, file, conflict));
     let resolution = world.capture_at(1, "f.txt", &theirs);
     assert_eq!(world.disk(1, "f.txt"), theirs);
     assert!(world.tl.open_conflicts(1).unwrap().is_empty());
-    assert!(!marker_visible(&world.tl, 1, file, conflict));
+    assert!(!marker_visible(&world.tl, &world.blobs, 1, file, conflict));
     // Undo of that resolution reopens the conflict (§10.1 #15).
     let undo = world
         .tl
@@ -285,7 +288,7 @@ fn keeping_both_sides_without_markers_closes_the_conflict() {
     world.capture_at(1, "f.txt", &both);
     assert_eq!(world.disk(1, "f.txt"), both);
     assert!(world.tl.open_conflicts(1).unwrap().is_empty());
-    assert!(!marker_visible(&world.tl, 1, file, conflict));
+    assert!(!marker_visible(&world.tl, &world.blobs, 1, file, conflict));
 }
 
 #[test]
@@ -363,7 +366,7 @@ proptest! {
         }
         world.capture_at(1, "f.txt", &next);
 
-        let expected = marker_visible(&world.tl, 1, file, conflict);
+        let expected = marker_visible(&world.tl, &world.blobs, 1, file, conflict);
         let open = world.tl.open_conflicts(1).unwrap();
         prop_assert_eq!(!open.is_empty(), expected);
         if let Some(record) = open.first() {

@@ -25,7 +25,6 @@ use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sheaf_core::blob::{BlobHash, BlobSource, hash_bytes};
-use sheaf_core::content::resolve;
 use sheaf_core::dirop::RelPath;
 use sheaf_core::ids::{FileId, Lsn, SheetId, ViewId};
 use sheaf_core::mask::Mask;
@@ -123,6 +122,17 @@ impl TrigramIndex {
         Ok(())
     }
 
+    /// Prunes live postings for a dropped View so historical Views don't
+    /// accumulate unbounded trigram maps in memory. Historical `ever` and
+    /// `inserted` postings remain intact for `grep --history`.
+    pub fn drop_view(&mut self, view: ViewId) {
+        if view == 0 {
+            return;
+        }
+        self.live.remove(&view);
+        self.live_file_trigrams.retain(|&(v, _), _| v != view);
+    }
+
     /// Builds or refreshes the index up to `timeline.last_lsn()`.
     pub fn sync(&mut self, generation_id: u64, timeline: &Timeline, blobs: &dyn BlobSource) {
         if self.generation_id != generation_id || self.indexed_lsn > timeline.last_lsn() {
@@ -141,9 +151,6 @@ impl TrigramIndex {
                 let Some(dag) = timeline.file_dag(file) else {
                     continue;
                 };
-                let Some(tree) = timeline.file_tree(file) else {
-                    continue;
-                };
                 // Index inserted-text corpus for sheets newer than indexed_lsn.
                 if view == 0 {
                     for sheet in dag.iter() {
@@ -157,7 +164,7 @@ impl TrigramIndex {
                     self.update_live_file(view, file, &[]);
                     continue;
                 }
-                if let Ok(resolved) = resolve(dag, tree, &mask, blobs) {
+                if let Ok(resolved) = timeline.resolve_mask(file, &mask, blobs) {
                     if matches!(resolved.kind, ContentKind::Text | ContentKind::Symlink) {
                         let tris = extract_trigrams(&resolved.bytes);
                         self.update_live_file(view, file, &tris);
@@ -391,9 +398,6 @@ pub fn execute_grep(
         let Some(dag) = timeline.file_dag(file) else {
             continue;
         };
-        let Some(tree) = timeline.file_tree(file) else {
-            continue;
-        };
         let path_str = paths_main.path_of(file).map(|p| p.as_str().to_owned());
         if let Some(ref filter) = path_filter {
             let under = paths_main
@@ -421,7 +425,7 @@ pub fn execute_grep(
             if mask.is_empty() {
                 continue;
             }
-            let Ok(resolved) = resolve(dag, tree, &mask, blobs) else {
+            let Ok(resolved) = timeline.resolve_mask(file, &mask, blobs) else {
                 continue;
             };
             if !matches!(resolved.kind, ContentKind::Text | ContentKind::Symlink) {
@@ -580,7 +584,7 @@ pub fn execute_grep(
             if mask.is_empty() {
                 continue;
             }
-            let Ok(resolved) = resolve(dag, tree, &mask, blobs) else {
+            let Ok(resolved) = timeline.resolve_mask(file, &mask, blobs) else {
                 continue;
             };
             if !matches!(resolved.kind, ContentKind::Text | ContentKind::Symlink) {
@@ -892,5 +896,24 @@ mod tests {
         let cand_alt = idx.candidates(&alt_expr, 0, false, false).unwrap();
         assert!(cand_alt.contains(3));
         assert!(!cand_alt.contains(2));
+    }
+
+    #[test]
+    fn drop_view_prunes_live_postings_and_preserves_ever() {
+        let mut idx = TrigramIndex::new(1);
+        idx.update_live_file(0, 1, &extract_trigrams(b"mainline"));
+        idx.update_live_file(7, 2, &extract_trigrams(b"ephemeral"));
+        assert!(idx.live.contains_key(&7));
+        assert!(idx.live_file_trigrams.contains_key(&(7, 2)));
+
+        idx.drop_view(7);
+        assert!(!idx.live.contains_key(&7));
+        assert!(!idx.live_file_trigrams.contains_key(&(7, 2)));
+        assert!(idx.live.contains_key(&0));
+        // Historical `ever` postings remain available for `--history`.
+        assert!(idx.ever.contains_key(&pack_trigram(b'e', b'p', b'h')));
+        // Dropping view 0 is a no-op.
+        idx.drop_view(0);
+        assert!(idx.live.contains_key(&0));
     }
 }

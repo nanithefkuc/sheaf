@@ -599,6 +599,17 @@ impl FuseState {
         }
         if self.dir_fd_cache.contains_key(&nodeid) {
             self.dir_fd_cache.insert(nodeid, fd.clone());
+            // Replace any stale path for `nodeid` in `dir_fd_by_path` and
+            // `dir_fd_order` so renamed directories never leak old fds.
+            for (id, old_path) in &mut self.dir_fd_order {
+                if *id == nodeid {
+                    if *old_path != path {
+                        self.dir_fd_by_path.remove(old_path);
+                        *old_path = path.clone();
+                    }
+                    break;
+                }
+            }
             self.dir_fd_by_path.insert(path.clone(), fd.clone());
             self.fast_dirs
                 .write()

@@ -15,6 +15,7 @@ Documentation=file:../README.md
 Environment=SHEAF_PREFIX=%h/.local/share/sheaf-staged
 Environment=SHEAF_ROOT=
 Environment=SHEAF_SUPERVISOR=systemd
+Environment=MALLOC_ARENA_MAX=2
 EnvironmentFile=-/etc/sheaf/sheafd.env
 
 # SHEAF_ROOT is mandatory: sheaf is per-repository (.sheaf/run/control-v2.sock).

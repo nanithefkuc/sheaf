@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use sheaf_capture::ring::RecoveryRing;
-use sheaf_core::content::{Resolved, resolve};
+use sheaf_core::content::Resolved;
 use sheaf_core::dirop::{DirOpKind, RelPath};
 use sheaf_core::ids::{FileId, Lsn};
 use sheaf_core::sheet::SheetFlags;
@@ -426,10 +426,11 @@ fn project_at(
     if mask.is_empty() {
         return Ok(None);
     }
-    let (Some(dag), Some(tree)) = (timeline.file_dag(file), timeline.file_tree(file)) else {
+    if timeline.file_dag(file).is_none() {
         return Ok(None);
-    };
-    let resolved = resolve(dag, tree, &mask, store.blobs())
+    }
+    let resolved = timeline
+        .resolve_mask(file, &mask, store.blobs())
         .map_err(|err| CliError::new("store", format!("projection failed: {err}")))?;
     Ok(Some(resolved))
 }

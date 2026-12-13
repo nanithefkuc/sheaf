@@ -322,11 +322,21 @@ fn exact_state_shortcut_suppresses_a_real_concurrent_overlap() {
 
     // The detector really fires on the reverse transition ...
     let dag = world.tl.file_dag(file).unwrap();
-    let tree = world.tl.file_tree(file).unwrap();
     let without: Mask = [s0, s2].into_iter().collect();
-    let detected =
-        sheaf_core::detect::detect_text(dag, tree, &without, &historical, HazardOptions::default())
-            .unwrap();
+    let detected = world
+        .tl
+        .with_file_tree(file, &world.blobs, |tree| {
+            sheaf_core::detect::detect_text(
+                dag,
+                tree,
+                &without,
+                &historical,
+                HazardOptions::default(),
+            )
+            .unwrap()
+        })
+        .unwrap()
+        .unwrap();
     assert!(
         detected
             .iter()

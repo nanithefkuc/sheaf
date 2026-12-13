@@ -130,8 +130,8 @@ proptest! {
         // blob for a non-text effective kind, while the reference document
         // always projects the tree.
         let tree_bytes = after
-            .file_tree(history.file)
-            .map(|tree| tree.project(mask))
+            .with_file_tree(history.file, &blobs, |tree| tree.project(mask))
+            .unwrap()
             .unwrap_or_default();
         prop_assert_eq!(tree_bytes, expected);
         // The mask is the whole input to projection, so `project` must agree

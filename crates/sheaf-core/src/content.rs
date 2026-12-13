@@ -90,6 +90,78 @@ pub fn resolve(
     })
 }
 
+/// Fast-path content resolution that avoids building or touching a
+/// [`FugueTree`] whenever possible:
+///
+/// * Non-`Text` kinds (`TextLww`, `Binary`, `Symlink`) read the winning `Whole`
+///   blob directly.
+/// * A `Text` mask containing exactly one content-bearing Sheet whose payload
+///   is `Whole` resolves identically to that blob's bytes without CRDT replay.
+///
+/// Returns `Ok(None)` when the mask requires a [`FugueTree`] projection
+/// (any `TextOps` Sheet or multiple text Sheets).
+pub fn resolve_without_tree(
+    dag: &FileDag,
+    mask: &Mask,
+    blobs: &dyn BlobSource,
+) -> Result<Option<Resolved>, ResolveError> {
+    let mut last_kind: Option<(SheetId, ContentKind)> = None;
+    let mut mode: Option<(SheetId, u32)> = None;
+    let mut text_content_sheets: usize = 0;
+    for id in mask.iter() {
+        let sheet = dag.get(id).ok_or(ResolveError::SheetNotInDag(id))?;
+        match &sheet.payload {
+            SheetPayload::TextOps(_) => {
+                last_kind = Some((id, ContentKind::Text));
+                text_content_sheets += 1;
+            }
+            SheetPayload::Whole { kind, .. } => {
+                last_kind = Some((id, *kind));
+                if *kind == ContentKind::Text {
+                    text_content_sheets += 1;
+                }
+            }
+            SheetPayload::Meta { mode: new_mode } => mode = Some((id, *new_mode)),
+        }
+    }
+
+    let Some((kind_sheet, kind)) = last_kind else {
+        return Err(ResolveError::NoKindDefiningSheet);
+    };
+    let resolved_mode = mode.map(|(_, m)| m).or(dag.base_mode());
+
+    match kind {
+        ContentKind::TextLww | ContentKind::Binary | ContentKind::Symlink => {
+            let sheet = dag
+                .get(kind_sheet)
+                .expect("kind-defining id came from this DAG");
+            let blob = match &sheet.payload {
+                SheetPayload::Whole { blob, .. } => blob,
+                _ => unreachable!("only Whole sheets define non-text kinds"),
+            };
+            Ok(Some(Resolved {
+                kind,
+                bytes: blobs.blob(blob)?.into_owned(),
+                mode: resolved_mode,
+            }))
+        }
+        ContentKind::Text if text_content_sheets == 1 => {
+            let sheet = dag
+                .get(kind_sheet)
+                .expect("kind-defining id came from this DAG");
+            match &sheet.payload {
+                SheetPayload::Whole { blob, .. } => Ok(Some(Resolved {
+                    kind,
+                    bytes: blobs.blob(blob)?.into_owned(),
+                    mode: resolved_mode,
+                })),
+                _ => Ok(None),
+            }
+        }
+        ContentKind::Text => Ok(None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -533,11 +533,30 @@ fn open_recovered(fs: &Arc<FaultFs>) -> Store {
 }
 
 fn reference_after(store: &Store, planned: &Planned) -> Snapshot {
-    let mut after = store.timeline().clone();
-    let mut blobs = sheaf_core::blob::MemBlobs::default();
-    for (_, bytes) in &planned.blobs {
-        blobs.put(bytes);
+    struct Overlay<'a> {
+        extra: sheaf_core::blob::MemBlobs,
+        base: &'a dyn sheaf_core::blob::BlobSource,
     }
+    impl sheaf_core::blob::BlobSource for Overlay<'_> {
+        fn blob(
+            &self,
+            hash: &sheaf_core::blob::BlobHash,
+        ) -> Result<std::borrow::Cow<'_, [u8]>, sheaf_core::blob::BlobError> {
+            match self.extra.blob(hash) {
+                Ok(bytes) => Ok(bytes),
+                Err(_) => self.base.blob(hash),
+            }
+        }
+    }
+    let mut after = store.timeline().clone();
+    let mut extra = sheaf_core::blob::MemBlobs::default();
+    for (_, bytes) in &planned.blobs {
+        extra.put(bytes);
+    }
+    let blobs = Overlay {
+        extra,
+        base: store.blobs(),
+    };
     after
         .commit_planned(planned.clone(), &blobs)
         .expect("the reference commit succeeds");

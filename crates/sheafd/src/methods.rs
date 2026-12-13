@@ -697,9 +697,9 @@ impl Runtime {
         let Some((file, sheet)) = found else {
             return Err(invalid_params(format!("unknown sheet {sheet_id}"), None));
         };
-        let (Some(dag), Some(tree)) = (timeline.file_dag(file), timeline.file_tree(file)) else {
-            return Err(internal(format!("file {file} missing dag/tree")));
-        };
+        if timeline.file_dag(file).is_none() {
+            return Err(internal(format!("file {file} missing dag")));
+        }
         let before_mask = sheet.parents.clone();
         let mut after_mask = sheet.parents.clone();
         after_mask.insert(sheet.id);
@@ -708,12 +708,14 @@ impl Runtime {
             None
         } else {
             Some(
-                sheaf_core::content::resolve(dag, tree, &before_mask, self.store().blobs())
+                timeline
+                    .resolve_mask(file, &before_mask, self.store().blobs())
                     .map_err(|err| internal(format!("projection failed: {err}")))?,
             )
         };
         let after = Some(
-            sheaf_core::content::resolve(dag, tree, &after_mask, self.store().blobs())
+            timeline
+                .resolve_mask(file, &after_mask, self.store().blobs())
                 .map_err(|err| internal(format!("projection failed: {err}")))?,
         );
         let path_str = paths.path_of(file).map(|p| p.as_str());
@@ -756,10 +758,11 @@ impl Runtime {
         if mask.is_empty() {
             return Ok(None);
         }
-        let (Some(dag), Some(tree)) = (timeline.file_dag(file), timeline.file_tree(file)) else {
+        if timeline.file_dag(file).is_none() {
             return Ok(None);
-        };
-        let resolved = sheaf_core::content::resolve(dag, tree, &mask, self.store().blobs())
+        }
+        let resolved = timeline
+            .resolve_mask(file, &mask, self.store().blobs())
             .map_err(|err| sheaf_protocol::RpcError {
                 code: codes::INTERNAL.to_owned(),
                 message: format!("projection failed: {err}"),
@@ -1869,6 +1872,7 @@ impl Runtime {
                     .ok_or_else(|| invalid_params(format!("unknown view {name:?}"), None))?;
                 crate::view_mgr::drop_view(self.store_mut(), &meta)
                     .map_err(|msg| internal(msg))?;
+                self.trigram_index.drop_view(meta.id);
                 Ok(json!({
                     "root": root_json(self.root()),
                     "action": "drop",
