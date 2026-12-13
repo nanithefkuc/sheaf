@@ -318,20 +318,36 @@ impl FuseState {
                     }
                     if let Some(prev) = &rec.observed {
                         if prev != &entry.observed {
-                            rec.observed = Some(entry.observed.clone());
-                            rec.mode = entry.mode;
-                            rec.kind = entry.kind;
-                            rec.verified_clean = None;
-                            // Bypass change: the capture trigger needs the
-                            // dirty mark (nothing through the mount set it).
-                            rec.dirty = true;
-                            if mode == WalkMode::Reconcile
-                                && entry.kind.is_content()
-                                && !rec.unlinked
-                            {
-                                out.changed.push(nodeid);
+                            if mode == WalkMode::Reconcile {
+                                // Re-verify against the live backing entry under
+                                // the lock: the unlocked walk may hold a stale
+                                // stat from before a concurrent FUSE write or
+                                // unlink.
+                                let Ok(live_s) = self.backing.stat(&entry.path, true) else {
+                                    continue;
+                                };
+                                let live_obs = Observed::from_stat(&live_s);
+                                if live_obs.key != key || prev == &live_obs {
+                                    continue;
+                                }
+                                let live_kind = NodeKind::from_mode(live_s.st_mode);
+                                rec.observed = Some(live_obs);
+                                rec.mode = live_s.st_mode;
+                                rec.kind = live_kind;
+                                rec.verified_clean = None;
+                                rec.dirty = true;
+                                if live_kind.is_content() && !rec.unlinked {
+                                    out.changed.push(nodeid);
+                                }
+                                self.evict_fast_inode(nodeid);
+                            } else {
+                                rec.observed = Some(entry.observed.clone());
+                                rec.mode = entry.mode;
+                                rec.kind = entry.kind;
+                                rec.verified_clean = None;
+                                rec.dirty = true;
+                                self.evict_fast_inode(nodeid);
                             }
-                            self.evict_fast_inode(nodeid);
                         }
                     } else {
                         rec.observed = Some(entry.observed);
@@ -421,6 +437,15 @@ impl FuseState {
                 kind,
                 mode,
             } = entry;
+            // Re-verify under the lock: a concurrent FUSE unlink/rename may
+            // have removed or replaced `path` since the unlocked walk saw it.
+            let still_present = self
+                .backing
+                .stat(&path, true)
+                .is_ok_and(|s| (s.st_dev as u64, s.st_ino) == observed.key);
+            if !still_present {
+                continue;
+            }
             let nodeid = self.alloc_nodeid(observed.key, kind, mode);
             {
                 let Some(rec) = self.inodes.get_mut(&nodeid) else {
@@ -501,7 +526,17 @@ impl FuseState {
                     continue;
                 }
                 if !out.visited.contains(p) && !rec.unlinked {
-                    removed.push((*nodeid, p.clone()));
+                    // The unlocked walk may have passed this parent directory
+                    // before a concurrent FUSE mkdir/create/rename populated
+                    // `p`. Re-verify against the backing tree under the lock
+                    // before declaring a bypass removal.
+                    let still_live = self
+                        .backing
+                        .stat(p, true)
+                        .is_ok_and(|s| (s.st_dev as u64, s.st_ino) == rec.key);
+                    if !still_live {
+                        removed.push((*nodeid, p.clone()));
+                    }
                 }
             }
         }
@@ -516,6 +551,18 @@ impl FuseState {
         let mut handled_by_move: HashSet<u64> = HashSet::new();
         for (nodeid, new_path) in out.moves {
             let action = {
+                let Some(rec_key) = self.inodes.get(&nodeid).map(|r| r.key) else {
+                    continue;
+                };
+                // Re-verify under the lock: a concurrent FUSE rename or unlink
+                // may have moved `nodeid` away from `new_path` since the walk.
+                let still_at_new = self
+                    .backing
+                    .stat(&new_path, true)
+                    .is_ok_and(|s| (s.st_dev as u64, s.st_ino) == rec_key);
+                if !still_at_new {
+                    continue;
+                }
                 let Some(rec) = self.inodes.get_mut(&nodeid) else {
                     continue;
                 };
@@ -607,8 +654,18 @@ impl FuseState {
             if let Err(e) = self.emit_structural(&event) {
                 warn!(errno = e.raw_os_error(), "bypass removal capture failed");
             }
+            let rec_key = self.inodes.get(&nodeid).map(|r| r.key);
+            let backing = self.backing.clone();
             let became_pathless = if let Some(rec) = self.inodes.get_mut(&nodeid) {
-                rec.extra_paths.retain(|p| p != &path && out.visited.contains(p));
+                rec.extra_paths.retain(|p| {
+                    p != &path
+                        && (out.visited.contains(p)
+                            || rec_key.is_some_and(|k| {
+                                backing
+                                    .stat(p, true)
+                                    .is_ok_and(|s| (s.st_dev as u64, s.st_ino) == k)
+                            }))
+                });
                 rec.verified_clean = None;
                 if !rec.extra_paths.is_empty() {
                     let next_primary = rec.extra_paths.remove(0);
@@ -648,6 +705,15 @@ impl FuseState {
                 kind,
                 mode,
             } = entry;
+            // Re-verify under the lock: a concurrent FUSE unlink/rename may
+            // have removed or replaced `path` since the unlocked walk saw it.
+            let still_present = self
+                .backing
+                .stat(&path, true)
+                .is_ok_and(|s| (s.st_dev as u64, s.st_ino) == observed.key);
+            if !still_present {
+                continue;
+            }
             let nodeid = self.alloc_nodeid(observed.key, kind, mode);
             if let Some(rec) = self.inodes.get_mut(&nodeid) {
                 if rec.primary_path.is_none() {

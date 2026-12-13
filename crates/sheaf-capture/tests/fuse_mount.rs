@@ -658,3 +658,164 @@ fn parent_dir_rename_and_hardlink_primary_unlink_keep_inodes_accessible() {
     assert_eq!(std::fs::read(root.join("c2b/f.txt")).unwrap(), b"v2");
     assert_eq!(std::fs::read(root.join("s-2-working/cgu.pre-lto.bc")).unwrap(), b"bc-v2");
 }
+
+/// Regression test for Issue #15: concurrent mkdir/open/listdir/rename/rmtree
+/// across disjoint directories while background unlocked reconciliation runs
+/// must never produce spurious ENOENT or wedge directories.
+#[test]
+fn concurrent_mkdir_open_rename_rmtree_survives_background_reconcile() {
+    if let Err(reason) = fuse_env() {
+        skip(&reason);
+        return;
+    }
+    let mut test = match MountTest::mount("reconcile-race", false) {
+        Ok(t) => t,
+        Err(reason) => {
+            skip(&reason);
+            return;
+        }
+    };
+    let root = test.fixture.path.clone();
+    let base = root.join("work");
+    std::fs::create_dir_all(&base).unwrap();
+
+    // Seed some pre-existing dirs/files so the unlocked reconcile walk has
+    // non-trivial work to do while workers mutate concurrently.
+    for i in 0..20 {
+        let seed = base.join(format!("seed-{i}"));
+        std::fs::create_dir_all(&seed).unwrap();
+        for j in 0..5 {
+            std::fs::write(seed.join(format!("f{j}")), b"seed").unwrap();
+        }
+    }
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    // Spawn 12 disjoint creator threads (Reproducer A + B).
+    let mut workers = Vec::new();
+    for tid in 0..12usize {
+        let base = base.clone();
+        let stop = stop.clone();
+        let errors = errors.clone();
+        workers.push(std::thread::spawn(move || {
+            for i in 0..60usize {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                let d = base.join(format!("c-{tid}-{i}"));
+                let step = |label: &str, err: io::Error| {
+                    errors
+                        .lock()
+                        .unwrap()
+                        .push(format!("tid={tid} i={i} step={label} dir={}: {err}", d.display()));
+                    stop.store(true, Ordering::Relaxed);
+                };
+                if let Err(e) = std::fs::create_dir(&d) {
+                    step("mkdir_d", e);
+                    return;
+                }
+                if let Err(e) = std::fs::write(d.join("a.lock"), b"") {
+                    step("open_lock", e);
+                    return;
+                }
+                let sub = d.join("working");
+                if let Err(e) = std::fs::create_dir(&sub) {
+                    step("mkdir_sub", e);
+                    return;
+                }
+                if let Err(e) = std::fs::read_dir(&d).and_then(|rd| {
+                    for entry in rd {
+                        entry?;
+                    }
+                    Ok(())
+                }) {
+                    step("listdir_d", e);
+                    return;
+                }
+                if let Err(e) = std::fs::write(sub.join("dep.bin"), b"data") {
+                    step("write_dep", e);
+                    return;
+                }
+                let fin = d.join("final");
+                if let Err(e) = std::fs::rename(&sub, &fin) {
+                    step("rename_sub", e);
+                    return;
+                }
+                if let Err(e) = std::fs::read_dir(&fin).and_then(|rd| {
+                    for entry in rd {
+                        entry?;
+                    }
+                    Ok(())
+                }) {
+                    step("listdir_fin", e);
+                    return;
+                }
+            }
+        }));
+    }
+
+    // Spawn 4 sibling deleter threads.
+    for tid in 0..4usize {
+        let base = base.clone();
+        let stop = stop.clone();
+        let errors = errors.clone();
+        workers.push(std::thread::spawn(move || {
+            for i in 0..40usize {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                let d = base.join(format!("del-{tid}-{i}"));
+                if let Err(e) = std::fs::create_dir(&d) {
+                    errors
+                        .lock()
+                        .unwrap()
+                        .push(format!("del-{tid} i={i} mkdir: {e}"));
+                    stop.store(true, Ordering::Relaxed);
+                    return;
+                }
+                for j in 0..3 {
+                    if let Err(e) = std::fs::write(d.join(format!("f{j}")), b"x") {
+                        errors
+                            .lock()
+                            .unwrap()
+                            .push(format!("del-{tid} i={i} write: {e}"));
+                        stop.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                }
+                if let Err(e) = std::fs::remove_dir_all(&d) {
+                    errors
+                        .lock()
+                        .unwrap()
+                        .push(format!("del-{tid} i={i} rmtree: {e}"));
+                    stop.store(true, Ordering::Relaxed);
+                    return;
+                }
+            }
+        }));
+    }
+
+    // Drive background reconciliation repeatedly while workers run.
+    let mut rec_runs = 0usize;
+    while !stop.load(Ordering::Relaxed) && workers.iter().any(|w| !w.is_finished()) {
+        if let Some(handle) = test.handle.as_ref() {
+            let _ = handle.reconcile_now();
+            rec_runs += 1;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    for w in workers {
+        w.join().unwrap();
+    }
+    let errs = errors.lock().unwrap().clone();
+    assert!(
+        errs.is_empty(),
+        "concurrent FUSE ops failed during {rec_runs} reconcile passes: {errs:?}"
+    );
+    // Clean removal of the entire work tree must also succeed (no wedged dirs).
+    std::fs::remove_dir_all(&base).expect("remove_dir_all after concurrent workload");
+
+    test.unmount(false).expect("eager unmount");
+}
