@@ -198,12 +198,29 @@ impl<'a> Materializer<'a> {
 
         // The path holds the expected initial image: apply the step.
         if mat.write.is_none() {
-            // Remove: move the path into the (empty) slot.
+            // Remove: move the path into the (empty) slot, then inspect the
+            // parked entry (§3.9): delete it when it equals the expected
+            // initial image, or handle it as displaced drift if a concurrent
+            // writer raced in before the rename.
             self.fs
                 .rename_noreplace(&path_abs, &slot_abs)
                 .map_err(|err| rename_err("rename_noreplace", &path_abs, &slot_abs, err))?;
             self.fsync_rename_dirs(&path_abs, &slot_abs);
-            return Ok(StepOutcome::Applied);
+            let displaced = self.worktree.drift_image(&slot_rel, self.blobs)?;
+            if drift_image_matches_expect(&displaced, mat.expect.as_ref()) {
+                self.remove_entry(&slot_abs)?;
+                return Ok(StepOutcome::Applied);
+            }
+            return self.handle_displaced(
+                txn,
+                step,
+                &slot_abs,
+                &slot_rel,
+                &path_abs,
+                &path_rel,
+                displaced,
+                None,
+            );
         }
 
         // Write (replace or create): ensure the post-image is at the slot.
@@ -920,6 +937,30 @@ mod tests {
             m.apply_write(TXN, 0, &step).unwrap()
         };
         assert_eq!(outcome, StepOutcome::Skipped);
+        assert_eq!(fx.worktree.image(&rel("a")).unwrap(), None);
+        assert!(!fx.fs.exists(&fx.staging.slot_path(TXN, 0)));
+        assert!(fx.published().is_empty());
+    }
+
+    /// A normal Remove step moves the file into the staging slot, verifies
+    /// the parked entry matches `expect`, and deletes the slot so no
+    /// `.sheaf-txn-*` leftovers accumulate after commit (§3.9).
+    #[test]
+    fn remove_cleans_up_slot_when_displaced_matches_expect() {
+        let mut fx = setup();
+        fx.reserve();
+        fx.blobs.put(b"old").unwrap();
+        fx.worktree.write_file(&rel("a"), b"old", 0o644).unwrap();
+        let step = MaterializeStep {
+            path: rel("a"),
+            expect: Some(image(ContentKind::Text, b"old", 0o644)),
+            write: None,
+        };
+        let outcome = {
+            let mut m = fx.materializer(3);
+            m.apply_write(TXN, 0, &step).unwrap()
+        };
+        assert_eq!(outcome, StepOutcome::Applied);
         assert_eq!(fx.worktree.image(&rel("a")).unwrap(), None);
         assert!(!fx.fs.exists(&fx.staging.slot_path(TXN, 0)));
         assert!(fx.published().is_empty());
