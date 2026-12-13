@@ -606,6 +606,14 @@ impl Timeline {
         Ok(state.dir_log.at(lsn).cloned().unwrap_or_default())
     }
 
+    /// The View's live [`PathState`] at `lsn` (derived from [`Self::dir_mask_at`]).
+    pub fn path_state_at(&self, view: ViewId, lsn: Lsn) -> Result<PathState, TimelineError> {
+        let dir_mask = self.dir_mask_at(view, lsn)?;
+        self.dir_log
+            .path_state(&dir_mask)
+            .map_err(TimelineError::from)
+    }
+
     pub fn path_state(&self, view: ViewId) -> Result<PathState, TimelineError> {
         Ok((*self.path_state_arc(view)?).clone())
     }
@@ -2746,6 +2754,52 @@ impl Timeline {
             };
             draft.dir_new.insert(op.id);
             draft.new_dirops.push(op);
+        }
+        // Deletions: files live in `dst` that `src` actively unlinked.
+        // Only files where `src` turned ON an `Unlink` DirOp not ON in `dst`
+        // qualify — a file newly created in `dst` after `src` was spawned has
+        // no `Unlink` in `src_state.dir` and must not be deleted.
+        let unlinked: Vec<FileId> = dst_paths
+            .iter()
+            .filter(|(_, entry)| entry.entry == EntryKind::File)
+            .filter(|(file, _)| src_paths.path_of(*file).is_none())
+            .filter(|(_, entry)| {
+                paths.is_empty() || paths.iter().any(|prefix| entry.path.starts_with(prefix))
+            })
+            .filter(|(file, _)| {
+                self.dir_log.ops_for(*file).iter().any(|op| {
+                    matches!(op.kind, crate::dirop::DirOpKind::Unlink)
+                        && src_state.dir.contains(op.id)
+                        && !dst_state.dir.contains(op.id)
+                })
+            })
+            .map(|(file, _)| file)
+            .collect();
+        for file in unlinked {
+            let file_ops = self.dir_log.ops_for(file);
+            let dst_is_prefix = file_ops
+                .iter()
+                .all(|op| !dst_state.dir.contains(op.id) || src_state.dir.contains(op.id));
+            if dst_is_prefix {
+                // `src`'s ON chain cleanly extends `dst`'s ON chain to the
+                // Unlink: turn ON the View's own Unlink (and any intermediate
+                // ops) directly without allocating a duplicate DirOp.
+                for op in file_ops {
+                    if src_state.dir.contains(op.id) && !dst_state.dir.contains(op.id) {
+                        draft.dir_new.insert(op.id);
+                    }
+                }
+            } else {
+                // `dst` diverged on `file`'s DirOp chain (e.g. moved after
+                // spawn): append a fresh Unlink on top of `dst`'s live head.
+                let id = ctx.next_lsn + 1 + draft.new_dirops.len() as Lsn;
+                let op = self
+                    .dir_log
+                    .unlink(id, file, &dst_state.dir)
+                    .map_err(TimelineError::from)?;
+                draft.dir_new.insert(op.id);
+                draft.new_dirops.push(op);
+            }
         }
         draft.files.retain(|_, entry| entry.old != entry.new);
         if draft.files.is_empty() && draft.dir_old == draft.dir_new {

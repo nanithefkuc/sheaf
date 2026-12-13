@@ -855,6 +855,98 @@ fn view_apply_moves_sheets_and_paths_between_views() {
 }
 
 #[test]
+fn view_apply_propagates_unlinks_and_preserves_files_created_on_dst() {
+    let mut world = World::new();
+    world.capture("keep.rs", b"v1\n");
+    world.capture("src/int/uint.rs", b"pub struct Uint;\n");
+    let uint_file = world.file_of("src/int/uint.rs");
+    let keep_file = world.file_of("keep.rs");
+
+    let spawn_lsn = world.next_lsn;
+    world.tl.apply_view_spawn(1, 0, spawn_lsn).unwrap();
+
+    // A file created on `main` (view 0) AFTER view 1 was spawned must NOT be
+    // deleted when view 1 is applied back to `main`.
+    world.capture("main_only.rs", b"created after spawn\n");
+    let main_only_file = world.file_of("main_only.rs");
+
+    // Inside view 1: modify `keep.rs` and unlink `src/int/uint.rs`.
+    let edit_keep = world
+        .tl
+        .plan_capture(1, &p("keep.rs"), b"v2\n", false, 0o644, 1, None, None, &world.ctx())
+        .unwrap();
+    world.commit(edit_keep);
+    let unlink_uint = world
+        .tl
+        .plan_unlink(1, &p("src/int/uint.rs"), &world.ctx())
+        .unwrap();
+    let unlink_op_id = unlink_uint.dirops[0].id;
+    world.commit(unlink_uint);
+
+    // Filtered apply explicitly naming the unlinked path includes the unlink.
+    let filtered = world
+        .tl
+        .plan_apply(1, 0, &[p("src/int/uint.rs")], &world.ctx())
+        .expect("filtered apply of unlink");
+    assert_eq!(filtered.plan.dir.on, vec![unlink_op_id]);
+    assert_eq!(filtered.plan.writes.len(), 1);
+    assert_eq!(filtered.plan.writes[0].path, p("src/int/uint.rs"));
+    assert!(filtered.plan.writes[0].expect.is_some());
+    assert!(filtered.plan.writes[0].write.is_none());
+
+    // Unfiltered apply includes both the modification and the unlink, while
+    // leaving `main_only.rs` untouched.
+    let full = world
+        .tl
+        .plan_apply(1, 0, &[], &world.ctx())
+        .expect("unfiltered apply");
+    assert_eq!(full.plan.dir.on, vec![unlink_op_id]);
+    assert!(
+        full.plan
+            .writes
+            .iter()
+            .any(|w| w.path == p("src/int/uint.rs") && w.write.is_none()),
+        "unfiltered apply must include deletion write: {:?}",
+        full.plan.writes
+    );
+    assert!(
+        full.plan
+            .writes
+            .iter()
+            .any(|w| w.path == p("keep.rs") && w.write.is_some()),
+        "unfiltered apply must include modified write: {:?}",
+        full.plan.writes
+    );
+    assert!(
+        !full.plan.writes.iter().any(|w| w.path == p("main_only.rs")),
+        "main_only.rs must not be touched: {:?}",
+        full.plan.writes
+    );
+    world.commit(full);
+
+    let main_paths = world.tl.path_state(0).unwrap();
+    assert_eq!(main_paths.path_of(uint_file), None);
+    assert_eq!(main_paths.path_of(keep_file), Some(&p("keep.rs")));
+    assert_eq!(main_paths.path_of(main_only_file), Some(&p("main_only.rs")));
+    assert_eq!(
+        world
+            .tl
+            .project(0, keep_file, &world.blobs)
+            .unwrap()
+            .unwrap()
+            .bytes,
+        b"v2\n"
+    );
+
+    // Re-applying is a no-op.
+    let again = world
+        .tl
+        .plan_apply(1, 0, &[], &world.ctx())
+        .expect("idempotent apply");
+    assert!(again.is_empty());
+}
+
+#[test]
 fn tracked_directories_are_planned_after_file_writes() {
     let mut world = World::new();
     // Two tracked empty directories: `empty` and `empty/nested`.

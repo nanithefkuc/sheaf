@@ -614,8 +614,11 @@ impl Runtime {
             ),
             None => None,
         };
-        let paths = timeline
-            .path_state(0)
+        let from_paths = timeline
+            .path_state_at(0, from)
+            .map_err(|err| internal(format!("path state unavailable: {err}")))?;
+        let to_paths = timeline
+            .path_state_at(0, to)
             .map_err(|err| internal(format!("path state unavailable: {err}")))?;
         let mut files = Vec::new();
         let mut text_budget: i64 = MAX_DIFF_TEXT_BYTES as i64;
@@ -626,21 +629,30 @@ impl Runtime {
                 truncated = true;
                 break;
             }
-            let before = self.project_at(file, from)?;
-            let after = self.project_at(file, to)?;
+            let from_path = from_paths.path_of(file);
+            let to_path = to_paths.path_of(file);
+            let before = if from_path.is_none() {
+                None
+            } else {
+                self.project_at(file, from)?
+            };
+            let after = if to_path.is_none() {
+                None
+            } else {
+                self.project_at(file, to)?
+            };
             if before.is_none() && after.is_none() {
                 continue;
             }
-            let path_str = paths.path_of(file).map(|path| path.as_str());
+            let display = to_path.or(from_path);
+            let path_str = display.map(|path| path.as_str());
             if let Some(filter) = &filter {
-                let under = paths
-                    .path_of(file)
-                    .is_some_and(|path| path.starts_with(filter));
+                let under = display.is_some_and(|path| path.starts_with(filter));
                 if !under {
                     continue;
                 }
             }
-            let changed = before != after;
+            let changed = before != after || from_path != to_path;
             let unified = if changed {
                 let display_path = path_str.unwrap_or("<unlinked>");
                 views::unified_diff(display_path, before.as_ref(), after.as_ref(), &mut diff_budget)
