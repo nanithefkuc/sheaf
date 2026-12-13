@@ -363,6 +363,17 @@ impl Store {
         &self.timeline
     }
 
+    /// Evicts cold in-memory `FugueTree`s in LRU order so at most
+    /// `max_resident` remain cached. Returns the number of evicted trees.
+    pub fn evict_cold_trees(&mut self, max_resident: usize) -> usize {
+        self.timeline.evict_cold_trees(max_resident)
+    }
+
+    /// Number of files that currently have a resident `FugueTree` in memory.
+    pub fn resident_tree_count(&self) -> usize {
+        self.timeline.resident_tree_count()
+    }
+
     pub fn blobs(&self) -> &BlobStore {
         &self.blobs
     }
@@ -1310,6 +1321,17 @@ impl ReadOnlyStore {
 
     pub fn timeline(&self) -> &Timeline {
         &self.timeline
+    }
+
+    /// Evicts cold in-memory `FugueTree`s in LRU order so at most
+    /// `max_resident` remain cached. Returns the number of evicted trees.
+    pub fn evict_cold_trees(&mut self, max_resident: usize) -> usize {
+        self.timeline.evict_cold_trees(max_resident)
+    }
+
+    /// Number of files that currently have a resident `FugueTree` in memory.
+    pub fn resident_tree_count(&self) -> usize {
+        self.timeline.resident_tree_count()
     }
     pub fn blobs(&self) -> &BlobStore {
         &self.blobs

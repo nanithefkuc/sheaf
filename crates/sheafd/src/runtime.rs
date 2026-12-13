@@ -71,6 +71,24 @@ const FUSE_IDLE: Duration = Duration::from_millis(5);
 /// How long `down` waits for a synchronous unmount completion before
 /// reporting it honestly as pending and letting the loop finish it.
 const UNMOUNT_GRACE: Duration = Duration::from_secs(2);
+/// Cadence for evicting cold `FugueTree`s and returning freed glibc heap pages
+/// to the OS.
+const MEM_TRIM_INTERVAL: Duration = Duration::from_secs(30);
+/// Maximum number of hot `FugueTree`s retained in RAM between maintenance
+/// ticks; cold files re-hydrate from `(FileDag, BlobStore)` on demand.
+const MAX_RESIDENT_TREES: usize = 64;
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn trim_allocator() {
+    // SAFETY: `malloc_trim(0)` is a thread-safe glibc hint that returns free
+    // top-of-heap / arena pages to the OS via `madvise(MADV_DONTNEED)`.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn trim_allocator() {}
 
 /// [`Fs`] wrapper that routes `.sheaf/` store I/O (WAL, blobs, highwater,
 /// derived caches, generation switches) through the retained pre-mount backing
@@ -272,6 +290,7 @@ pub struct Runtime {
     /// §4.7 editor-reported unsaved dirty buffers (hazard check on mutations).
     pub(crate) dirty_buffers: crate::editor::DirtyBufferRegistry,
     last_git_poll: Instant,
+    last_mem_trim: Instant,
     server: ControlServer,
     lock: WriterLock,
     shutdown: Arc<AtomicBool>,
@@ -429,6 +448,7 @@ impl Runtime {
             git,
             dirty_buffers: crate::editor::DirtyBufferRegistry::default(),
             last_git_poll: Instant::now(),
+            last_mem_trim: Instant::now(),
             server,
             lock,
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -535,6 +555,16 @@ impl Runtime {
             }
             // §4.4: flush due OpGroup windows at the idle deadline.
             self.flush_opgroups(false);
+            // Periodic memory maintenance: evict cold FugueTrees and return
+            // freed glibc heap pages to the OS.
+            if self.last_mem_trim.elapsed() >= MEM_TRIM_INTERVAL {
+                self.last_mem_trim = Instant::now();
+                let evicted = self.store.evict_cold_trees(MAX_RESIDENT_TREES);
+                trim_allocator();
+                if evicted > 0 {
+                    tracing::debug!(evicted, "evicted cold fugue trees and trimmed heap");
+                }
+            }
             // 3. Complete a pending unmount (down/shutdown async path).
             self.check_unmount_complete();
         }

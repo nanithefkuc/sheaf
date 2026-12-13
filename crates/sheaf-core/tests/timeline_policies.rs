@@ -189,9 +189,7 @@ fn cascade_closure_turns_off_the_dependent_dir_ops() {
         } if *dirop == move_1
     )));
 
-    let cascade = PlanCtx::new(world.next_lsn)
-        .with_actor(1)
-        .with_policy(ConflictPolicy::Cascade);
+    let cascade = world.ctx().with_policy(ConflictPolicy::Cascade);
     let planned = world
         .tl
         .plan_undo(0, &Target::dirops([move_1]), &cascade)
@@ -565,9 +563,7 @@ fn cascade_turns_off_a_redo_whose_parent_is_off() {
     world.commit(second);
 
     // Drop the middle Move and its descendant.
-    let cascade = PlanCtx::new(world.next_lsn)
-        .with_actor(1)
-        .with_policy(ConflictPolicy::Cascade);
+    let cascade = world.ctx().with_policy(ConflictPolicy::Cascade);
     let undo = world
         .tl
         .plan_undo(0, &Target::dirops([move_1]), &cascade)
@@ -580,9 +576,10 @@ fn cascade_turns_off_a_redo_whose_parent_is_off() {
 
     // Redoing only the descendant would leave an ON child of an OFF parent;
     // Cascade turns it back off and reports the closure.
+    let cascade_redo = world.ctx().with_policy(ConflictPolicy::Cascade);
     let planned = world
         .tl
-        .plan_redo(0, &Target::dirops([move_2]), &cascade)
+        .plan_redo(0, &Target::dirops([move_2]), &cascade_redo)
         .expect("redo is neutralised");
     assert_eq!(
         planned.cascade,

@@ -44,14 +44,17 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, OnceLock};
 use std::ops::Deref;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use crate::blob::{BlobError, BlobHash, BlobSource, MemBlobs, hash_bytes};
 use crate::chapter::{ActorScope, Chapter, SessionKey};
 use crate::classify::{ClassifyRules, classify};
 use crate::compact::{CompactError, apply_compaction, identity_sequence, plan_compaction};
-use crate::content::{ResolveError, Resolved, resolve as resolve_content};
+use crate::content::{
+    ResolveError, Resolved, resolve as resolve_content, resolve_without_tree,
+};
 use crate::dag::{DagError, FileDag};
 use crate::detect::{DetectError, detect_text};
 use crate::diff::{ApplyError, apply as apply_ops, payload_for_capture};
@@ -297,14 +300,61 @@ fn clone_tree(tree: &FugueTree) -> FugueTree {
 #[derive(Debug)]
 struct FileState {
     dag: FileDag,
-    tree: FugueTree,
+    /// Lazily materialized Fugue tree. `None` for untouched `Whole`-only files
+    /// (e.g. initial import) or after cold LRU eviction; rebuilt
+    /// deterministically from `(dag, blobs)` on demand.
+    tree: Mutex<Option<FugueTree>>,
+    /// Monotonic access tick for LRU eviction of cold trees.
+    last_touch: AtomicU64,
+}
+
+impl FileState {
+    fn new(file: FileId, tick: u64) -> Self {
+        FileState {
+            dag: FileDag::new(file),
+            tree: Mutex::new(None),
+            last_touch: AtomicU64::new(tick),
+        }
+    }
+
+    fn with_existing_tree(dag: FileDag, tree: FugueTree, tick: u64) -> Self {
+        FileState {
+            dag,
+            tree: Mutex::new(Some(tree)),
+            last_touch: AtomicU64::new(tick),
+        }
+    }
+
+    fn has_conflict_sheet(&self) -> bool {
+        self.dag
+            .iter()
+            .any(|sheet| sheet.flags.contains(SheetFlags::CONFLICT))
+    }
+
+    /// Locks and lazily hydrates the file's `FugueTree` if cold/evicted.
+    fn lock_hydrated(
+        &self,
+        blobs: &dyn BlobSource,
+        tick: u64,
+    ) -> Result<MutexGuard<'_, Option<FugueTree>>, TimelineError> {
+        self.last_touch.store(tick, Ordering::Relaxed);
+        let mut guard = self.tree.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            let replay: Mask = self.dag.ids().collect();
+            let built = FugueTree::build(&self.dag, &replay, blobs)?;
+            *guard = Some(built);
+        }
+        Ok(guard)
+    }
 }
 
 impl Clone for FileState {
     fn clone(&self) -> Self {
+        let guard = self.tree.lock().unwrap_or_else(|e| e.into_inner());
         FileState {
             dag: self.dag.clone(),
-            tree: clone_tree(&self.tree),
+            tree: Mutex::new(guard.as_ref().map(clone_tree)),
+            last_touch: AtomicU64::new(self.last_touch.load(Ordering::Relaxed)),
         }
     }
 }
@@ -318,7 +368,7 @@ impl Clone for FileState {
 /// Build it by calling the `apply_*` methods in WAL order. Planning methods
 /// never mutate it; [`Timeline::commit_planned`] applies a [`Planned`]'s
 /// records and mask transitions exactly as replaying them would.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Timeline {
     dir_log: DirLog,
     files: BTreeMap<FileId, FileState>,
@@ -348,6 +398,31 @@ pub struct Timeline {
     /// destroyed their members, so the group is never silently aliased and
     /// its future operations refuse.
     expired_op_groups: BTreeMap<OpGroupId, u64>,
+    /// Monotonic counter used to stamp `FileState::last_touch` for LRU tree
+    /// eviction.
+    access_clock: AtomicU64,
+}
+
+impl Clone for Timeline {
+    fn clone(&self) -> Self {
+        Timeline {
+            dir_log: self.dir_log.clone(),
+            files: self.files.clone(),
+            views: self.views.clone(),
+            chapters: self.chapters.clone(),
+            actors: self.actors.clone(),
+            sessions: self.sessions.clone(),
+            last_file_id: self.last_file_id,
+            last_lsn: self.last_lsn,
+            sheet_file: self.sheet_file.clone(),
+            generations: self.generations.clone(),
+            branches: self.branches.clone(),
+            op_groups: self.op_groups.clone(),
+            op_group_index: self.op_group_index.clone(),
+            expired_op_groups: self.expired_op_groups.clone(),
+            access_clock: AtomicU64::new(self.access_clock.load(Ordering::Relaxed)),
+        }
+    }
 }
 
 impl Default for Timeline {
@@ -376,7 +451,12 @@ impl Timeline {
             op_groups: BTreeMap::new(),
             op_group_index: BTreeMap::new(),
             expired_op_groups: BTreeMap::new(),
+            access_clock: AtomicU64::new(0),
         }
+    }
+
+    fn next_tick(&self) -> u64 {
+        self.access_clock.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     // -- read access ------------------------------------------------------
@@ -555,9 +635,54 @@ impl Timeline {
         self.files.get(&file).map(|state| &state.dag)
     }
 
-    /// The hot replay tree of `file`, covering every one of its Sheets.
-    pub fn file_tree(&self, file: FileId) -> Option<&FugueTree> {
-        self.files.get(&file).map(|state| &state.tree)
+    /// Runs `f` with the file's hydrated [`FugueTree`], building it lazily from
+    /// `(dag, blobs)` if it was cold or evicted. Returns `Ok(None)` if `file`
+    /// is unknown.
+    pub fn with_file_tree<R>(
+        &self,
+        file: FileId,
+        blobs: &dyn BlobSource,
+        f: impl FnOnce(&FugueTree) -> R,
+    ) -> Result<Option<R>, TimelineError> {
+        let Some(state) = self.files.get(&file) else {
+            return Ok(None);
+        };
+        let guard = state.lock_hydrated(blobs, self.next_tick())?;
+        Ok(Some(f(guard.as_ref().expect("hydrated"))))
+    }
+
+    /// Number of files that currently have a resident `FugueTree` in memory.
+    pub fn resident_tree_count(&self) -> usize {
+        self.files
+            .values()
+            .filter(|state| state.tree.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+            .count()
+    }
+
+    /// Evicts cold `FugueTree`s in LRU order so at most `max_resident` remain
+    /// cached in memory. Files with conflict Sheets are never evicted so
+    /// [`Self::open_conflicts`] remains blob-free and O(conflicts).
+    /// Returns the number of evicted trees.
+    pub fn evict_cold_trees(&mut self, max_resident: usize) -> usize {
+        let mut evictable: Vec<(u64, FileId)> = Vec::new();
+        for (&file, state) in &mut self.files {
+            if state.tree.get_mut().unwrap_or_else(|e| e.into_inner()).is_some()
+                && !state.has_conflict_sheet()
+            {
+                evictable.push((state.last_touch.load(Ordering::Relaxed), file));
+            }
+        }
+        if evictable.len() <= max_resident {
+            return 0;
+        }
+        evictable.sort_unstable_by_key(|&(tick, _)| tick);
+        let to_evict = evictable.len() - max_resident;
+        for &(_, file) in &evictable[..to_evict] {
+            if let Some(state) = self.files.get_mut(&file) {
+                *state.tree.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+        to_evict
     }
 
     pub fn sheet_file(&self, sheet: SheetId) -> Option<FileId> {
@@ -640,16 +765,7 @@ impl Timeline {
         if mask.is_empty() {
             return Ok(None);
         }
-        let state = self
-            .files
-            .get(&file)
-            .ok_or(TimelineError::UnknownFile(file))?;
-        Ok(Some(resolve_content(
-            &state.dag,
-            &state.tree,
-            &mask,
-            blobs,
-        )?))
+        Ok(Some(self.resolve_mask(file, &mask, blobs)?))
     }
 
     pub fn chapters(&self) -> &[Chapter] {
@@ -677,21 +793,33 @@ impl Timeline {
         blobs: &dyn BlobSource,
     ) -> Result<(), TimelineError> {
         let file = sheet.file_id;
-        self.files.entry(file).or_insert_with(|| FileState {
-            dag: FileDag::new(file),
-            tree: FugueTree::new(file),
-        });
+        let eager_tree = sheet.flags.contains(SheetFlags::CONFLICT)
+            || matches!(sheet.payload, SheetPayload::TextOps(_));
+        let tick = self.next_tick();
+        self.files
+            .entry(file)
+            .or_insert_with(|| FileState::new(file, tick));
         let state = self.files.get_mut(&file).expect("inserted just above");
+        state.last_touch.store(tick, Ordering::Relaxed);
         state.dag.insert(sheet.clone())?;
-        if let Err(error) = state.tree.extend(&state.dag, sheet.id, blobs) {
-            // The tree refuses to guess placement when a dependency was not
-            // replayed. A full rebuild from the DAG is deterministic, so try
-            // that before surfacing the error.
-            let replay: Mask = state.dag.ids().collect();
-            match FugueTree::build(&state.dag, &replay, blobs) {
-                Ok(tree) => state.tree = tree,
-                Err(_) => return Err(error.into()),
+        let slot = state.tree.get_mut().unwrap_or_else(|e| e.into_inner());
+        if let Some(tree) = slot.as_mut() {
+            if let Err(error) = tree.extend(&state.dag, sheet.id, blobs) {
+                // The tree refuses to guess placement when a dependency was not
+                // replayed. A full rebuild from the DAG is deterministic, so try
+                // that before surfacing the error.
+                let replay: Mask = state.dag.ids().collect();
+                match FugueTree::build(&state.dag, &replay, blobs) {
+                    Ok(rebuilt) => *tree = rebuilt,
+                    Err(_) => return Err(error.into()),
+                }
             }
+        } else if eager_tree {
+            // Hydrate when a file transitions into TextOps CRDT editing or
+            // carries a conflict Sheet (untouched Whole-only files stay cold
+            // with zero FugueTree allocation).
+            let replay: Mask = state.dag.ids().collect();
+            *slot = Some(FugueTree::build(&state.dag, &replay, blobs)?);
         }
         self.last_lsn = self.last_lsn.max(sheet.id);
         self.sheet_file.insert(sheet.id, file);
@@ -984,7 +1112,8 @@ impl Timeline {
             .get(&file)
             .expect("the caller read this file's state moments ago");
         let old_dag = &state.dag;
-        let old_tree = &state.tree;
+        let old_tree_guard = state.lock_hydrated(blobs, self.next_tick())?;
+        let old_tree = old_tree_guard.as_ref().expect("hydrated");
         let all: Mask = dag.ids().collect();
         let tree = FugueTree::build(&dag, &all, blobs)?;
 
@@ -1075,7 +1204,10 @@ impl Timeline {
             );
         }
 
-        self.files.insert(file, FileState { dag, tree });
+        drop(old_tree_guard);
+        let tick = self.next_tick();
+        self.files
+            .insert(file, FileState::with_existing_tree(dag, tree, tick));
         self.sheet_file
             .retain(|id, mapped| *mapped != file || all.contains(*id));
         for (&view, view_state) in &mut self.views {
@@ -1217,7 +1349,11 @@ impl Timeline {
             // which lines its *visible* fragments occupy.
             let mut runs: BTreeMap<(SheetId, RunId), RunAcc> = BTreeMap::new();
             let mut line: u32 = 1;
-            for span in file_state.tree.spans() {
+            let tree_guard = file_state.tree.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(tree) = tree_guard.as_ref() else {
+                continue;
+            };
+            for span in tree.spans() {
                 let visible = span.visible(mask);
                 if conflicts.contains(&span.origin) {
                     let acc = runs.entry((span.origin, span.run)).or_default();
@@ -1952,7 +2088,8 @@ impl Timeline {
                                 &current,
                                 ops,
                                 id,
-                            ));
+                                ctx.blobs,
+                            )?);
                         }
                         hazards
                     }
@@ -2147,11 +2284,12 @@ impl Timeline {
         current: &Mask,
         ops: &[PosOp],
         sheet: SheetId,
-    ) -> Vec<Hazard> {
+        blobs: &dyn BlobSource,
+    ) -> Result<Vec<Hazard>, TimelineError> {
         // The prepare projection, byte by byte: its origin and whether the
         // byte is live under `current`.
         let mut doc: Vec<(u8, SheetId, bool)> = Vec::new();
-        if let Some(tree) = self.file_tree(file) {
+        self.with_file_tree(file, blobs, |tree| {
             for span in tree.spans() {
                 if span.visible(last_read) {
                     let live = span.visible(current);
@@ -2162,7 +2300,7 @@ impl Timeline {
                     );
                 }
             }
-        }
+        })?;
         // Per vanished Sheet: the line range of its bytes the ops touched.
         let mut violations: BTreeMap<SheetId, (u32, u32)> = BTreeMap::new();
         fn violate(
@@ -2234,7 +2372,7 @@ impl Timeline {
             })
             .collect();
         hazards.sort();
-        hazards
+        Ok(hazards)
     }
 
     fn plan_unlink_once(
@@ -2938,8 +3076,12 @@ impl Timeline {
         }))
     }
 
-    /// Resolve a non-empty mask against the file's hot tree.
-    fn resolve_mask(
+    /// Resolve a non-empty mask for `file`. When the file's `FugueTree` is
+    /// already hot in memory, projects from it directly without hitting blobs;
+    /// when cold, uses the zero-tree fast path for single-`Whole` and
+    /// non-`Text` masks and lazily hydrates the `FugueTree` only when CRDT
+    /// replay is needed.
+    pub fn resolve_mask(
         &self,
         file: FileId,
         mask: &Mask,
@@ -2949,7 +3091,23 @@ impl Timeline {
             .files
             .get(&file)
             .ok_or(TimelineError::UnknownFile(file))?;
-        Ok(resolve_content(&state.dag, &state.tree, mask, blobs)?)
+        {
+            let guard = state.tree.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(tree) = guard.as_ref() {
+                state.last_touch.store(self.next_tick(), Ordering::Relaxed);
+                return Ok(resolve_content(&state.dag, tree, mask, blobs)?);
+            }
+        }
+        if let Some(resolved) = resolve_without_tree(&state.dag, mask, blobs)? {
+            return Ok(resolved);
+        }
+        let guard = state.lock_hydrated(blobs, self.next_tick())?;
+        Ok(resolve_content(
+            &state.dag,
+            guard.as_ref().expect("hydrated"),
+            mask,
+            blobs,
+        )?)
     }
 }
 
@@ -3579,7 +3737,7 @@ impl Deref for DagRef<'_> {
 }
 
 enum TreeRef<'a> {
-    Existing(&'a FugueTree),
+    Guarded(MutexGuard<'a, Option<FugueTree>>),
     Built(Box<FugueTree>),
 }
 
@@ -3587,7 +3745,7 @@ impl Deref for TreeRef<'_> {
     type Target = FugueTree;
     fn deref(&self) -> &FugueTree {
         match self {
-            TreeRef::Existing(tree) => tree,
+            TreeRef::Guarded(guard) => guard.as_ref().expect("hydrated before wrapping"),
             TreeRef::Built(tree) => tree,
         }
     }
@@ -3670,16 +3828,20 @@ impl<'a> Build<'a> {
 
     fn tree(&self, file: FileId, mask: &Mask) -> Result<TreeRef<'_>, TimelineError> {
         if !self.mask_needs_new(file, mask) {
-            return self
+            let state = self
                 .tl
                 .files
                 .get(&file)
-                .map(|state| TreeRef::Existing(&state.tree))
-                .ok_or(TimelineError::UnknownFile(file));
+                .ok_or(TimelineError::UnknownFile(file))?;
+            let guard = state.lock_hydrated(self.blobs, self.tl.next_tick())?;
+            return Ok(TreeRef::Guarded(guard));
         }
         let dag = self.dag(file, mask)?;
         let mut tree = match self.tl.files.get(&file) {
-            Some(state) => clone_tree(&state.tree),
+            Some(state) => {
+                let guard = state.lock_hydrated(self.blobs, self.tl.next_tick())?;
+                clone_tree(guard.as_ref().expect("hydrated"))
+            }
             None => FugueTree::new(file),
         };
         let blobs = StagedBlobs {
@@ -3694,11 +3856,24 @@ impl<'a> Build<'a> {
 
     fn resolve(&self, file: FileId, mask: &Mask) -> Result<Resolved, TimelineError> {
         let dag = self.dag(file, mask)?;
-        let tree = self.tree(file, mask)?;
         let blobs = StagedBlobs {
             extra: &self.staged,
             base: self.blobs,
         };
+        let tree_is_hot = !self.mask_needs_new(file, mask)
+            && self.tl.files.get(&file).is_some_and(|state| {
+                state
+                    .tree
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some()
+            });
+        if !tree_is_hot {
+            if let Some(resolved) = resolve_without_tree(&dag, mask, &blobs)? {
+                return Ok(resolved);
+            }
+        }
+        let tree = self.tree(file, mask)?;
         Ok(resolve_content(&dag, &tree, mask, &blobs)?)
     }
 
@@ -3934,6 +4109,8 @@ impl<'a> Build<'a> {
             let lines = TreeLines::new(&tree, &target);
             let n_bytes = lines.project(&target, 0, lines.total);
             let ops = conflict_ops(&n_bytes, &lines, &target, &file_hazards);
+            drop(lines);
+            drop(tree);
             if ops.is_empty() {
                 continue;
             }
@@ -5019,5 +5196,70 @@ mod tests {
             ),
             Rewrite::Apply(aliased)
         );
+    }
+
+    #[test]
+    fn lazy_whole_files_build_no_tree_and_evict_cold_trees_rehydrates_on_demand() {
+        let mut blobs = MemBlobs::default();
+        let mut tl = Timeline::new();
+        let actor = tl.intern_actor("test");
+
+        // Capture 6 Whole-only text files: none should hydrate a FugueTree.
+        let mut next_lsn = 1u64;
+        for i in 0..6u32 {
+            let path = RelPath::new(format!("f{i}.txt")).unwrap();
+            let bytes = format!("hello file {i}\n").into_bytes();
+            let ctx = PlanCtx::new(next_lsn).with_blobs(&blobs);
+            let planned = tl
+                .plan_capture(0, &path, &bytes, false, 0o644, actor, None, None, &ctx)
+                .unwrap();
+            for (h, b) in &planned.blobs {
+                blobs.0.insert(*h, b.clone());
+            }
+            tl.commit_planned(planned, &blobs).unwrap();
+            next_lsn = tl.last_lsn() + 1;
+        }
+        assert_eq!(tl.resident_tree_count(), 0);
+
+        // Projecting Whole-only files uses the zero-tree fast path.
+        for file in tl.file_ids().collect::<Vec<_>>() {
+            let resolved = tl.project(0, file, &blobs).unwrap().unwrap();
+            assert!(resolved.bytes.starts_with(b"hello file "));
+        }
+        assert_eq!(tl.resident_tree_count(), 0);
+
+        // Editing 4 of them with TextOps hydrates their trees.
+        for i in 0..4u32 {
+            let path = RelPath::new(format!("f{i}.txt")).unwrap();
+            let bytes = format!("hello file {i}\nsecond line\n").into_bytes();
+            let ctx = PlanCtx::new(next_lsn).with_blobs(&blobs);
+            let planned = tl
+                .plan_capture(0, &path, &bytes, false, 0o644, actor, None, None, &ctx)
+                .unwrap();
+            for (h, b) in &planned.blobs {
+                blobs.0.insert(*h, b.clone());
+            }
+            tl.commit_planned(planned, &blobs).unwrap();
+            next_lsn = tl.last_lsn() + 1;
+        }
+        assert_eq!(tl.resident_tree_count(), 4);
+
+        // Evicting down to 2 drops the 2 oldest trees; re-projecting rehydrates
+        // them cleanly with identical output.
+        let evicted = tl.evict_cold_trees(2);
+        assert_eq!(evicted, 2);
+        assert_eq!(tl.resident_tree_count(), 2);
+
+        let ps = tl.path_state(0).unwrap();
+        for i in 0..4u32 {
+            let path = RelPath::new(format!("f{i}.txt")).unwrap();
+            let (fid, _) = ps.iter().find(|(_, e)| e.path == path).unwrap();
+            let resolved = tl.project(0, fid, &blobs).unwrap().unwrap();
+            assert_eq!(
+                resolved.bytes,
+                format!("hello file {i}\nsecond line\n").into_bytes()
+            );
+        }
+        assert_eq!(tl.resident_tree_count(), 4);
     }
 }
