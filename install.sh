@@ -1,24 +1,21 @@
 #!/usr/bin/env bash
 #
-# Sheaf v2 staging installer.
+# Sheaf v2 installer.
 #
 # Publishes the v2 binary set (sheaf, sheafd, sheaf-mcp) TOGETHER, atomically,
-# under a dedicated staging prefix. By default it NEVER touches the installed
-# v1. Replacing an installed v1 inside a shared bin directory is refused until
-# a safe whole-set migration exists (see --cutover-after-dogfood below).
+# under a dedicated prefix. By default it stages into `<repo>/target/sheaf-v2`;
+# pass `--install` to publish into a user install prefix (default:
+# `~/.local/share/sheaf-staged`).
 #
 # Publication is all-or-nothing for a dedicated prefix: the whole set is placed
 # in a versioned set directory (sets/<id>) and a SINGLE atomic symlink switch
 # (bin/current -> sets/<id>) makes it visible; every file and directory is
 # fsynced and EVERY copy/fsync/rename failure aborts non-zero -- there is no
-# best-effort fallback. Per-binary moves are never claimed atomic, and a
-# shared bin directory is never mutated in place.
-#
-# This script is a deliverable; it is not run by any worker.
+# best-effort fallback. A shared bin directory is never mutated in place.
 #
 #   ./install.sh                       # stage into target/sheaf-v2 (default)
 #   ./install.sh --prefix /path        # stage into a chosen dedicated prefix
-#   ./install.sh --cutover-after-dogfood [--install-dir DIR] [--restart-service]
+#   ./install.sh --install [--install-dir DIR] [--build] [--restart-service]
 #
 set -euo pipefail
 
@@ -29,7 +26,7 @@ PREFIX=""
 FROM_DIR=""
 PROFILE="release"
 DO_BUILD=0
-CUTOVER=0
+DO_INSTALL=0
 INSTALL_DIR=""
 RESTART_SERVICE=0
 SET_VERSION=""
@@ -41,23 +38,21 @@ usage() {
   cat <<'USAGE'
 Usage: install.sh [options]
 
-Publish the v2 binary set (sheaf, sheafd, sheaf-mcp) together and atomically
-under a dedicated prefix. Never overwrites the installed v1 by default.
+Publish the Sheaf v2 binary set (sheaf, sheafd, sheaf-mcp) together and
+atomically under a dedicated prefix.
 
 Options:
   --prefix DIR            Dedicated staging destination (default: <repo>/target/sheaf-v2).
   --from DIR              Directory holding pre-built v2 binaries
                           (default: scan <repo>/target/<profile>, then target/debug).
   --profile NAME          Build profile to scan: release|debug (default: release).
-  --build                 Run `cargo build --release` first (opt-in; compiles).
-  --cutover-after-dogfood Acknowledge the TWO-WEEK dogfood gate (design §9 Phase 1.5)
-                          and publish the set to --install-dir. Refuses to mutate an
-                          existing shared bin directory: a safe whole-set migration is
-                          not implemented and per-binary moves are not atomic.
-  --install-dir DIR       Cutover destination prefix (default: ~/.local/share/sheaf-staged,
+  --build                 Run `cargo build --release` first.
+  --install               Publish the binary set to --install-dir (refuses to mutate
+                          an existing shared bin directory in place).
+  --install-dir DIR       Install destination prefix (default: ~/.local/share/sheaf-staged,
                           matching deploy/sheafd.service SHEAF_PREFIX). Must be dedicated/empty.
-  --restart-service       With --cutover-after-dogfood: `systemctl --user restart sheafd.service`.
-                          A failed restart is fatal (cutover is not reported complete).
+  --restart-service       With --install: run `systemctl --user restart sheafd.service`.
+                          A failed restart is fatal (install is not reported complete).
   -h, --help              This message.
 
 The set is published as sets/<id>/ plus a single bin/current symlink switch;
@@ -78,7 +73,7 @@ while [ "$#" -gt 0 ]; do
     --from)                   FROM_DIR="${2:-}"; [ -n "$FROM_DIR" ] || die "--from needs a value"; shift 2 ;;
     --profile)                PROFILE="${2:-}"; [ -n "$PROFILE" ] || die "--profile needs a value"; shift 2 ;;
     --build)                  DO_BUILD=1; shift ;;
-    --cutover-after-dogfood)  CUTOVER=1; shift ;;
+    --install)                DO_INSTALL=1; shift ;;
     --install-dir)            INSTALL_DIR="${2:-}"; [ -n "$INSTALL_DIR" ] || die "--install-dir needs a value"; shift 2 ;;
     --restart-service)        RESTART_SERVICE=1; shift ;;
     -h|--help)                usage; exit 0 ;;
@@ -87,8 +82,8 @@ while [ "$#" -gt 0 ]; do
 done
 
 [ "$PROFILE" = "release" ] || [ "$PROFILE" = "debug" ] || die "--profile must be release or debug"
-if [ "$RESTART_SERVICE" = 1 ] && [ "$CUTOVER" != 1 ]; then
-  die "--restart-service is only valid together with --cutover-after-dogfood"
+if [ "$RESTART_SERVICE" = 1 ] && [ "$DO_INSTALL" != 1 ]; then
+  die "--restart-service is only valid together with --install"
 fi
 
 # ---- optional build (opt-in; compiles) ------------------------------------
@@ -275,12 +270,12 @@ publish_set_atomic() {
 }
 
 # refuse to mutate an existing shared/foreign bin directory in place
-assert_cutover_target_safe() {
+assert_install_target_safe() {
   local d="$1"
   [ ! -e "$d" ] && return 0
   if [ -d "$d/sets" ] || [ -L "$d/bin/current" ] || [ -L "$d/current" ]; then return 0; fi
   if [ -n "$(ls -A "$d" 2>/dev/null)" ]; then
-    die "refusing cutover into existing directory '$d': a safe atomic whole-set migration is not implemented, and per-binary replacement in a shared bin directory is NOT all-or-nothing. Use a dedicated prefix (--prefix / --install-dir), or implement the safe migration first."
+    die "refusing install into existing non-empty directory '$d': per-binary replacement in a shared bin directory is not atomic. Use a dedicated prefix (--prefix / --install-dir)."
   fi
 }
 
@@ -304,29 +299,25 @@ normalize_path() {
 }
 
 # ---- mode selection --------------------------------------------------------
-if [ "$CUTOVER" = 1 ]; then
-  log "CUTOVER: --cutover-after-dogfood acknowledged (TWO-WEEK dogfood gate, design §9 Phase 1.5)."
+if [ "$DO_INSTALL" = 1 ]; then
   [ -n "$SRC_DIR" ] || die "no v2 binaries found; build them first (--build or --from)"
   verify_source_set "$SRC_DIR"
   check_versions "$SRC_DIR"
   target_dir="$(normalize_path "${INSTALL_DIR:-$HOME/.local/share/sheaf-staged}")"
   case "$target_dir" in
-    /|/usr|/usr/*|/bin|/sbin|/etc) die "refusing cutover into system dir $target_dir" ;;
+    /|/usr|/usr/*|/bin|/sbin|/etc) die "refusing install into system dir $target_dir" ;;
   esac
-  assert_cutover_target_safe "$target_dir"
+  assert_install_target_safe "$target_dir"
   setid="$(make_setid)"
   publish_set_atomic "$SRC_DIR" "$target_dir" "$setid"
   if [ "$RESTART_SERVICE" = 1 ]; then
     command -v systemctl >/dev/null 2>&1 || die "--restart-service requested but systemctl is not available"
     log "restarting sheafd.service (systemctl --user)..."
-    systemctl --user restart sheafd.service || die "systemctl --user restart sheafd.service failed; cutover is NOT complete"
+    systemctl --user restart sheafd.service || die "systemctl --user restart sheafd.service failed; install is NOT complete"
     log "sheafd.service restarted."
-  else
-    log "service NOT restarted (no --restart-service; none is done implicitly)."
   fi
-  log "cutover published the v2 set to $target_dir."
-  log "NOTE: replacing an installed v1 inside a shared PATH bin directory still requires"
-  log "  a safe whole-set migration (not implemented); the installed v1 is untouched."
+  log "installed Sheaf v2 to $target_dir/bin/current."
+  log "Add $target_dir/bin/current to your PATH to use sheaf, sheafd, and sheaf-mcp."
 else
   if [ -z "$PREFIX" ]; then PREFIX="$REPO_ROOT/target/sheaf-v2"; fi
   PREFIX="$(normalize_path "$PREFIX")"
@@ -337,14 +328,13 @@ else
   verify_source_set "$SRC_DIR"
   check_versions "$SRC_DIR"
   setid="$(make_setid)"
-  log "staging v2 set from $SRC_DIR into $PREFIX (installed v1 untouched)..."
+  log "staging v2 set from $SRC_DIR into $PREFIX..."
   publish_set_atomic "$SRC_DIR" "$PREFIX" "$setid"
   log "staged. Run the staged v2 binaries, e.g.:"
   log "  $PREFIX/bin/current/sheaf   --root <repo> init"
   log "  $PREFIX/bin/current/sheafd  run --root <repo> --backend watcher"
   log "  $PREFIX/bin/current/sheaf   --root <repo> status --json"
-  log "Or point the tooling at it: --prefix $PREFIX (resolves bin/current/<name>)."
-  log "The watcher backend needs no CAP_SYS_ADMIN. FUSE/Tier F is opt-in."
+  log "The watcher backend needs no CAP_SYS_ADMIN. FUSE (Tier F) is opt-in."
 fi
 
 log "done."

@@ -55,7 +55,7 @@ pub enum Command {
         #[arg(long)]
         follow: bool,
 
-        /// Filter entries by Git branch recorded on commit frames (§5.4).
+        /// Filter entries by Git branch recorded on commit frames.
         #[arg(long = "git-branch", value_name = "BRANCH")]
         git_branch: Option<String>,
     },
@@ -217,7 +217,7 @@ pub enum Command {
         repair: bool,
     },
 
-    /// Compact (squash) historical Sheets in a range (§3.8.1).
+    /// Compact (squash) historical Sheets in a range.
     Compact {
         /// Timeline range `<from>..<to>`.
         #[arg(value_name = "RANGE")]
@@ -244,7 +244,7 @@ pub enum Command {
         dry_run: bool,
     },
 
-    /// Retention and garbage collection (§3.8.3, §3.8.4).
+    /// Retention and garbage collection.
     Gc {
         /// Report what retention would expire and which pins block it, without mutating.
         #[arg(long = "dry-run")]
@@ -255,13 +255,13 @@ pub enum Command {
         horizon_days: Option<u64>,
     },
 
-    /// Manage named branch snapshots (§5.1).
+    /// Manage named branch snapshots.
     Branch {
         #[command(subcommand)]
         command: BranchCommand,
     },
 
-    /// Time-travel full-text search across live, undone, overwritten, and View states (§5.3).
+    /// Time-travel full-text search across live, undone, overwritten, and View states.
     Grep {
         /// Regular expression (or literal with `-F`/`--fixed-strings`).
         pattern: String,
@@ -311,13 +311,13 @@ pub enum Command {
         limit: Option<usize>,
     },
 
-    /// Manage isolated overlay Views (§5.2).
+    /// Manage isolated overlay Views.
     View {
         #[command(subcommand)]
         command: ViewCommand,
     },
 
-    /// Run the configured `[verify]` hook (live advisory or `--scratch` frozen View, §3.6.3).
+    /// Run the configured `[verify]` hook (live advisory or `--scratch` frozen View).
     Verify {
         /// Override `[verify].command` for this run.
         #[arg(long, value_name = "CMD")]
@@ -336,7 +336,7 @@ pub enum Command {
         view: Option<String>,
     },
 
-    /// Record a Sheaf commit frame and invoke `git commit` (§5.4).
+    /// Record a Sheaf commit frame and invoke `git commit`.
     Commit {
         /// Optional timeline range `<from>..<to>` (defaults to last commit frame..@).
         #[arg(value_name = "RANGE")]
@@ -351,7 +351,7 @@ pub enum Command {
         git_args: Vec<String>,
     },
 
-    /// Redact recorded bytes across all generations, blobs, ring, and optionally live files (§8.3).
+    /// Redact recorded bytes across all generations, blobs, ring, and optionally live files.
     Purge {
         /// Pattern (literal by default, or regex with `--regex`) to redact.
         pattern: Option<String>,
@@ -401,10 +401,10 @@ pub enum Command {
 
 #[derive(Subcommand)]
 pub enum DaemonCommand {
-    /// Spawn the staged sibling sheafd (watcher backend) and wait until it
+    /// Spawn the sibling sheafd (watcher backend) and wait until it
     /// answers the v2 control protocol.
     Start {
-        /// Path to the sheafd binary; defaults to the sheafd staged next to
+        /// Path to the sheafd binary; defaults to the sheafd next to
         /// this sheaf binary.
         #[arg(long, value_name = "PATH")]
         sheafd: Option<PathBuf>,
@@ -491,7 +491,7 @@ pub enum ViewCommand {
         command: Vec<String>,
     },
 
-    /// Apply a View's changes back into the main workspace (§5.2).
+    /// Apply a View's changes back into the main workspace.
     Apply {
         /// View name.
         name: String,

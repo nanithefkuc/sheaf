@@ -441,17 +441,17 @@ def test_protected_prefixes_refused_after_normalization(tmp_path: Path) -> None:
         assert expected in res.stderr, res.stderr
         assert "published set" not in res.stdout
 
-    # same refusal for the cutover install dir
+    # same refusal for the install dir
     res = run_install(
-        ["--cutover-after-dogfood", "--install-dir", str(alias), "--from", src],
+        ["--install", "--install-dir", str(alias), "--from", src],
     )
     assert res.returncode != 0
-    assert "refusing cutover into system dir" in res.stderr
+    assert "refusing install into system dir" in res.stderr
 
 
 # ---- 6. service restart is explicit, and failure is fatal ----------------------
 
-def test_restart_service_without_cutover_is_refused(tmp_path: Path) -> None:
+def test_restart_service_without_install_is_refused(tmp_path: Path) -> None:
     src = make_set(tmp_path / "src", "0.9.0")
     res = run_install(["--from", src, "--restart-service"])
     assert res.returncode != 0
@@ -465,17 +465,17 @@ def test_restart_failure_is_fatal_not_complete(tmp_path: Path) -> None:
         shim_dir / "systemctl",
         '#!/bin/sh\necho "systemctl: simulated failure (test fixture)" >&2\nexit 1\n',
     )
-    target = tmp_path / "cutover-target"
+    target = tmp_path / "install-target"
     src = make_set(tmp_path / "src", "0.9.0")
 
     res = run_install(
-        ["--cutover-after-dogfood", "--install-dir", str(target), "--from", src, "--restart-service"],
+        ["--install", "--install-dir", str(target), "--from", src, "--restart-service"],
         path_dirs=[shim_dir],
     )
     assert res.returncode != 0
     combined = res.stdout + res.stderr
     assert "NOT complete" in combined
-    assert "cutover published" not in res.stdout
+    assert "installed Sheaf v2" not in res.stdout
     assert "sheafd.service restarted." not in res.stdout
 
 
