@@ -631,3 +631,140 @@ fn fuse_view_apply_and_undo_redo_commit_cleanly_without_orphans() {
     let exit = daemon.0.wait().expect("daemon exits");
     assert!(exit.success(), "clean shutdown: {exit}");
 }
+
+#[test]
+fn fuse_view_diff_and_apply_propagate_file_deletions() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().to_path_buf();
+    std::fs::create_dir_all(root.join("src/int")).unwrap();
+    std::fs::write(root.join("src/int/nat.rs"), "pub struct Nat(u64);\n").unwrap();
+    std::fs::write(root.join("src/int/uint.rs"), "pub struct Uint(u64);\n").unwrap();
+    init_store(&root);
+    let mut daemon = spawn_daemon(&root, "watcher", None);
+    wait_daemon(&root);
+
+    let up = call_ok(&root, "up", json!({"force": false}));
+    assert_eq!(up["mounted"], json!(true), "up: {up}");
+    wait_mounted(&root);
+
+    call_ok(&root, "chapter", json!({"label": "before-view-delete"}));
+    let spawned = call_ok(
+        &root,
+        "view",
+        json!({
+            "action": "spawn",
+            "name": "uow-02b-zlimb",
+            "no_git_worktree": true
+        }),
+    );
+    let view_root = std::path::PathBuf::from(
+        spawned["view"]["root"].as_str().expect("view root path"),
+    );
+
+    // Inside the View: modify nat.rs and delete uint.rs.
+    std::fs::write(view_root.join("src/int/nat.rs"), "pub struct Nat(u128);\n").unwrap();
+    std::fs::remove_file(view_root.join("src/int/uint.rs")).unwrap();
+
+    // 1. view diff must report `after: null` and a deletion unified diff for uint.rs.
+    let diff = call_ok(&root, "view", json!({"action": "diff", "name": "uow-02b-zlimb"}));
+    let files = diff["files"].as_array().expect("diff files array");
+    let uint_entry = files
+        .iter()
+        .find(|f| f["path"] == json!("src/int/uint.rs"))
+        .unwrap_or_else(|| panic!("uint.rs missing from view diff: {diff}"));
+    assert_eq!(uint_entry["changed"], json!(true), "uint diff: {uint_entry}");
+    assert!(
+        !uint_entry["before"].is_null(),
+        "uint before must be present: {uint_entry}"
+    );
+    assert!(
+        uint_entry["after"].is_null(),
+        "uint after must be null for deleted file: {uint_entry}"
+    );
+    let unified = uint_entry["unified_diff"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected deletion unified_diff: {uint_entry}"));
+    assert!(
+        unified.contains("+++ /dev/null") && unified.contains("-pub struct Uint(u64);"),
+        "unexpected deletion diff: {unified}"
+    );
+
+    // 2. Both filtered and unfiltered `view apply --dry-run` must include the unlink.
+    for params in [
+        json!({
+            "action": "apply",
+            "name": "uow-02b-zlimb",
+            "dry_run": true,
+            "paths": ["src/int/nat.rs", "src/int/uint.rs"]
+        }),
+        json!({
+            "action": "apply",
+            "name": "uow-02b-zlimb",
+            "dry_run": true
+        }),
+    ] {
+        let preview = call_ok(&root, "view", params);
+        assert!(
+            !preview["dir_ops"]["on"]
+                .as_array()
+                .map(|a| a.is_empty())
+                .unwrap_or(true),
+            "preview must turn ON unlink dirop: {preview}"
+        );
+        let writes = preview["writes"].as_array().expect("preview writes");
+        assert!(
+            writes
+                .iter()
+                .any(|w| w["path"] == json!("src/int/uint.rs") && w["action"] == json!("delete")),
+            "preview must include delete write for uint.rs: {preview}"
+        );
+    }
+
+    // 3. Real `view apply` removes src/int/uint.rs and updates src/int/nat.rs on main.
+    let applied = call_ok(
+        &root,
+        "view",
+        json!({
+            "action": "apply",
+            "name": "uow-02b-zlimb",
+            "dry_run": false,
+            "paths": ["src/int/nat.rs", "src/int/uint.rs"]
+        }),
+    );
+    assert_eq!(applied["drift"], json!([]), "apply drift: {applied}");
+    assert!(
+        !root.join("src/int/uint.rs").exists(),
+        "src/int/uint.rs must be removed from main"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("src/int/nat.rs")).unwrap(),
+        "pub struct Nat(u128);\n"
+    );
+
+    // 4. `diff` across the deletion on main also reports `after: null` for uint.rs.
+    let main_diff = call_ok(
+        &root,
+        "diff",
+        json!({"from": "chapter:before-view-delete", "to": "@", "path": "src/int/uint.rs"}),
+    );
+    let main_files = main_diff["files"].as_array().expect("main diff files");
+    assert_eq!(main_files.len(), 1, "main diff for deleted path: {main_diff}");
+    assert_eq!(main_files[0]["changed"], json!(true));
+    assert!(!main_files[0]["before"].is_null());
+    assert!(main_files[0]["after"].is_null());
+
+    let doctor = call_ok(&root, "doctor", json!({}));
+    assert_eq!(doctor["clean"], json!(true), "doctor: {doctor}");
+
+    call_ok(
+        &root,
+        "view",
+        json!({"action": "drop", "name": "uow-02b-zlimb"}),
+    );
+    let down = call_ok(&root, "down", json!({"lazy": false}));
+    assert_eq!(down["unmounted"], json!(true), "down: {down}");
+    wait_watcher_restored(&root);
+    shutdown_daemon(&root);
+    let exit = daemon.0.wait().expect("daemon exits");
+    assert!(exit.success(), "clean shutdown: {exit}");
+}

@@ -454,12 +454,12 @@ pub fn diff_view(
         let (Some(dag), Some(tree)) = (timeline.file_dag(file), timeline.file_tree(file)) else {
             continue;
         };
-        let before = if m_mask.is_empty() {
+        let before = if m_path.is_none() || m_mask.is_empty() {
             None
         } else {
             resolve(dag, tree, &m_mask, store.blobs()).ok()
         };
-        let after = if v_mask.is_empty() {
+        let after = if v_path.is_none() || v_mask.is_empty() {
             None
         } else {
             resolve(dag, tree, &v_mask, store.blobs()).ok()
