@@ -1496,41 +1496,22 @@ impl FuseVfs {
         st.backing.unlink(&path, is_dir)?;
         let key = (s.st_dev as u64, s.st_ino);
         if let Some(&nodeid) = st.by_key.get(&key) {
-            st.evict_fast_inode(nodeid);
-            if is_dir {
-                st.evict_dir_fd(nodeid);
-            }
             let is_primary = st
                 .rec_of(nodeid)
                 .map(|r| r.primary_path.as_deref() == Some(path.as_path()))
                 .unwrap_or(false);
             let is_daemon = st.is_daemon_task(pid);
-            if is_primary {
-                if !is_daemon {
-                    let attribution = st.attribute(pid);
-                    let event = CaptureEvent::Remove {
-                        path: path.clone(),
-                        meta: meta_of(&attribution, Provenance::Unknown),
-                    };
-                    if let Err(e) = st.emit_structural(&event) {
-                        warn!(errno = e.raw_os_error(), "unlink capture failed; retained for retry");
-                    }
+            if is_primary && !is_daemon {
+                let attribution = st.attribute(pid);
+                let event = CaptureEvent::Remove {
+                    path: path.clone(),
+                    meta: meta_of(&attribution, Provenance::Unknown),
+                };
+                if let Err(e) = st.emit_structural(&event) {
+                    warn!(errno = e.raw_os_error(), "unlink capture failed; retained for retry");
                 }
-                if let Some(rec) = st.inodes.get_mut(&nodeid) {
-                    rec.primary_path = None;
-                    rec.unlinked = true;
-                    rec.dirty = false;
-                }
-                if st.by_key.get(&key) == Some(&nodeid) {
-                    st.by_key.remove(&key);
-                }
-                st.pending.remove(&nodeid);
-                // The inode may stay alive through open handles (pathless);
-                // the record persists for them.
-            } else if let Some(rec) = st.inodes.get_mut(&nodeid) {
-                // Hard-link extra name: the inode stays reachable elsewhere.
-                rec.extra_paths.retain(|p| *p != path);
             }
+            remove_path_from_inode(&mut st, nodeid, Some(key), &path);
         }
         let deliver = !st.is_daemon_task(pid);
         drop(st);
@@ -1592,7 +1573,9 @@ impl FuseVfs {
             if let Some(r) = st.inodes.get_mut(&ino) {
                 if r.primary_path.is_none() {
                     r.primary_path = Some(dst_path.clone());
-                } else if !r.extra_paths.iter().any(|p| *p == dst_path) {
+                } else if r.primary_path.as_deref() != Some(dst_path.as_path())
+                    && !r.extra_paths.iter().any(|p| *p == dst_path)
+                {
                     r.extra_paths.push(dst_path.clone());
                 }
             }
@@ -1758,28 +1741,22 @@ impl FuseVfs {
             .unwrap_or(false);
 
         // 1. Old dst inode: its path was taken over (or it was removed).
+        //    If other hard links survive in `extra_paths`, promote one to
+        //    `primary_path` instead of marking the inode unlinked.
         if let Some(old_n) = dst_old_nodeid {
             if Some(old_n) != src_nodeid {
-                st.evict_fast_inode(old_n);
-                st.evict_dir_fd(old_n);
-                if let Some(rec) = st.inodes.get_mut(&old_n) {
-                    rec.primary_path = None;
-                    rec.extra_paths.retain(|p| *p != dst_path);
-                    rec.unlinked = true;
-                    rec.dirty = false;
-                }
-                if let Some(k) = dst_key {
-                    if st.by_key.get(&k) == Some(&old_n) {
-                        st.by_key.remove(&k);
-                    }
-                }
-                st.pending.remove(&old_n);
+                remove_path_from_inode(&mut st, old_n, dst_key, &dst_path);
             }
         }
 
         // 2. Source inode moves to dst_path (or is registered when the
         //    source was never observed — a bypass temp or unseen file).
+        //    When a directory moves, rewrite every cached descendant path
+        //    under `src_path/` to `dst_path/` and evict their fast caches.
         let moved_nodeid = move_inode_to_path(&mut st, src_nodeid, &src_path, &dst_path, &dst_new_stat);
+        if dst_new_kind == NodeKind::Directory {
+            rewrite_subtree_paths(&mut st, &src_path, &dst_path);
+        }
 
         if is_daemon {
             // §4.7: daemon materialisation renames (e.g. RENAME_NOREPLACE from
@@ -2025,6 +2002,15 @@ dst_path.clone(),
                     move_inode_to_path(&mut st, src_nodeid, &src_path, &dst_path, &dst_after_stat);
                 let src_n =
                     move_inode_to_path(&mut st, dst_nodeid, &dst_path, &src_path, &src_after_stat);
+                match (
+                    dst_after_kind == NodeKind::Directory,
+                    src_after_kind == NodeKind::Directory,
+                ) {
+                    (true, true) => rewrite_subtree_paths_exchange(&mut st, &src_path, &dst_path),
+                    (true, false) => rewrite_subtree_paths(&mut st, &src_path, &dst_path),
+                    (false, true) => rewrite_subtree_paths(&mut st, &dst_path, &src_path),
+                    (false, false) => {}
+                }
                 (dst_n, src_n)
             };
 
@@ -2353,6 +2339,123 @@ fn pread_exact_or_eof(fd: &OwnedFd, offset: i64, size: u32) -> io::Result<Vec<u8
 fn log_structural(st: &mut FuseState, event: &CaptureEvent) {
     if let Err(e) = st.emit_structural(event) {
         warn!(errno = e.raw_os_error(), "structural capture failed; retained for retry");
+    }
+}
+
+/// Removes `path` from `nodeid`'s known path set after an unlink or overwrite
+/// rename. If surviving hard links remain in `extra_paths`, one is promoted to
+/// `primary_path` and the inode stays live in `by_key`; only when the last
+/// known link disappears does the inode become pathless (`unlinked = true`).
+fn remove_path_from_inode(
+    st: &mut FuseState,
+    nodeid: u64,
+    key: Option<super::inodes::InoKey>,
+    path: &Path,
+) {
+    st.evict_fast_inode(nodeid);
+    st.evict_dir_fd(nodeid);
+    let became_pathless = if let Some(rec) = st.inodes.get_mut(&nodeid) {
+        rec.extra_paths.retain(|p| p != path);
+        if rec.primary_path.as_deref() == Some(path) {
+            rec.verified_clean = None;
+            if !rec.extra_paths.is_empty() {
+                let next_primary = rec.extra_paths.remove(0);
+                rec.primary_path = Some(next_primary);
+                rec.unlinked = false;
+                false
+            } else {
+                rec.primary_path = None;
+                rec.unlinked = true;
+                rec.dirty = false;
+                true
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if became_pathless {
+        if let Some(k) = key {
+            if st.by_key.get(&k) == Some(&nodeid) {
+                st.by_key.remove(&k);
+            }
+        }
+        st.pending.remove(&nodeid);
+    }
+}
+
+/// If `path` is a strict descendant of `old_prefix`, returns the rewritten
+/// path under `new_prefix`. Uses component-wise `Path::strip_prefix` so
+/// sibling names sharing a string prefix (e.g. `foo` vs `foobar`) never match.
+fn rewrite_path_prefix(path: &Path, old_prefix: &Path, new_prefix: &Path) -> Option<PathBuf> {
+    let rel = path.strip_prefix(old_prefix).ok()?;
+    if rel.as_os_str().is_empty() {
+        return None;
+    }
+    Some(new_prefix.join(rel))
+}
+
+/// Rewrites every cached descendant inode's `primary_path` and `extra_paths`
+/// after a directory rename `old_prefix -> new_prefix`, and evicts their
+/// fast-inode and dirfd caches.
+fn rewrite_subtree_paths(st: &mut FuseState, old_prefix: &Path, new_prefix: &Path) {
+    let mut affected: Vec<u64> = Vec::new();
+    for (&nid, rec) in st.inodes.iter_mut() {
+        let mut changed = false;
+        if let Some(ref p) = rec.primary_path {
+            if let Some(updated) = rewrite_path_prefix(p, old_prefix, new_prefix) {
+                rec.primary_path = Some(updated);
+                changed = true;
+            }
+        }
+        for ep in rec.extra_paths.iter_mut() {
+            if let Some(updated) = rewrite_path_prefix(ep, old_prefix, new_prefix) {
+                *ep = updated;
+                changed = true;
+            }
+        }
+        if changed {
+            rec.verified_clean = None;
+            affected.push(nid);
+        }
+    }
+    for nid in affected {
+        st.evict_fast_inode(nid);
+        st.evict_dir_fd(nid);
+    }
+}
+
+/// Single-pass subtree path rewrite when two directories are atomically
+/// swapped via `RENAME_EXCHANGE` (`dir_a <-> dir_b`).
+fn rewrite_subtree_paths_exchange(st: &mut FuseState, dir_a: &Path, dir_b: &Path) {
+    let mut affected: Vec<u64> = Vec::new();
+    for (&nid, rec) in st.inodes.iter_mut() {
+        let mut changed = false;
+        if let Some(ref p) = rec.primary_path {
+            if let Some(updated) = rewrite_path_prefix(p, dir_a, dir_b)
+                .or_else(|| rewrite_path_prefix(p, dir_b, dir_a))
+            {
+                rec.primary_path = Some(updated);
+                changed = true;
+            }
+        }
+        for ep in rec.extra_paths.iter_mut() {
+            if let Some(updated) = rewrite_path_prefix(ep, dir_a, dir_b)
+                .or_else(|| rewrite_path_prefix(ep, dir_b, dir_a))
+            {
+                *ep = updated;
+                changed = true;
+            }
+        }
+        if changed {
+            rec.verified_clean = None;
+            affected.push(nid);
+        }
+    }
+    for nid in affected {
+        st.evict_fast_inode(nid);
+        st.evict_dir_fd(nid);
     }
 }
 
