@@ -495,7 +495,10 @@ class TraceRunner:
                 )
             self.add(
                 H.CheckResult(
-                    name=name, status=H.Status.OK, detail=f"recorded {path.name}", recorded=True
+                    name=name,
+                    status=H.Status.OK,
+                    detail=f"recorded {path.name}",
+                    extra={"recorded": True},
                 )
             )
         except H.ToolUnavailable as exc:
