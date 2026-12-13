@@ -436,6 +436,7 @@ pub fn spawn_watchdog(
         .arg(parent_pid.to_string())
         .arg("--start")
         .arg(expected_start.to_string())
+        .current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

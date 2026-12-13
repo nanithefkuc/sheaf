@@ -484,7 +484,12 @@ impl FuseState {
 
     pub(crate) fn alloc_nodeid(&mut self, key: InoKey, kind: NodeKind, mode: u32) -> u64 {
         if let Some(&n) = self.by_key.get(&key) {
-            return n;
+            // Backing filesystems (e.g. ext4) may immediately reuse a freed
+            // inode number after unlink/rmdir. Never alias a freshly created
+            // entry onto an unlinked record whose `primary_path` was cleared.
+            if !self.inodes.get(&n).map(|r| r.unlinked).unwrap_or(true) {
+                return n;
+            }
         }
         let nodeid = self.next_nodeid;
         self.next_nodeid = self.next_nodeid.wrapping_add(1).max(2);

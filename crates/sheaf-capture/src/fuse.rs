@@ -406,7 +406,17 @@ impl ReconcileControl {
         });
         match handle.join() {
             Ok(r) => r,
-            Err(_) => Err(io::Error::other("reconcile helper thread panicked")),
+            Err(payload) => {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("non-string panic payload");
+                tracing::error!(panic = %msg, "reconcile helper thread panicked");
+                Err(io::Error::other(format!(
+                    "reconcile helper thread panicked: {msg}"
+                )))
+            }
         }
     }
 }
