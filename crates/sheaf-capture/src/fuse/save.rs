@@ -648,7 +648,7 @@ impl FuseState {
     ) {
         let (paths, fast_entry) = match self.inodes.get_mut(&nodeid) {
             Some(rec) if !rec.dirty && !rec.unlinked && rec.writable_handles == 0 => {
-                rec.verified_clean = Some((obs.clone(), committed));
+                rec.verified_clean = Some(Box::new((obs.clone(), committed)));
                 let mut ps = Vec::with_capacity(1 + rec.extra_paths.len());
                 if let Some(p) = &rec.primary_path {
                     ps.push(p.clone());
@@ -974,7 +974,7 @@ impl FuseState {
         self.evict_fast_inode(nodeid);
         if let Some(rec) = self.inodes.get_mut(&nodeid) {
             rec.verified_clean = None;
-            rec.last_writer = Some(attribution);
+            rec.last_writer = Some(Box::new(attribution));
             if daemon {
                 // §4.7: daemon materialization write through the visible
                 // path — the planner already knows; resync the projection
@@ -1222,7 +1222,7 @@ impl FuseState {
                 let revision = state.revision;
                 let verified = rec
                     .verified_clean
-                    .as_ref()
+                    .as_deref()
                     .is_some_and(|(v_obs, v_proj)| v_obs == obs && v_proj == committed);
                 if !verified {
                     return (false, None);
@@ -1430,7 +1430,7 @@ impl FuseState {
             return Ok(());
         }
         let new_since_mount = rec.new_since_mount && rec.projection.is_none();
-        let base = rec.projection.clone();
+        let base = rec.projection.as_deref().cloned();
         let path = rec
             .primary_path
             .clone()
@@ -1512,7 +1512,10 @@ impl FuseState {
             trigger
                 .as_ref()
                 .map(|t| t.attribution.clone())
-                .or_else(|| self.rec_of(nodeid).and_then(|r| r.last_writer.clone()))
+                .or_else(|| {
+                    self.rec_of(nodeid)
+                        .and_then(|r| r.last_writer.as_deref().cloned())
+                })
                 .unwrap_or_default()
         };
         let (provenance, read_base) =
@@ -1613,7 +1616,7 @@ impl FuseState {
     /// image.
     fn commit_capture(&mut self, c: CaptureCommit) {
         if let Some(rec) = self.inodes.get_mut(&c.nodeid) {
-            rec.projection = Some(c.new_proj);
+            rec.projection = Some(Box::new(c.new_proj));
             rec.dirty = false;
             rec.new_since_mount = false;
             rec.last_capture = Some(Instant::now());
@@ -1707,12 +1710,12 @@ impl FuseState {
                 if let Some(r) = self.inodes.get_mut(&nodeid) {
                     let kind = r.kind;
                     let mode = r.mode;
-                    r.projection = Some(Projection {
+                    r.projection = Some(Box::new(Projection {
                         hash: hash_image(&bytes),
                         size: bytes.len() as u64,
                         mode,
                         kind,
-                    });
+                    }));
                     r.daemon_pending = false;
                     r.dirty = false;
                 }
@@ -1857,7 +1860,7 @@ impl FuseState {
             mode: rec.mode,
             kind: rec.kind,
         };
-        if rec.projection.as_ref() == Some(&new_proj) {
+        if rec.projection.as_deref() == Some(&new_proj) {
             return Ok(());
         }
         let attribution = if drift {
@@ -1866,7 +1869,7 @@ impl FuseState {
                 session: None,
             }
         } else {
-            rec.last_writer.clone().unwrap_or_default()
+            rec.last_writer.as_deref().cloned().unwrap_or_default()
         };
         // First saves of mount-created files carry no read binding on the
         // emitting handle: at most Hint (the writer session's earliest

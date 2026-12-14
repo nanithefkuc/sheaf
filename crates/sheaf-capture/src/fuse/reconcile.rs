@@ -435,7 +435,7 @@ impl FuseState {
                 }
                 (
                     rec.primary_path.clone().unwrap_or(path),
-                    rec.projection.as_ref() == Some(&new_proj),
+                    rec.projection.as_deref() == Some(&new_proj),
                 )
             }
             None => return,
@@ -455,7 +455,7 @@ impl FuseState {
                 && committed.is_symlink == is_symlink
             {
                 if let Some(rec) = self.inodes.get_mut(&nodeid) {
-                    rec.projection = Some(new_proj);
+                    rec.projection = Some(Box::new(new_proj));
                 }
                 if !is_symlink {
                     self.record_verified_clean(nodeid, observed, committed, false);

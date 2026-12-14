@@ -1614,3 +1614,48 @@ fn ignored_heavy_tree_and_oversized_volatile_skip_capture_and_reconcile() {
     assert_eq!(h.upserts("exported.txt").len(), 1);
     assert_eq!(h.upserts("exported.txt")[0].0, b"promoted\n");
 }
+
+#[test]
+fn ignored_inodes_reap_on_forget_and_tracked_remain_resident() {
+    let h = Harness::new("reap-ignored");
+    std::fs::write(h.repo.path.join(".gitignore"), "target/\n").unwrap();
+    h.vfs.run_reconcile_pass().unwrap();
+
+    // Create a tracked file and an ignored build artifact under target/.
+    let tracked = h
+        .vfs
+        .create(1, name("live.rs"), 0o644, 0, O_RDWR | O_CREAT, pid())
+        .unwrap();
+    h.vfs.write(tracked.fh, 0, b"fn main() {}\n", 0, pid()).unwrap();
+    h.vfs.release(tracked.fh, pid()).unwrap();
+    h.vfs.run_settle_pass().unwrap();
+
+    let (target_dir, _) = h.vfs.mkdir(1, name("target"), 0o755, 0, pid()).unwrap();
+    let artifact = h
+        .vfs
+        .create(target_dir, name("dep.rmeta"), 0o644, 0, O_RDWR | O_CREAT, pid())
+        .unwrap();
+    h.vfs.write(artifact.fh, 0, b"rmeta", 0, pid()).unwrap();
+    h.vfs.release(artifact.fh, pid()).unwrap();
+
+    // Before FORGET: both inodes are live in FuseState::inodes.
+    assert!(h.vfs.getattr(artifact.nodeid, None).is_ok());
+    assert!(h.vfs.getattr(tracked.nodeid, None).is_ok());
+
+    // After FORGET(nlookup=1): ignored artifact is reaped immediately,
+    // while tracked live.rs remains resident (no projection churn).
+    h.vfs.forget(artifact.nodeid, 1);
+    h.vfs.forget(tracked.nodeid, 1);
+    assert!(
+        h.vfs.getattr(artifact.nodeid, None).is_err(),
+        "forgotten ignored artifact should be reaped from FuseState::inodes"
+    );
+    assert!(
+        h.vfs.getattr(tracked.nodeid, None).is_ok(),
+        "live tracked inode must remain resident after forget"
+    );
+
+    // Re-lookup of the ignored artifact still works seamlessly on demand.
+    let (re_ino, _) = h.vfs.lookup(target_dir, name("dep.rmeta")).unwrap();
+    assert!(h.vfs.getattr(re_ino, None).is_ok());
+}
