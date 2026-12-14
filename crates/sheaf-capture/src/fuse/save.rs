@@ -25,7 +25,7 @@ use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -172,7 +172,10 @@ pub const FAST_SHARDS: usize = 16;
 #[derive(Clone, Debug)]
 pub struct FastInode {
     pub path: PathBuf,
-    pub parent_dir_fd: Option<Arc<OwnedFd>>,
+    /// Weak reference to the parent directory's cached `OwnedFd` so evicting
+    /// the directory from `dir_fd_cache` closes the OS fd immediately instead
+    /// of pinning thousands of fds across `FastInodeTable`.
+    pub parent_dir_fd: Option<Weak<OwnedFd>>,
     pub c_name: Option<CString>,
     pub key: InoKey,
     pub expected_obs: Observed,
@@ -509,6 +512,70 @@ impl FuseState {
         self.inodes.get(&nodeid)
     }
 
+    /// Reaps `nodeid` from `inodes` (and `by_key`, if still pointing at it)
+    /// when the inode is completely dead: unlinked with no remaining paths,
+    /// kernel `nlookup == 0`, no open file or dir handles, and no pending
+    /// capture. Live inodes are always retained to avoid nodeid/projection
+    /// churn.
+    pub(crate) fn reap_dead_inode(&mut self, nodeid: u64) -> bool {
+        if nodeid == self.root_nodeid {
+            return false;
+        }
+        let Some(rec) = self.inodes.get(&nodeid) else {
+            return false;
+        };
+        if !rec.unlinked
+            || rec.primary_path.is_some()
+            || !rec.extra_paths.is_empty()
+            || rec.nlookup > 0
+            || rec.writable_handles > 0
+            || self.pending.contains_key(&nodeid)
+            || self.handles.any_on(nodeid).is_some()
+            || self.dir_snaps.values().any(|s| s.nodeid == nodeid)
+        {
+            return false;
+        }
+        let key = rec.key;
+        self.inodes.remove(&nodeid);
+        if self.by_key.get(&key) == Some(&nodeid) {
+            self.by_key.remove(&key);
+        }
+        self.evict_fast_inode(nodeid);
+        self.evict_dir_fd(nodeid);
+        true
+    }
+
+    /// Sweeps any dead unlinked inodes (e.g. unlinked after `FORGET` or during
+    /// build churn) so `self.inodes` stays bounded by live tree size rather
+    /// than total lifetime creations.
+    pub(crate) fn reap_dead_inodes(&mut self) -> usize {
+        let dead: Vec<u64> = self
+            .inodes
+            .iter()
+            .filter_map(|(&nodeid, rec)| {
+                if nodeid != self.root_nodeid
+                    && rec.unlinked
+                    && rec.primary_path.is_none()
+                    && rec.extra_paths.is_empty()
+                    && rec.nlookup == 0
+                    && rec.writable_handles == 0
+                    && !self.pending.contains_key(&nodeid)
+                    && self.handles.any_on(nodeid).is_none()
+                    && !self.dir_snaps.values().any(|s| s.nodeid == nodeid)
+                {
+                    Some(nodeid)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let count = dead.len();
+        for nodeid in dead {
+            self.reap_dead_inode(nodeid);
+        }
+        count
+    }
+
     /// Narrow internal accessor for the sibling `vfs` module: whether the
     /// runtime has fed a committed fingerprint for this repo-relative path
     /// (§4.6 read-time served-generation check).
@@ -529,7 +596,7 @@ impl FuseState {
         let parent_dir_fd = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .and_then(|p| self.dir_fd_by_path.get(p).cloned());
+            .and_then(|p| self.dir_fd_by_path.get(p).map(Arc::downgrade));
         let c_name = path
             .file_name()
             .and_then(|n| CString::new(n.as_bytes()).ok());

@@ -233,8 +233,11 @@ impl FuseVfs {
         if fh & RO_FH_BIT != 0 {
             let ino = fh & !RO_FH_BIT;
             if let Some(fi) = self.fast_inodes.get(ino) {
-                let fd = if let (Some(dfd), Some(cname)) = (&fi.parent_dir_fd, &fi.c_name) {
-                    Backing::open_in_dir_cstr(dfd, cname, libc::O_RDONLY | libc::O_CLOEXEC, 0)?
+                let fd = if let (Some(dfd), Some(cname)) = (
+                    fi.parent_dir_fd.as_ref().and_then(|w| w.upgrade()),
+                    &fi.c_name,
+                ) {
+                    Backing::open_in_dir_cstr(&dfd, cname, libc::O_RDONLY | libc::O_CLOEXEC, 0)?
                 } else {
                     self.backing
                         .open_file(&fi.path, libc::O_RDONLY | libc::O_CLOEXEC, 0)?
@@ -897,7 +900,8 @@ impl FuseVfs {
                 let Some(fi) = opt else {
                     return FastDecision::Miss;
                 };
-                let stat_res = match (&fi.parent_dir_fd, &fi.c_name) {
+                let parent_dfd = fi.parent_dir_fd.as_ref().and_then(|w| w.upgrade());
+                let stat_res = match (&parent_dfd, &fi.c_name) {
                     (Some(dfd), Some(cname)) => Backing::stat_in_dir_cstr(dfd, cname),
                     _ => self.backing.stat(&fi.path, true),
                 };
@@ -911,8 +915,8 @@ impl FuseVfs {
                 if fi.page_cached.load(Ordering::Relaxed) {
                     FastDecision::WarmStateless
                 } else {
-                    let dir_pair = match (&fi.parent_dir_fd, &fi.c_name) {
-                        (Some(dfd), Some(cname)) => Some((dfd.clone(), cname.clone())),
+                    let dir_pair = match (parent_dfd, &fi.c_name) {
+                        (Some(dfd), Some(cname)) => Some((dfd, cname.clone())),
                         _ => None,
                     };
                     FastDecision::ColdOpen(dir_pair, fi.path.clone(), fi.page_cached.clone())
@@ -2128,9 +2132,11 @@ dst_path.clone(),
         if let Some(rec) = st.inodes.get_mut(&ino) {
             rec.nlookup = rec.nlookup.saturating_sub(nlookup);
         }
-        // Records persist for the mount lifetime (bounded by repo size):
-        // dropping them on forget would churn node ids and projections on
-        // every re-lookup.
+        // Live records persist for the mount lifetime (avoiding nodeid and
+        // projection churn on re-lookup), but unlinked pathless records with
+        // nlookup == 0 and no open handles can never be re-looked up and are
+        // reaped immediately so build-time temp churn doesn't grow unboundedly.
+        st.reap_dead_inode(ino);
     }
 
     // ------------------------------------------------------------------
