@@ -512,27 +512,63 @@ impl FuseState {
         self.inodes.get(&nodeid)
     }
 
-    /// Reaps `nodeid` from `inodes` (and `by_key`, if still pointing at it)
-    /// when the inode is completely dead: unlinked with no remaining paths,
-    /// kernel `nlookup == 0`, no open file or dir handles, and no pending
-    /// capture. Live inodes are always retained to avoid nodeid/projection
-    /// churn.
-    pub(crate) fn reap_dead_inode(&mut self, nodeid: u64) -> bool {
-        if nodeid == self.root_nodeid {
-            return false;
-        }
-        let Some(rec) = self.inodes.get(&nodeid) else {
-            return false;
-        };
-        if !rec.unlinked
-            || rec.primary_path.is_some()
-            || !rec.extra_paths.is_empty()
+    /// True when `rec` can be removed from `self.inodes` without losing any
+    /// live kernel reference or tracked projection:
+    /// 1. Unlinked, pathless, `nlookup == 0`, no open handles or pending work.
+    /// 2. Live, `nlookup == 0`, no open handles/pending/projection/dirty state,
+    ///    and every known path is hard-ignored or ring-excluded (e.g. `target/`,
+    ///    `.git/`, `.sheaf/views/`). Such inodes never carry Sheets or
+    ///    projections, so reaping them on `FORGET` keeps `self.inodes` bounded
+    ///    by the tracked tree rather than build-directory size.
+    fn is_reapable_inode(&self, nodeid: u64, rec: &InodeRec) -> bool {
+        if nodeid == self.root_nodeid
             || rec.nlookup > 0
             || rec.writable_handles > 0
             || self.pending.contains_key(&nodeid)
             || self.handles.any_on(nodeid).is_some()
             || self.dir_snaps.values().any(|s| s.nodeid == nodeid)
         {
+            return false;
+        }
+        if rec.unlinked && rec.primary_path.is_none() && rec.extra_paths.is_empty() {
+            return true;
+        }
+        if rec.projection.is_some() || rec.verified_clean.is_some() || rec.dirty {
+            return false;
+        }
+        let is_dir = rec.kind == NodeKind::Directory;
+        let primary_ignored = rec
+            .primary_path
+            .as_deref()
+            .is_some_and(|p| self.skip_capture_for_path_cached(p, is_dir, None));
+        primary_ignored
+            && rec
+                .extra_paths
+                .iter()
+                .all(|p| self.skip_capture_for_path_cached(p, is_dir, None))
+    }
+
+    fn maybe_shrink_inode_tables(&mut self) {
+        let len = self.inodes.len();
+        if self.inodes.capacity() > 4096 && self.inodes.capacity() > len.saturating_mul(4) {
+            let target = len.saturating_mul(2).max(1024);
+            self.inodes.shrink_to(target);
+        }
+        let key_len = self.by_key.len();
+        if self.by_key.capacity() > 4096 && self.by_key.capacity() > key_len.saturating_mul(4) {
+            let target = key_len.saturating_mul(2).max(1024);
+            self.by_key.shrink_to(target);
+        }
+    }
+
+    /// Reaps `nodeid` from `inodes` (and `by_key`, if still pointing at it)
+    /// when [`Self::is_reapable_inode`] holds. Live tracked inodes are always
+    /// retained to avoid nodeid/projection churn.
+    pub(crate) fn reap_dead_inode(&mut self, nodeid: u64) -> bool {
+        let Some(rec) = self.inodes.get(&nodeid) else {
+            return false;
+        };
+        if !self.is_reapable_inode(nodeid, rec) {
             return false;
         }
         let key = rec.key;
@@ -542,37 +578,30 @@ impl FuseState {
         }
         self.evict_fast_inode(nodeid);
         self.evict_dir_fd(nodeid);
+        self.maybe_shrink_inode_tables();
         true
     }
 
-    /// Sweeps any dead unlinked inodes (e.g. unlinked after `FORGET` or during
-    /// build churn) so `self.inodes` stays bounded by live tree size rather
-    /// than total lifetime creations.
+    /// Sweeps any reapable inodes (dead unlinked inodes and forgotten
+    /// ignored/ring-excluded inodes) and shrinks sparse inode tables so
+    /// `self.inodes` stays bounded by tracked tree size across heavy builds.
     pub(crate) fn reap_dead_inodes(&mut self) -> usize {
         let dead: Vec<u64> = self
             .inodes
             .iter()
-            .filter_map(|(&nodeid, rec)| {
-                if nodeid != self.root_nodeid
-                    && rec.unlinked
-                    && rec.primary_path.is_none()
-                    && rec.extra_paths.is_empty()
-                    && rec.nlookup == 0
-                    && rec.writable_handles == 0
-                    && !self.pending.contains_key(&nodeid)
-                    && self.handles.any_on(nodeid).is_none()
-                    && !self.dir_snaps.values().any(|s| s.nodeid == nodeid)
-                {
-                    Some(nodeid)
-                } else {
-                    None
-                }
-            })
+            .filter_map(|(&nodeid, rec)| self.is_reapable_inode(nodeid, rec).then_some(nodeid))
             .collect();
         let count = dead.len();
         for nodeid in dead {
-            self.reap_dead_inode(nodeid);
+            if let Some(rec) = self.inodes.remove(&nodeid) {
+                if self.by_key.get(&rec.key) == Some(&nodeid) {
+                    self.by_key.remove(&rec.key);
+                }
+                self.evict_fast_inode(nodeid);
+                self.evict_dir_fd(nodeid);
+            }
         }
+        self.maybe_shrink_inode_tables();
         count
     }
 

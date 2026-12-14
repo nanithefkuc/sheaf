@@ -835,6 +835,7 @@ impl FuseVfs {
         let nodeid = st.alloc_nodeid(key, kind, s.st_mode);
         {
             let rec = st.inodes.get_mut(&nodeid).unwrap();
+            rec.nlookup = rec.nlookup.saturating_add(1);
             rec.observed = Some(Observed::from_stat(&s));
             rec.mode = s.st_mode;
             rec.kind = kind;
@@ -1464,6 +1465,7 @@ impl FuseVfs {
         let kind = NodeKind::from_mode(s.st_mode);
         let nodeid = st.alloc_nodeid(key, kind, s.st_mode);
         if let Some(rec) = st.inodes.get_mut(&nodeid) {
+            rec.nlookup = rec.nlookup.saturating_add(1);
             rec.observed = Some(Observed::from_stat(&s));
             rec.mode = s.st_mode;
             rec.kind = kind;
@@ -1547,6 +1549,7 @@ impl FuseVfs {
         let kind = NodeKind::from_mode(s.st_mode);
         let nodeid = st.alloc_nodeid(key, kind, s.st_mode);
         if let Some(rec) = st.inodes.get_mut(&nodeid) {
+            rec.nlookup = rec.nlookup.saturating_add(1);
             rec.observed = Some(Observed::from_stat(&s));
             rec.mode = s.st_mode;
             rec.kind = kind;
@@ -1591,6 +1594,7 @@ impl FuseVfs {
             st.backing.link(&src_path, &dst_path)?;
             let s = st.backing.stat(&dst_path, true)?;
             if let Some(r) = st.inodes.get_mut(&ino) {
+                r.nlookup = r.nlookup.saturating_add(1);
                 if r.primary_path.is_none() {
                     r.primary_path = Some(dst_path.clone());
                 } else if r.primary_path.as_deref() != Some(dst_path.as_path())
@@ -1669,6 +1673,7 @@ impl FuseVfs {
         let kind = NodeKind::from_mode(s.st_mode);
         let nodeid = st.alloc_nodeid(key, kind, s.st_mode);
         if let Some(rec) = st.inodes.get_mut(&nodeid) {
+            rec.nlookup = rec.nlookup.saturating_add(1);
             rec.observed = Some(Observed::from_stat(&s));
             rec.mode = s.st_mode;
             rec.kind = kind;
