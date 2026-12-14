@@ -808,6 +808,10 @@ impl FuseState {
                 _ => {}
             }
         }
+
+        // 6. Reap dead unlinked inodes (nlookup == 0, no open handles/pending)
+        // so `self.inodes` stays bounded by live tree size across long builds.
+        self.reap_dead_inodes();
     }
 
 }

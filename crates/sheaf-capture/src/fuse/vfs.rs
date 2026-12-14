@@ -2132,9 +2132,11 @@ dst_path.clone(),
         if let Some(rec) = st.inodes.get_mut(&ino) {
             rec.nlookup = rec.nlookup.saturating_sub(nlookup);
         }
-        // Records persist for the mount lifetime (bounded by repo size):
-        // dropping them on forget would churn node ids and projections on
-        // every re-lookup.
+        // Live records persist for the mount lifetime (avoiding nodeid and
+        // projection churn on re-lookup), but unlinked pathless records with
+        // nlookup == 0 and no open handles can never be re-looked up and are
+        // reaped immediately so build-time temp churn doesn't grow unboundedly.
+        st.reap_dead_inode(ino);
     }
 
     // ------------------------------------------------------------------
