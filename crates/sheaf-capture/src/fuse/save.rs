@@ -25,7 +25,7 @@ use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -172,7 +172,10 @@ pub const FAST_SHARDS: usize = 16;
 #[derive(Clone, Debug)]
 pub struct FastInode {
     pub path: PathBuf,
-    pub parent_dir_fd: Option<Arc<OwnedFd>>,
+    /// Weak reference to the parent directory's cached `OwnedFd` so evicting
+    /// the directory from `dir_fd_cache` closes the OS fd immediately instead
+    /// of pinning thousands of fds across `FastInodeTable`.
+    pub parent_dir_fd: Option<Weak<OwnedFd>>,
     pub c_name: Option<CString>,
     pub key: InoKey,
     pub expected_obs: Observed,
@@ -529,7 +532,7 @@ impl FuseState {
         let parent_dir_fd = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .and_then(|p| self.dir_fd_by_path.get(p).cloned());
+            .and_then(|p| self.dir_fd_by_path.get(p).map(Arc::downgrade));
         let c_name = path
             .file_name()
             .and_then(|n| CString::new(n.as_bytes()).ok());
