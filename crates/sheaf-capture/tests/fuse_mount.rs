@@ -18,7 +18,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use sheaf_capture::fuse::{EBUSY, FuseVfsBackend, MountHandle, busy_holders, lazy_unmount};
+use sheaf_capture::fuse::{
+    EBUSY, FuseVfsBackend, MountHandle, busy_holders, busy_holders_best_effort, lazy_unmount,
+};
 use sheaf_capture::{CaptureEvent, CaptureOptions, CaptureSink};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -382,13 +384,49 @@ fn busy_holders_refuse_and_force_overrides() {
         !holders.iter().any(|(pid, _)| *pid == holder.id()),
         "a cwd on the shadowed backing tree does not hold the mount: {holders:?}"
     );
+    // Also exercise open-fd holder detection via `/proc/<pid>/fdinfo/<fd>`
+    // (`mnt_id`) and bounded single-pass `busy_holders_best_effort`.
+    std::fs::write(path.join("sub/open.bin"), b"held").unwrap();
+    let mut fd_holder = Command::new("sh")
+        .args(["-c", "exec 3< \"$1\"; sleep 60", "_", &path.join("sub/open.bin").to_string_lossy()])
+        .spawn()
+        .expect("spawn fd holder");
+    let fd_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < fd_deadline
+        && !busy_holders_best_effort(&path, Duration::from_secs(2))
+            .ok()
+            .flatten()
+            .is_some_and(|h| h.iter().any(|(pid, desc)| *pid == fd_holder.id() && desc.contains("open.bin")))
+    {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let best = busy_holders_best_effort(&path, Duration::from_secs(2))
+        .expect("busy_holders_best_effort")
+        .expect("scan within 2s budget");
+    assert!(
+        best.iter().any(|(pid, _)| *pid == mount_holder.id()),
+        "best-effort scan must see mount cwd holder: {best:?}"
+    );
+    assert!(
+        best.iter().any(|(pid, desc)| *pid == fd_holder.id() && desc.contains("open.bin")),
+        "best-effort scan must see mount open-fd holder: {best:?}"
+    );
+    assert!(
+        !best.iter().any(|(pid, _)| *pid == holder.id()),
+        "best-effort scan must ignore shadowed backing holder: {best:?}"
+    );
+    assert_eq!(
+        busy_holders_best_effort(&path, Duration::ZERO).expect("zero-budget scan"),
+        None,
+        "expired budget must return Ok(None) rather than stalling"
+    );
     let err = handle.unmount(false).expect_err("unmount must refuse holders");
     assert_eq!(err.raw_os_error(), Some(EBUSY));
 
     // The supervisor path: stateless lazy detach works despite holders.
     assert!(lazy_unmount(&path).is_ok());
 
-    for child in [&mut holder, &mut mount_holder] {
+    for child in [&mut holder, &mut mount_holder, &mut fd_holder] {
         let _ = child.kill();
         let _ = child.wait();
     }

@@ -1501,7 +1501,9 @@ fn connection_diagnosis(root: &Path, err: &io::Error) -> String {
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
             " (daemon not running; start it with `sheaf daemon start`)"
         }
-        io::ErrorKind::TimedOut => " (daemon did not answer within the protocol deadline)",
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
+            " (daemon did not answer within the protocol deadline)"
+        }
         _ => "",
     };
     format!(

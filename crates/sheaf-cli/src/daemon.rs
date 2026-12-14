@@ -38,7 +38,7 @@ pub fn start(
                 ),
             ));
         }
-        Err(err) if crate::protocol::is_connection_code(&err.code) => {}
+        Err(err) if crate::protocol::is_daemon_absent_code(&err.code) => {}
         Err(err) => return Err(err),
     }
 

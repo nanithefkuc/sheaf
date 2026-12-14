@@ -791,6 +791,69 @@ impl FuseState {
             .any(|c| c.as_os_str() == ".git" || c.as_os_str() == ".sheaf")
     }
 
+    /// The pinned backing root alias (`/proc/<pid>/fd/<dirfd>`).
+    pub(crate) fn alias_root(&self) -> &Path {
+        &self.alias_root
+    }
+
+    /// True when the delivery FIFO currently has no queued events.
+    pub(crate) fn outbox_is_empty(&self) -> bool {
+        self.outbox.is_empty()
+    }
+
+    /// Refresh root-level ignore rules (`mtime` check on `.gitignore`,
+    /// `.git/info/exclude`, `.sheaf/ignore`, global excludes).
+    pub(crate) fn refresh_classifier_rules(&mut self) {
+        self.classifier.refresh_root_rules();
+    }
+
+    /// True when `path` is excluded from BOTH Sheets and the volatile recovery
+    /// ring without refreshing root rule files first (caller already refreshed).
+    pub(crate) fn skip_capture_for_path_cached(
+        &self,
+        path: &Path,
+        is_dir: bool,
+        file_size: Option<u64>,
+    ) -> bool {
+        if Self::path_hard_ignored(path) {
+            return true;
+        }
+        match self.classifier.classify(&self.alias_root.join(path), is_dir) {
+            PathClass::HardIgnored => true,
+            PathClass::Volatile => {
+                if self.classifier.ring_excluded(path) {
+                    return true;
+                }
+                if let Some(sz) = file_size {
+                    if sz > self.options.max_volatile_file_bytes {
+                        return true;
+                    }
+                }
+                false
+            }
+            PathClass::Tracked | PathClass::Litter => false,
+        }
+    }
+
+    /// Refresh root ignore rules and return `true` when `path` is excluded
+    /// from BOTH Sheets and the volatile recovery ring (hard-ignored, or
+    /// git-ignored and either under `volatile.exclude` or larger than
+    /// `max_volatile_file_bytes`). Checking this before `read_image`/`hash_image`
+    /// avoids reading and BLAKE3-hashing build artifacts (e.g.
+    /// `target/llvm-cov-target/*.profraw`) while holding `Mutex<FuseState>`.
+    pub(crate) fn skip_capture_for_path(
+        &mut self,
+        path: &Path,
+        is_dir: bool,
+        file_size: Option<u64>,
+    ) -> bool {
+        if Self::path_hard_ignored(path) {
+            return true;
+        }
+        self.classifier.refresh_root_rules();
+        self.skip_capture_for_path_cached(path, is_dir, file_size)
+    }
+
     fn event_hard_ignored(event: &CaptureEvent) -> bool {
         match event {
             CaptureEvent::Upsert { path, .. } => Self::path_hard_ignored(path),
@@ -1277,10 +1340,12 @@ impl FuseState {
             .clone()
             .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))?;
 
-        if Self::path_hard_ignored(&path) {
-            // Pass-through operation, hard-ignored for capture (§4.3): skip
-            // before stat/read/hash so `.git/` and `.sheaf/` writes incur zero
-            // capture I/O overhead.
+        if self.skip_capture_for_path(&path, false, None) {
+            // Pass-through operation excluded from Sheets and the volatile ring
+            // (§4.3: `.git/`, `.sheaf/`, or git-ignored heavy trees like `target/`):
+            // skip before stat/read/hash so ignored build/test I/O incurs zero
+            // capture read/hash overhead under `Mutex<FuseState>`.
+            self.pending.remove(&nodeid);
             if let Some(r) = self.inodes.get_mut(&nodeid) {
                 r.dirty = false;
             }
@@ -1296,10 +1361,34 @@ impl FuseState {
             }
             return Ok(());
         }
-        let (kind, mode) = {
+        let (kind, mode, observed_size) = {
             let r = self.rec_of(nodeid).unwrap();
-            (r.kind, r.mode)
+            (r.kind, r.mode, r.observed.as_ref().map(|o| o.size))
         };
+
+        if self.skip_capture_for_path_cached(&path, false, observed_size) {
+            // Oversized git-ignored file (> `max_volatile_file_bytes`): skip
+            // before reading or hashing the file contents.
+            self.pending.remove(&nodeid);
+            if let Some(r) = self.inodes.get_mut(&nodeid) {
+                r.dirty = false;
+            }
+            return Ok(());
+        }
+
+        if new_since_mount {
+            // First save of a mount-created file: settle-delay so a
+            // temp-swap rename can correlate it onto dst first (§4.5 p2).
+            // Defer reading and hashing until `emit_pending` runs after the
+            // settle window (avoids double read+hash on every created file).
+            let due = Instant::now() + Duration::from_millis(self.options.settle_ms);
+            self.pending.insert(nodeid, PendingObs { due, drift: false });
+            if let Some(r) = self.inodes.get_mut(&nodeid) {
+                r.dirty = false;
+            }
+            debug!(nodeid, "capture deferred to settle window");
+            return Ok(());
+        }
 
         // Exact image at trigger time.
         let bytes = self.read_image(nodeid)?;
@@ -1332,18 +1421,6 @@ impl FuseState {
         };
         let (provenance, read_base) =
             self.decide_provenance(nodeid, trigger.as_ref(), boundary, &attribution, &path);
-
-        if new_since_mount {
-            // First save of a mount-created file: settle-delay so a
-            // temp-swap rename can correlate it onto dst first (§4.5 p2).
-            let due = Instant::now() + Duration::from_millis(self.options.settle_ms);
-            self.pending.insert(nodeid, PendingObs { due, drift: false });
-            if let Some(r) = self.inodes.get_mut(&nodeid) {
-                r.dirty = false;
-            }
-            debug!(nodeid, "capture deferred to settle window");
-            return Ok(());
-        }
 
         let meta = CaptureMeta {
             actor: attribution.actor,
@@ -1644,7 +1721,10 @@ impl FuseState {
     fn emit_pending(&mut self, nodeid: u64) -> io::Result<()> {
         let drift = self.pending.get(&nodeid).map(|p| p.drift).unwrap_or(false);
         self.pending.remove(&nodeid);
-        if self.rec_of(nodeid).is_none() {
+        let Some(path) = self.rec_of(nodeid).and_then(|r| r.primary_path.clone()) else {
+            return Ok(());
+        };
+        if self.skip_capture_for_path(&path, false, None) {
             return Ok(());
         }
         // Fresh stat: liveness plus current mode/kind (readdir-assigned
@@ -1658,6 +1738,10 @@ impl FuseState {
         if rec.unlinked || !rec.kind.is_content() {
             return Ok(());
         }
+        let observed_size = rec.observed.as_ref().map(|o| o.size);
+        if self.skip_capture_for_path_cached(&path, false, observed_size) {
+            return Ok(());
+        }
         // Re-read: the window elapsed, the image must be final. A file that
         // vanished during the window was already handled (Remove / rename
         // correlation); drop the pending observation.
@@ -1667,6 +1751,9 @@ impl FuseState {
                 debug!(nodeid, errno = e.raw_os_error(), "pending observation dropped (unreadable)");
                 return Ok(());
             }
+        };
+        let Some(rec) = self.rec_of(nodeid) else {
+            return Ok(());
         };
         let new_proj = Projection {
             hash: hash_image(&bytes),
@@ -1688,13 +1775,6 @@ impl FuseState {
         // First saves of mount-created files carry no read binding on the
         // emitting handle: at most Hint (the writer session's earliest
         // retained episode mask, when read evidence exists).
-        let path = match &rec.primary_path {
-            Some(p) => p.clone(),
-            None => return Ok(()),
-        };
-        if Self::path_hard_ignored(&path) {
-            return Ok(());
-        }
         let (provenance, read_base) = self.episode_provenance(&attribution, &path);
         let is_symlink = rec.kind == NodeKind::Symlink;
         let mode_out = rec.mode;

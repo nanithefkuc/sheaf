@@ -176,8 +176,21 @@ pub fn call(root: &Path, request: &Request) -> io::Result<Response> {
     stream.set_write_timeout(Some(DEADLINE))?;
     let frame = serde_json::to_vec(request)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-    write_line(&mut stream, &frame)?;
-    let line = read_frame(&mut stream)?;
+    let normalize_timeout = |err: io::Error| {
+        if err.kind() == io::ErrorKind::WouldBlock {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "control request timed out after {}s ({err})",
+                    DEADLINE.as_secs()
+                ),
+            )
+        } else {
+            err
+        }
+    };
+    write_line(&mut stream, &frame).map_err(normalize_timeout)?;
+    let line = read_frame(&mut stream).map_err(normalize_timeout)?;
     let response: Response = serde_json::from_slice(&line).map_err(|err| {
         io::Error::new(
             io::ErrorKind::InvalidData,

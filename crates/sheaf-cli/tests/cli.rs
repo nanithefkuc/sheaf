@@ -407,6 +407,76 @@ fn wrong_protocol_version_is_refused_without_fallback() {
 }
 
 #[test]
+fn stalled_daemon_reports_timeout_instead_of_offline() {
+    let repo = tmp_repo(&[("a.txt", "a\n")]);
+    init_repo(repo.path());
+    let socket = repo.path().join(".sheaf/run/control-v2.sock");
+    let listener =
+        std::os::unix::net::UnixListener::bind(&socket).expect("bind fake control socket");
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let responder = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            use std::io::Read;
+            let mut buf = [0u8; 8192];
+            let _ = stream.read(&mut buf);
+            // Hold the connection open without answering until the CLI times out.
+            let _ = done_rx.recv_timeout(Duration::from_secs(20));
+        }
+    });
+    let output = run_sheaf(&[&repo_arg(repo.path()), "--json", "status"]);
+    let _ = done_tx.send(());
+    let _ = responder.join();
+    assert!(
+        !output.status.success(),
+        "stalled live daemon must not fall back to offline: stdout={} stderr={}",
+        stdout_str(&output),
+        stderr_str(&output)
+    );
+    assert!(
+        stdout_str(&output).trim().is_empty(),
+        "must not emit false offline status JSON: {}",
+        stdout_str(&output)
+    );
+    let err: Value =
+        serde_json::from_str(&stderr_str(&output)).expect("structured timeout error JSON");
+    assert_eq!(err["error"]["code"], json!("daemon_timeout"));
+}
+
+#[test]
+fn eof_from_live_socket_does_not_fake_offline() {
+    let repo = tmp_repo(&[("a.txt", "a\n")]);
+    init_repo(repo.path());
+    let socket = repo.path().join(".sheaf/run/control-v2.sock");
+    let listener =
+        std::os::unix::net::UnixListener::bind(&socket).expect("bind fake control socket");
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let responder = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            use std::io::Read;
+            let mut buf = [0u8; 8192];
+            let _ = stream.read(&mut buf);
+            // Close the connection without writing a response frame, while
+            // keeping the listener bound (a live daemon that dropped mid-RPC).
+            drop(stream);
+        }
+        let _ = done_rx.recv_timeout(Duration::from_secs(10));
+        drop(listener);
+    });
+    let output = run_sheaf(&[&repo_arg(repo.path()), "--json", "status"]);
+    let _ = done_tx.send(());
+    let _ = responder.join();
+    assert!(
+        !output.status.success(),
+        "dropped live connection must not fall back to offline: stdout={} stderr={}",
+        stdout_str(&output),
+        stderr_str(&output)
+    );
+    let err: Value =
+        serde_json::from_str(&stderr_str(&output)).expect("structured connection error JSON");
+    assert_eq!(err["error"]["code"], json!("daemon_connection"));
+}
+
+#[test]
 fn status_log_diff_roundtrip_against_staged_daemon() {
     let repo = tmp_repo(&[("alpha.txt", "base\n")]);
     init_repo(repo.path());

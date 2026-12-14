@@ -1507,3 +1507,110 @@ fn litter_grace_suppresses_then_promotes() {
         "litter surviving a zero grace is tracked"
     );
 }
+
+#[test]
+fn ignored_heavy_tree_and_oversized_volatile_skip_capture_and_reconcile() {
+    let mut options = test_options();
+    options.max_volatile_file_bytes = 64;
+    let h = Harness::with_options("ignored-heavy-tree", options);
+
+    // Ignore /target and *.biglog; keep secret.env as a small ring-eligible volatile file.
+    let gi = h
+        .vfs
+        .create(1, name(".gitignore"), 0o644, 0, O_RDWR | O_CREAT, pid())
+        .unwrap();
+    h.vfs
+        .write(gi.fh, 0, b"/target\n*.biglog\nsecret.env\n", 0, pid())
+        .unwrap();
+    h.vfs.release(gi.fh, pid()).unwrap();
+    h.vfs.run_settle_pass().unwrap();
+    assert_eq!(h.upserts(".gitignore").len(), 1);
+
+    // Create target/llvm-cov-target/sample.profraw (git-ignored + volatile.exclude).
+    let (target_dir, _) = h.vfs.mkdir(1, name("target"), 0o755, 0, pid()).unwrap();
+    let (cov_dir, _) = h
+        .vfs
+        .mkdir(target_dir, name("llvm-cov-target"), 0o755, 0, pid())
+        .unwrap();
+    let prof = h
+        .vfs
+        .create(cov_dir, name("sample.profraw"), 0o644, 0, O_RDWR | O_CREAT, pid())
+        .unwrap();
+    h.vfs.write(prof.fh, 0, &[0xAB; 4096], 0, pid()).unwrap();
+    h.vfs.release(prof.fh, pid()).unwrap();
+
+    // Oversized ignored file outside volatile.exclude (> max_volatile_file_bytes = 64).
+    let big = h
+        .vfs
+        .create(1, name("dump.biglog"), 0o644, 0, O_RDWR | O_CREAT, pid())
+        .unwrap();
+    h.vfs.write(big.fh, 0, &[0xCD; 512], 0, pid()).unwrap();
+    h.vfs.release(big.fh, pid()).unwrap();
+
+    // Neither ignored heavy-tree files nor oversized volatile files may enter
+    // the settle pending queue (which would otherwise double-read and double-hash
+    // them on the background reconcile thread).
+    assert!(
+        h.vfs.state.lock().unwrap().pending.is_empty(),
+        "excluded/oversized ignored files must not be scheduled into settle pending"
+    );
+
+    // Atomic temp-swap rename inside target/ must also skip capture cleanly.
+    let tmp = h
+        .vfs
+        .create(cov_dir, name("sample.profraw.tmp"), 0o644, 0, O_RDWR | O_CREAT, pid())
+        .unwrap();
+    h.vfs.write(tmp.fh, 0, &[0xEF; 4096], 0, pid()).unwrap();
+    h.vfs.release(tmp.fh, pid()).unwrap();
+    h.vfs
+        .rename(
+            cov_dir,
+            name("sample.profraw.tmp"),
+            cov_dir,
+            name("sample.profraw"),
+            pid(),
+        )
+        .unwrap();
+
+    // Bypass file created directly under target/ must be skipped by reconcile walk.
+    std::fs::write(
+        h.repo.path.join("target/llvm-cov-target/bypass.profraw"),
+        vec![0x11; 2048],
+    )
+    .unwrap();
+    h.vfs.run_import_pass().unwrap();
+    h.vfs.run_reconcile_pass().unwrap();
+    h.vfs.run_settle_pass().unwrap();
+
+    assert!(h.upserts("target/llvm-cov-target/sample.profraw").is_empty());
+    assert!(h.upserts("target/llvm-cov-target/bypass.profraw").is_empty());
+    assert!(h.upserts("dump.biglog").is_empty());
+    assert!(!h.vfs.ring_contains(Path::new("target/llvm-cov-target/sample.profraw")));
+    assert!(!h.vfs.ring_contains(Path::new("target/llvm-cov-target/bypass.profraw")));
+    assert!(!h.vfs.ring_contains(Path::new("dump.biglog")));
+
+    // Small non-excluded volatile file still mirrors to the recovery ring.
+    let env = h
+        .vfs
+        .create(1, name("secret.env"), 0o644, 0, O_RDWR | O_CREAT, pid())
+        .unwrap();
+    h.vfs.write(env.fh, 0, b"K=V\n", 0, pid()).unwrap();
+    h.vfs.release(env.fh, pid()).unwrap();
+    h.vfs.run_settle_pass().unwrap();
+    assert!(h.upserts("secret.env").is_empty());
+    assert!(h.vfs.ring_contains(Path::new("secret.env")));
+
+    // Moving a file OUT of target/ into a tracked path still captures its bytes.
+    let exp = h
+        .vfs
+        .create(cov_dir, name("exported.txt"), 0o644, 0, O_RDWR | O_CREAT, pid())
+        .unwrap();
+    h.vfs.write(exp.fh, 0, b"promoted\n", 0, pid()).unwrap();
+    h.vfs.release(exp.fh, pid()).unwrap();
+    h.vfs
+        .rename(cov_dir, name("exported.txt"), 1, name("exported.txt"), pid())
+        .unwrap();
+    h.vfs.run_settle_pass().unwrap();
+    assert_eq!(h.upserts("exported.txt").len(), 1);
+    assert_eq!(h.upserts("exported.txt")[0].0, b"promoted\n");
+}
