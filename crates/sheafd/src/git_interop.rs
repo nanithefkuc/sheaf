@@ -14,9 +14,14 @@
 //!   and records the resulting CommitFrame.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+/// Upper bound on the best-effort `git status` probe inside `method_status`
+/// so a slow/contended worktree never stalls the daemon control socket.
+const GIT_STATUS_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 
 use serde_json::{Value, json};
 use sheaf_core::chapter::ActorScope;
@@ -84,6 +89,10 @@ pub struct CommitFrameInfo {
 /// The daemon's Git observer & state machine.
 #[derive(Debug)]
 pub struct GitObserver {
+    repo_root: PathBuf,
+    /// Optional `/proc/<pid>/fd/<backing_fd>` alias while FUSE is mounted so
+    /// periodic `.git/` polls bypass the live FUSE overmount.
+    backing_root: Option<PathBuf>,
     paths: Option<GitPaths>,
     state: GitState,
     last_reflog_raw: Option<String>,
@@ -100,11 +109,35 @@ impl GitObserver {
             None => (None, None),
         };
         GitObserver {
+            repo_root: repo_root.to_path_buf(),
+            backing_root: None,
             paths,
             state: GitState::Idle,
             last_reflog_raw,
             last_head_sha,
         }
+    }
+
+    /// Sets or clears the pre-mount backing root alias (`/proc/<pid>/fd/<fd>`)
+    /// so `.git/` reads inside `repo_root` bypass the live FUSE mount.
+    pub fn set_backing_root(&mut self, alias: Option<PathBuf>) {
+        self.backing_root = alias;
+    }
+
+    fn effective_paths(&self) -> Option<GitPaths> {
+        let paths = self.paths.as_ref()?;
+        let Some(ref alias) = self.backing_root else {
+            return Some(paths.clone());
+        };
+        let remap = |p: &Path| match p.strip_prefix(&self.repo_root) {
+            Ok(rel) if rel.as_os_str().is_empty() => alias.clone(),
+            Ok(rel) => alias.join(rel),
+            Err(_) => p.to_path_buf(),
+        };
+        Some(GitPaths {
+            gitdir: remap(&paths.gitdir),
+            commondir: remap(&paths.commondir),
+        })
     }
 
     pub fn is_git_repo(&self) -> bool {
@@ -120,8 +153,8 @@ impl GitObserver {
     }
 
     pub fn current_head(&self) -> (Option<String>, Option<String>) {
-        match &self.paths {
-            Some(p) => read_head_info(p),
+        match self.effective_paths() {
+            Some(p) => read_head_info(&p),
             None => (None, None),
         }
     }
@@ -130,7 +163,7 @@ impl GitObserver {
     /// reflog entry appears), stamps a Git Chapter and (for commits) a
     /// `Record::CommitFrame`.
     pub fn poll(&mut self, store: &mut Store, settle_ms: u64) -> Option<ReflogEntry> {
-        let paths = self.paths.clone()?;
+        let paths = self.effective_paths()?;
         let has_lock = paths.gitdir.join("index.lock").exists();
         let sequencer = detect_sequencer(&paths.gitdir);
         let now = Instant::now();
@@ -190,10 +223,10 @@ impl GitObserver {
 
     /// Returns a structured `git` summary for `sheaf status` (§5.4).
     pub fn status_json(&self, repo_root: &Path, records: &[WalRecord]) -> Value {
-        let Some(ref paths) = self.paths else {
+        let Some(paths) = self.effective_paths() else {
             return Value::Null;
         };
-        let (branch, head_sha) = read_head_info(paths);
+        let (branch, head_sha) = read_head_info(&paths);
         let frames = commit_frames(records);
         let last_frame = frames.last();
         let diverged = check_worktree_diverged(repo_root);
@@ -446,19 +479,64 @@ pub fn record_git_episode(
 }
 
 fn check_worktree_diverged(repo_root: &Path) -> Option<bool> {
-    let out = Command::new("git")
+    let mut child = Command::new("git")
         .arg("-C")
         .arg(repo_root)
-        .args(["status", "--porcelain", "--untracked-files=no"])
+        .args([
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
-    if !out.status.success() {
+    let stdout = child.stdout.take()?;
+    // Drain stdout on a helper thread so a large modified-file list can never
+    // fill the pipe buffer and deadlock `try_wait()`.
+    let reader = std::thread::spawn(move || -> bool {
+        let mut r = stdout;
+        let mut buf = [0u8; 4096];
+        let mut any = false;
+        loop {
+            match r.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => any = true,
+            }
+        }
+        any
+    });
+    let deadline = Instant::now() + GIT_STATUS_PROBE_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    tracing::warn!(
+                        timeout_ms = GIT_STATUS_PROBE_TIMEOUT.as_millis() as u64,
+                        "git status probe timed out; reporting diverged_from_head=null"
+                    );
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let any_output = reader.join().unwrap_or(false);
+    let status = status?;
+    if !status.success() {
         return None;
     }
-    Some(!out.stdout.is_empty())
+    Some(any_output)
 }
 
 /// Executes `sheaf commit [<range>] [--dry-run] -- <git args>` (§5.4).

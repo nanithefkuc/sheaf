@@ -582,9 +582,10 @@ impl Runtime {
                 stop_owned_watchdog(child);
             }
         }
-        // Clear `.sheaf/` backing-fd bypass BEFORE dropping the old FuseState
-        // (and its BackingFd) so subsequent Store I/O uses direct `root`.
+        // Clear `.sheaf/` and `.git/` backing-fd bypass BEFORE dropping the old
+        // FuseState (and its BackingFd) so subsequent I/O uses direct `root`.
         self.store_fs.clear();
+        self.git.set_backing_root(None);
         // §4.4: drive grouping to completion at shutdown (confirmed windows
         // persist; dissolved ones leave ordinary per-save Sheets).
         self.flush_opgroups(true);
@@ -747,9 +748,10 @@ impl Runtime {
                 stop_owned_watchdog(child);
             }
         }
-        // Clear `.sheaf/` backing-fd bypass BEFORE dropping the old FuseState
-        // (and its BackingFd) so subsequent Store I/O uses direct `root`.
+        // Clear `.sheaf/` and `.git/` backing-fd bypass BEFORE dropping the old
+        // FuseState (and its BackingFd) so subsequent I/O uses direct `root`.
         self.store_fs.clear();
+        self.git.set_backing_root(None);
         // User config loads here too (post-unmount restore): tuning is
         // never silently defaulted; malformed config is an explicit error.
         let options = CaptureOptions::from_config(&self.root.join(".sheaf").join("config.toml"))
@@ -913,6 +915,11 @@ impl Runtime {
         let state = mount_fuse_state(&self.root, force)?;
         let watchdog_pid = state.watchdog.as_ref().map_or(0, |child| child.id());
         self.store_fs.set_backing_fd(&state.backing_fd);
+        self.git.set_backing_root(Some(PathBuf::from(format!(
+            "/proc/{}/fd/{}",
+            std::process::id(),
+            state.backing_fd.as_fd().as_raw_fd()
+        ))));
         self.backend = Backend::Fuse(state);
         // §4.6: the mount starts from the committed state: seed projection
         // tracking with exact typed fingerprints (fail closed on failure).

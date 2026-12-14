@@ -3,10 +3,12 @@
 //! writable [`sheaf_store::store::Store`] of its own.
 //!
 //! Read-only commands (`status`, `log`, `diff`, `doctor`, `recover`) fall
-//! back to the store's read-only facade **only** on connection-class
-//! failures (no socket, refused, deadline). A version-mismatched or
-//! malformed responder, and every daemon-side error, fail explicitly —
-//! there is no silent fallback of any kind, and no daemon is ever spawned
+//! back to the store's read-only facade **only** when no daemon is running
+//! (`daemon_not_running`: missing socket or refused connection). A live daemon
+//! that times out (`daemon_timeout`), drops mid-call (`daemon_connection`),
+//! answers with a mismatched version or malformed frame, or returns a
+//! daemon-side error fails explicitly — never falsely reporting
+//! `"backend": "offline"` while a daemon is alive, and never spawning a daemon
 //! for a read.
 
 use std::path::{Path, PathBuf};
@@ -17,14 +19,23 @@ use sheaf_protocol::{PROTOCOL_VERSION, Request, RpcError, call, socket_path};
 
 use crate::error::CliError;
 
-/// Error codes whose failure means "no usable daemon answered" — the only
-/// failures a read-only command may fall back to the offline store reader
-/// on. Protocol-level failures are never connection-class.
+/// Error codes whose failure is transport-level (not a protocol refusal or
+/// daemon-side RPC error): used while polling a freshly spawned daemon for
+/// readiness.
 pub const CONNECTION_CODES: [&str; 3] =
     ["daemon_not_running", "daemon_connection", "daemon_timeout"];
 
 pub fn is_connection_code(code: &str) -> bool {
     CONNECTION_CODES.contains(&code)
+}
+
+/// True only when no daemon is listening on the control socket (`ENOENT` or
+/// `ECONNREFUSED`). Only this failure may fall back to offline read-only
+/// serving or proceed to spawn a new daemon: a live daemon that times out
+/// (`daemon_timeout`) or drops mid-RPC (`daemon_connection`) must surface the
+/// error instead of falsely reporting `"backend": "offline"`.
+pub fn is_daemon_absent_code(code: &str) -> bool {
+    code == "daemon_not_running"
 }
 
 /// One CLI process's view of the daemon at one root.
@@ -72,19 +83,40 @@ impl Client {
     }
 }
 
-/// Read-only command path: daemon first; on connection-class failure only,
-/// serve from the store's read-only facade ([`crate::offline`]). Never used
-/// for mutations; never spawns a daemon.
+/// Read-only command path: daemon first; when no daemon is listening
+/// (`daemon_not_running`, or a mid-shutdown `daemon_connection` after which
+/// the socket has no listener), serve from the store's read-only facade
+/// ([`crate::offline`]). A live daemon that times out (`daemon_timeout`) or
+/// drops a connection while still listening returns an explicit error instead
+/// of misreporting `"backend": "offline"`. Never used for mutations; never
+/// spawns a daemon.
 pub fn call_read_only(root: &Path, method: &str, params: Value) -> Result<Value, CliError> {
     let client = Client::new(root.to_path_buf());
     let offline_params = params.clone();
     match client.call(method, params) {
         Ok(value) => Ok(value),
-        Err(err) if is_connection_code(&err.code) => {
-            tracing::debug!(method, "daemon unreachable; serving read-only from the store");
+        Err(err) if is_daemon_absent_code(&err.code) => {
+            tracing::debug!(method, "daemon not running; serving read-only from the store");
+            crate::offline::serve(root, method, &offline_params)
+        }
+        Err(err) if err.code == "daemon_connection" && socket_has_no_listener(root) => {
+            tracing::debug!(
+                method,
+                "daemon shut down during call; serving read-only from the store"
+            );
             crate::offline::serve(root, method, &offline_params)
         }
         Err(err) => Err(err),
+    }
+}
+
+fn socket_has_no_listener(root: &Path) -> bool {
+    match std::os::unix::net::UnixStream::connect(socket_path(root)) {
+        Ok(_) => false,
+        Err(err) => matches!(
+            err.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+        ),
     }
 }
 
@@ -114,7 +146,7 @@ pub(crate) fn diagnose(root: &Path, err: &std::io::Error) -> CliError {
         std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => {
             "daemon_not_running"
         }
-        std::io::ErrorKind::TimedOut => "daemon_timeout",
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => "daemon_timeout",
         std::io::ErrorKind::InvalidData => {
             // The protocol crate refuses wrong-version responses (and
             // malformed frames) with InvalidData errors; neither is a
@@ -127,10 +159,14 @@ pub(crate) fn diagnose(root: &Path, err: &std::io::Error) -> CliError {
         }
         _ => "daemon_connection",
     };
-    let hint = if code == "daemon_not_running" {
-        "\nhint: start the daemon with `sheaf daemon start` (or run `sheafd run` yourself)"
-    } else {
-        ""
+    let hint = match code {
+        "daemon_not_running" => {
+            "\nhint: start the daemon with `sheaf daemon start` (or run `sheafd run` yourself)"
+        }
+        "daemon_timeout" => {
+            "\nhint: a daemon is listening on the control socket but did not answer before the deadline (daemon busy or stalled); inspect .sheaf/run/sheafd.log"
+        }
+        _ => "",
     };
     CliError::with_data(
         code,

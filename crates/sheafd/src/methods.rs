@@ -346,10 +346,18 @@ impl Runtime {
             })
             .collect();
         let root = self.root().to_path_buf();
-        // Holder scan is best-effort: a failed scan reports null, never fakes
-        // an empty list.
-        let holders = match sheaf_capture::fuse::busy_holders(&root) {
-            Ok(holders) => holders_json(&holders),
+        // Holder scan is best-effort and time-bounded: a failed or timed-out
+        // scan reports null, never fakes an empty list and never stalls the
+        // single-threaded control loop.
+        let holders = match sheaf_capture::fuse::busy_holders_best_effort(
+            &root,
+            Duration::from_millis(500),
+        ) {
+            Ok(Some(holders)) => holders_json(&holders),
+            Ok(None) => {
+                tracing::warn!("holder scan exceeded status time budget; reporting null");
+                Value::Null
+            }
             Err(err) => {
                 tracing::warn!(error = %err, "holder scan failed");
                 Value::Null

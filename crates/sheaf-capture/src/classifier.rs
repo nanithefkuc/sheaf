@@ -444,22 +444,27 @@ impl Classifier {
             Ok(r) => r,
             Err(_) => return false,
         };
+        if rel.as_os_str().is_empty() {
+            return self.chain_match(abs, is_dir).is_ignore();
+        }
         // An excluded ancestor directory is absolute: git never descends into
         // excluded directories, so no deeper whitelist can re-include files
-        // beneath one.
-        let mut cur = rel.to_path_buf();
-        loop {
-            match cur.parent() {
-                Some(p) if !p.as_os_str().is_empty() => {
-                    if self.chain_match(&self.root.join(p), true).is_ignore() {
-                        return true;
-                    }
-                    cur = p.to_path_buf();
+        // beneath one. Check shallowest ancestor first so excluded subtrees
+        // (e.g. `target/...`) short-circuit at the top directory without
+        // probing or registering nested directories beneath them.
+        let mut cur = self.root.clone();
+        let mut comps = rel.components().peekable();
+        while let Some(comp) = comps.next() {
+            let is_last = comps.peek().is_none();
+            if let Component::Normal(c) = comp {
+                cur.push(c);
+                let check_is_dir = if is_last { is_dir } else { true };
+                if self.chain_match(&cur, check_is_dir).is_ignore() {
+                    return true;
                 }
-                _ => break,
             }
         }
-        self.chain_match(abs, is_dir).is_ignore()
+        false
     }
 
     /// Whether a repo-relative path falls under a configured `volatile.exclude`

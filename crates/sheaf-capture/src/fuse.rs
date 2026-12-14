@@ -108,7 +108,7 @@ impl FuseVfsBackend {
     ) -> io::Result<MountHandle> {
         match mount_at(&root)? {
             MountState::Absent => {}
-            MountState::Fuse => {
+            MountState::Fuse { .. } => {
                 // Stacking a second sheaf mount on the same root is never
                 // right; refuse explicitly (force does not override).
                 return Err(io::Error::from_raw_os_error(EBUSY));
@@ -482,7 +482,7 @@ fn detach(root: &Path, lazy: bool) -> io::Result<()> {
                 "refusing to unmount a non-FUSE filesystem at the given path",
             ))
         }
-        MountState::Fuse => {}
+        MountState::Fuse { .. } => {}
     }
     let root_c = CString::new(root.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in root path"))?;
@@ -531,9 +531,14 @@ fn detect_fusermount_bin() -> String {
 
 /// What is mounted at a path (mountinfo-checked, so we never unmount
 /// someone else's filesystem).
+#[derive(Clone, Copy, Debug)]
 enum MountState {
     Absent,
-    Fuse,
+    Fuse {
+        mount_id: u64,
+        dev_major: u32,
+        dev_minor: u32,
+    },
     OtherFs,
 }
 
@@ -547,6 +552,7 @@ fn mount_at(root: &Path) -> io::Result<MountState> {
         std::env::current_dir()?.join(root)
     };
     let data = std::fs::read_to_string("/proc/self/mountinfo")?;
+    let mut found = MountState::Absent;
     for line in data.lines() {
         let toks: Vec<&str> = line.split_whitespace().collect();
         if toks.len() < 6 {
@@ -563,16 +569,25 @@ fn mount_at(root: &Path) -> io::Result<MountState> {
             // `MountOption::Subtype("sheaf")`, so our mounts appear with
             // fstype `fuse.sheaf` in mountinfo (the mount source `sheaf`
             // is extra evidence; the fstype is the gate). Any other
-            // fuse* is foreign.
+            // fuse* is foreign. Keep the topmost (last) matching mount.
             let fstype = toks[sep + 1];
-            return Ok(if fstype == "fuse.sheaf" {
-                MountState::Fuse
+            found = if fstype == "fuse.sheaf" {
+                let mount_id = toks[0].parse::<u64>().unwrap_or(0);
+                let (dev_major, dev_minor) = toks[2]
+                    .split_once(':')
+                    .and_then(|(maj, min)| Some((maj.parse::<u32>().ok()?, min.parse::<u32>().ok()?)))
+                    .unwrap_or((0, 0));
+                MountState::Fuse {
+                    mount_id,
+                    dev_major,
+                    dev_minor,
+                }
             } else {
                 MountState::OtherFs
-            });
+            };
         }
     }
-    Ok(MountState::Absent)
+    Ok(found)
 }
 
 /// Unescape a `/proc/self/mountinfo` field (octal escapes for space, tab,
@@ -609,26 +624,77 @@ fn unescape_mount_field(field: &str) -> PathBuf {
 /// after the scan (bounded retries) so a PID that exited or was recycled
 /// between scan and decision does not produce a stale refusal; unreadable
 /// entries for other users' processes are a documented blind spot.
+///
+/// Mount membership is verified without FUSE-reentrant `stat` calls: open
+/// fds read `mnt_id:` from `/proc/<pid>/fdinfo/<fd>` and `cwd` uses
+/// `statx(..., AT_STATX_DONT_SYNC)` against the mount's `major:minor` from
+/// `/proc/self/mountinfo`.
 pub fn busy_holders(root: &Path) -> io::Result<Vec<(u32, String)>> {
-    let root = root.canonicalize()?;
+    let holders = scan_holders(root, 3, None)?;
+    Ok(holders.unwrap_or_default())
+}
+
+/// Best-effort single-pass holder scan with a strict wall-clock budget,
+/// intended for read-only status reporting (`sheaf status`).
+///
+/// Never retries the full `/proc` walk on short-lived process churn (instead
+/// filtering out PIDs whose start time changed or vanished) and returns
+/// `Ok(None)` if `budget` expires before the scan completes, so control-plane
+/// `status` queries cannot stall behind transient process churn.
+pub fn busy_holders_best_effort(
+    root: &Path,
+    budget: Duration,
+) -> io::Result<Option<Vec<(u32, String)>>> {
+    scan_holders(root, 1, Some(budget))
+}
+
+fn scan_holders(
+    root: &Path,
+    max_rounds: usize,
+    budget: Option<Duration>,
+) -> io::Result<Option<Vec<(u32, String)>>> {
+    let start = Instant::now();
+    // Avoid calling `canonicalize` through a live FUSE mountpoint when the
+    // lexical path already matches the active `fuse.sheaf` entry in mountinfo.
+    let (root, mount_info) = match mount_at(root)? {
+        MountState::Fuse {
+            mount_id,
+            dev_major,
+            dev_minor,
+        } => {
+            let abs = if root.is_absolute() {
+                root.to_path_buf()
+            } else {
+                std::env::current_dir()?.join(root)
+            };
+            (abs, Some((mount_id, dev_major, dev_minor)))
+        }
+        MountState::Absent | MountState::OtherFs => {
+            let canonical = root.canonicalize()?;
+            let info = match mount_at(&canonical)? {
+                MountState::Fuse {
+                    mount_id,
+                    dev_major,
+                    dev_minor,
+                } => Some((mount_id, dev_major, dev_minor)),
+                MountState::Absent | MountState::OtherFs => None,
+            };
+            (canonical, info)
+        }
+    };
     let self_pid = std::process::id();
-    let mount_dev = match mount_at(&root)? {
-        MountState::Fuse => Some(std::fs::metadata(&root)?.dev()),
-        MountState::Absent | MountState::OtherFs => None,
-    };
-    // A reference counts unless the mount is active and it resolves to a
-    // different device (the shadowed backing tree).
-    let holds = |link: &str| match mount_dev {
-        None => true,
-        Some(dev) => std::fs::metadata(link).map(|m| m.dev() == dev).unwrap_or(true),
-    };
     let mut holders: Vec<(u32, String, u64)> = Vec::new();
-    let mut rounds = 0;
+    let mut rounds = 0usize;
     loop {
         rounds += 1;
         holders.clear();
         let mut unstable = false;
-        for pid in list_pids()? {
+        for (idx, pid) in list_pids()?.into_iter().enumerate() {
+            if let Some(limit) = budget {
+                if idx & 31 == 0 && start.elapsed() >= limit {
+                    return Ok(None);
+                }
+            }
             if pid == self_pid {
                 continue;
             }
@@ -638,7 +704,7 @@ pub fn busy_holders(root: &Path) -> io::Result<Vec<(u32, String)>> {
             if let Ok(Some(cwd)) = provenance::proc_link(pid, "cwd") {
                 let cwd = provenance::strip_deleted(&cwd).to_string();
                 if provenance::under_root(&root, Path::new(&cwd))
-                    && holds(&format!("/proc/{pid}/cwd"))
+                    && cwd_holds_mount(pid, mount_info)
                 {
                     holders.push((pid, format!("cwd {cwd}"), starttime));
                 }
@@ -652,13 +718,21 @@ pub fn busy_holders(root: &Path) -> io::Result<Vec<(u32, String)>> {
                     {
                         let target = provenance::strip_deleted(&target).to_string();
                         if provenance::under_root(&root, Path::new(&target))
-                            && holds(&format!("/proc/{pid}/fd/{name_str}"))
+                            && fd_holds_mount(pid, &name_str, mount_info)
                         {
                             holders.push((pid, format!("fd {name_str} -> {target}"), starttime));
                         }
                     }
                 }
             }
+        }
+        if max_rounds <= 1 {
+            // Best-effort single pass: drop PIDs that exited or recycled
+            // during the scan rather than redoing the entire /proc walk.
+            holders.retain(|(pid, _, starttime)| {
+                provenance::proc_starttime(*pid) == Some(*starttime)
+            });
+            break;
         }
         // PID-start identity check: a holder whose PID vanished or was
         // recycled between scan and decision invalidates this round.
@@ -671,7 +745,7 @@ pub fn busy_holders(root: &Path) -> io::Result<Vec<(u32, String)>> {
                 }
             }
         }
-        if !unstable || rounds >= 3 {
+        if !unstable || rounds >= max_rounds {
             break;
         }
     }
@@ -680,7 +754,69 @@ pub fn busy_holders(root: &Path) -> io::Result<Vec<(u32, String)>> {
         .map(|(pid, desc, _)| (pid, desc))
         .collect();
     out.sort();
-    Ok(out)
+    Ok(Some(out))
+}
+
+fn cwd_holds_mount(pid: u32, mount_info: Option<(u64, u32, u32)>) -> bool {
+    let Some((_, dev_major, dev_minor)) = mount_info else {
+        return true;
+    };
+    path_matches_dev(&format!("/proc/{pid}/cwd"), dev_major, dev_minor)
+}
+
+fn fd_holds_mount(pid: u32, fd_name: &str, mount_info: Option<(u64, u32, u32)>) -> bool {
+    let Some((mount_id, dev_major, dev_minor)) = mount_info else {
+        return true;
+    };
+    // Pure kernel procfs check: `/proc/<pid>/fdinfo/<fd>` reports `mnt_id:`
+    // directly from the open file description without issuing any FUSE RPC.
+    match fd_mnt_id(pid, fd_name) {
+        Ok(Some(id)) => id == mount_id,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Ok(None) | Err(_) => {
+            path_matches_dev(&format!("/proc/{pid}/fd/{fd_name}"), dev_major, dev_minor)
+        }
+    }
+}
+
+fn fd_mnt_id(pid: u32, fd_name: &str) -> io::Result<Option<u64>> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd_name}"))?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("mnt_id:") {
+            return Ok(rest.trim().parse::<u64>().ok());
+        }
+    }
+    Ok(None)
+}
+
+fn path_matches_dev(link: &str, dev_major: u32, dev_minor: u32) -> bool {
+    let Ok(c_path) = CString::new(link) else {
+        return true;
+    };
+    let mut stx: libc::statx = unsafe { std::mem::zeroed() };
+    // `AT_STATX_DONT_SYNC` reads the kernel inode's cached superblock device
+    // (`i_sb->s_dev`) without sending a synchronous `FUSE_GETATTR` request
+    // back into our own daemon.
+    let rc = unsafe {
+        libc::statx(
+            libc::AT_FDCWD,
+            c_path.as_ptr(),
+            libc::AT_STATX_DONT_SYNC,
+            libc::STATX_BASIC_STATS,
+            &mut stx,
+        )
+    };
+    if rc == 0 {
+        return stx.stx_dev_major == dev_major && stx.stx_dev_minor == dev_minor;
+    }
+    let err = io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::ENOENT | libc::ESRCH) => false,
+        Some(libc::ENOSYS) => std::fs::metadata(link)
+            .map(|m| m.dev() == libc::makedev(dev_major, dev_minor))
+            .unwrap_or(false),
+        _ => true,
+    }
 }
 
 fn list_pids() -> io::Result<Vec<u32>> {

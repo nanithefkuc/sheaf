@@ -223,3 +223,16 @@ fn nested_rule_file_registered_and_live() {
     assert!(c.take_rules_invalidated());
     assert_eq!(class(&c, &root, "sub/x.tmp", false), PathClass::Tracked);
 }
+
+#[test]
+fn ignored_top_dir_short_circuits_deep_nested_paths() {
+    let (_d, c, root) = setup(&[(".gitignore", "/target\n")]);
+    assert_eq!(
+        class(&c, &root, "target/llvm-cov-target/debug/deps/a.profraw", false),
+        PathClass::Volatile
+    );
+    assert_eq!(
+        class(&c, &root, "src/target/file.rs", false),
+        PathClass::Tracked
+    );
+}

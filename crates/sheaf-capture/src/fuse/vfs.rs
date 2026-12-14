@@ -1357,11 +1357,13 @@ impl FuseVfs {
                 let h = st.handles.get(fh).ok_or_else(|| err(libc::EINVAL))?;
                 (h.nodeid, h.snapshot())
             };
+            let had_pending = st.pending.contains_key(&nodeid);
             // §4.4: fsync is a capture point. Prepare the exact image; the
             // delivery loop commits it (handlers never wait on the store,
             // see `DeliveryWake`). A failed delivery stays re-triable.
             st.capture_inode(nodeid, Some(snap), CaptureBoundary::Fsync, false)?;
-            (true, !st.is_daemon_task(pid))
+            let wake = !st.outbox_is_empty() || (!had_pending && st.pending.contains_key(&nodeid));
+            (wake, !st.is_daemon_task(pid))
         };
         if prepared && deliver {
             self.request_delivery();
@@ -1407,13 +1409,16 @@ impl FuseVfs {
                     .map(|r| r.writable_handles == 0)
                     .unwrap_or(true);
                 if last {
+                    let had_pending = st.pending.contains_key(&nodeid);
                     // §4.4: release of the last write-capable handle is a
                     // capture point: prepare the exact image now; the
                     // delivery loop commits it. Daemon materialisation
                     // releases never request delivery.
                     st.capture_inode(nodeid, Some(snap), CaptureBoundary::LastRelease, false)?;
-                    let deliver = !st.is_daemon_task(pid);
-                    (h, true, deliver)
+                    let wake =
+                        !st.outbox_is_empty() || (!had_pending && st.pending.contains_key(&nodeid));
+                    let deliver = wake && !st.is_daemon_task(pid);
+                    (h, wake, deliver)
                 } else {
                     (h, false, false)
                 }
@@ -1474,8 +1479,9 @@ impl FuseVfs {
                 warn!(errno = e.raw_os_error(), "mkdir capture failed; retained for retry");
             }
         }
+        let deliver = !is_daemon && !st.outbox_is_empty();
         drop(st);
-        if !is_daemon {
+        if deliver {
             self.request_delivery();
         }
         Ok((nodeid, FuseAttr::from_stat(nodeid, &s)))
@@ -1513,7 +1519,7 @@ impl FuseVfs {
             }
             remove_path_from_inode(&mut st, nodeid, Some(key), &path);
         }
-        let deliver = !st.is_daemon_task(pid);
+        let deliver = !st.is_daemon_task(pid) && !st.outbox_is_empty();
         drop(st);
         if deliver {
             self.request_delivery();
@@ -1546,12 +1552,22 @@ impl FuseVfs {
             rec.new_since_mount = true;
         }
         // First observation via the settle pipeline (rename correlation can
-        // consume it before it ever reaches the sink).
-        let due = Instant::now() + Duration::from_millis(st.options.settle_ms);
-        st.pending.insert(nodeid, PendingObs { due, drift: false });
-        let attribution = st.attribute(pid);
-        if let Some(rec) = st.inodes.get_mut(&nodeid) {
-            rec.last_writer = Some(attribution);
+        // consume it before it ever reaches the sink). Skip ignored/excluded
+        // paths so they never wake the reconcile loop.
+        let scheduled = if !st.skip_capture_for_path(&path, false, None) {
+            let due = Instant::now() + Duration::from_millis(st.options.settle_ms);
+            st.pending.insert(nodeid, PendingObs { due, drift: false });
+            let attribution = st.attribute(pid);
+            if let Some(rec) = st.inodes.get_mut(&nodeid) {
+                rec.last_writer = Some(attribution);
+            }
+            !st.is_daemon_task(pid)
+        } else {
+            false
+        };
+        drop(st);
+        if scheduled {
+            self.request_delivery();
         }
         Ok((nodeid, FuseAttr::from_stat(nodeid, &s)))
     }
@@ -1586,7 +1602,8 @@ impl FuseVfs {
             // hard-ignore) applies exactly as for any tracked path.
             let mut prepared = false;
             let kind = NodeKind::from_mode(s.st_mode);
-            if kind.is_content() {
+            let dst_size = Some(s.st_size.max(0) as u64);
+            if kind.is_content() && !st.skip_capture_for_path(&dst_path, false, dst_size) {
                 if let Ok(bytes) = st.read_image(ino) {
                     let attribution = st.attribute(pid);
                     let (prov, base) = st.episode_provenance(&attribution, &dst_path);
@@ -1611,7 +1628,7 @@ impl FuseVfs {
                         },
                         new_proj,
                     );
-                    prepared = true;
+                    prepared = !st.outbox_is_empty();
                 }
             }
             (s, prepared && !st.is_daemon_task(pid))
@@ -1799,56 +1816,62 @@ impl FuseVfs {
             } else if dst_new_kind.is_content() {
                 // Pattern 2/8: dst overwritten by the rename. Read the exact
                 // post-rename image and emit the content save onto dst (dst
-                // keeps its FileId; the temp never gets one).
-                let old_proj = dst_old_nodeid
-                    .and_then(|n| st.rec_of(n))
-                    .and_then(|r| r.projection.clone());
-                match st.read_image(moved_nodeid) {
-                    Ok(bytes) => {
-                        let new_proj = super::inodes::Projection {
-                            hash: hash_image(&bytes),
-                            size: bytes.len() as u64,
-                            mode: dst_new_stat.st_mode,
-                            kind: dst_new_kind,
-                        };
-                        if old_proj.as_ref() != Some(&new_proj) {
-                            let (prov, base) = st.episode_provenance(&content_attribution, &dst_path);
-                            st.queue_upsert(
-                                moved_nodeid,
-                                dst_path.clone(),
-                                bytes,
-                                dst_new_kind == NodeKind::Symlink,
-                                dst_new_stat.st_mode,
-                                CaptureMeta {
-                                    actor: content_attribution.actor.clone(),
-                                    session: content_attribution.session.clone(),
-                                    read_base: base,
-                                    op_group: None,
-                                    provenance: prov,
-                                },
-                                new_proj,
-                            );
-                        }
-                        // Pattern 8: a tracked source dropped its FileId at
-                        // dst — record the src removal in the same batch.
-                        let src_tracked = src_snapshot
-                            .map(|(_, has_proj, ..)| has_proj)
-                            .unwrap_or(false);
-                        if src_tracked && !src_is_dir {
-                            let ev = CaptureEvent::Remove {
-                                path: src_path.clone(),
-                                meta: meta_of(&attribution, Provenance::Unknown),
+                // keeps its FileId; the temp never gets one). Skip reading
+                // and hashing when `dst_path` is excluded from Sheets and the
+                // volatile ring (e.g. atomic temp swaps inside `target/`).
+                let dst_size = Some(dst_new_stat.st_size.max(0) as u64);
+                let skip_dst = st.skip_capture_for_path(&dst_path, false, dst_size);
+                if !skip_dst {
+                    let old_proj = dst_old_nodeid
+                        .and_then(|n| st.rec_of(n))
+                        .and_then(|r| r.projection.clone());
+                    match st.read_image(moved_nodeid) {
+                        Ok(bytes) => {
+                            let new_proj = super::inodes::Projection {
+                                hash: hash_image(&bytes),
+                                size: bytes.len() as u64,
+                                mode: dst_new_stat.st_mode,
+                                kind: dst_new_kind,
                             };
-                            log_structural(&mut st, &ev);
+                            if old_proj.as_ref() != Some(&new_proj) {
+                                let (prov, base) = st.episode_provenance(&content_attribution, &dst_path);
+                                st.queue_upsert(
+                                    moved_nodeid,
+                                    dst_path.clone(),
+                                    bytes,
+                                    dst_new_kind == NodeKind::Symlink,
+                                    dst_new_stat.st_mode,
+                                    CaptureMeta {
+                                        actor: content_attribution.actor.clone(),
+                                        session: content_attribution.session.clone(),
+                                        read_base: base,
+                                        op_group: None,
+                                        provenance: prov,
+                                    },
+                                    new_proj,
+                                );
+                            }
                         }
-                        // Any pending first-save of the source is consumed
-                        // by this save (temp never gets a FileId).
-                        st.pending.remove(&moved_nodeid);
-                    }
-                    Err(e) => {
-                        warn!(errno = e.raw_os_error(), "rename: post-rename image unreadable");
+                        Err(e) => {
+                            warn!(errno = e.raw_os_error(), "rename: post-rename image unreadable");
+                        }
                     }
                 }
+                // Pattern 8: a tracked source dropped its FileId at
+                // dst — record the src removal in the same batch.
+                let src_tracked = src_snapshot
+                    .map(|(_, has_proj, ..)| has_proj)
+                    .unwrap_or(false);
+                if src_tracked && !src_is_dir {
+                    let ev = CaptureEvent::Remove {
+                        path: src_path.clone(),
+                        meta: meta_of(&attribution, Provenance::Unknown),
+                    };
+                    log_structural(&mut st, &ev);
+                }
+                // Any pending first-save of the source is consumed
+                // by this save (temp never gets a FileId).
+                st.pending.remove(&moved_nodeid);
             }
         } else {
             // dst is new.
@@ -1867,7 +1890,10 @@ impl FuseVfs {
                     // mount-created temp): correlate it onto dst now; the
                     // temp never gets a FileId.
                     st.pending.remove(&moved_nodeid);
-                    if dst_new_kind.is_content() {
+                    let dst_size = Some(dst_new_stat.st_size.max(0) as u64);
+                    if dst_new_kind.is_content()
+                        && !st.skip_capture_for_path(&dst_path, false, dst_size)
+                    {
                         if let Ok(bytes) = st.read_image(moved_nodeid) {
                             let new_proj = super::inodes::Projection {
                                 hash: hash_image(&bytes),
@@ -1896,7 +1922,10 @@ dst_path.clone(),
                 }
                 None => {
                     // Unobserved source into a new path: first observation.
-                    if dst_new_kind.is_content() {
+                    let dst_size = Some(dst_new_stat.st_size.max(0) as u64);
+                    if dst_new_kind.is_content()
+                        && !st.skip_capture_for_path(&dst_path, false, dst_size)
+                    {
                         if let Ok(bytes) = st.read_image(moved_nodeid) {
                             let new_proj = super::inodes::Projection {
                                 hash: hash_image(&bytes),
@@ -1937,8 +1966,11 @@ dst_path.clone(),
         // did not initiate (materialization writes, bypass drift).
         // Queued structural/content observations are committed by the
         // delivery loop, never inside this handler.
+        let deliver = !st.outbox_is_empty();
         drop(st);
-        self.request_delivery();
+        if deliver {
+            self.request_delivery();
+        }
         Ok(())
     }
 

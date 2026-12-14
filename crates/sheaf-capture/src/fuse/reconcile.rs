@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use fuser::Notifier;
 use tracing::{debug, warn};
 
+use crate::classifier::{Classifier, PathClass};
 use crate::{CaptureEvent, CaptureMeta, Provenance};
 
 use super::backing::{Backing, is_hard_ignored};
@@ -41,6 +42,8 @@ const IMPORT_BATCH: usize = 64;
 fn walk_backing_unlocked(
     backing: &Backing,
     stop: &AtomicBool,
+    classifier: &Classifier,
+    max_volatile_file_bytes: u64,
 ) -> std::io::Result<(Vec<WalkEntry>, bool, Vec<(PathBuf, InoKey, Arc<std::os::fd::OwnedFd>)>)> {
     let mut stack: Vec<PathBuf> = vec![PathBuf::new()];
     let mut entries = Vec::new();
@@ -91,7 +94,24 @@ fn walk_backing_unlocked(
             let path = FuseState::join_name(&dir, &e.name);
             let kind = NodeKind::from_mode(st.st_mode);
             let observed = Observed::from_stat(&st);
-            if kind == NodeKind::Directory {
+            let is_dir = kind == NodeKind::Directory;
+            // Skip hard-ignored subtrees and git-ignored heavy trees
+            // (`volatile.exclude`, e.g. `target/`, `node_modules/`), as well
+            // as oversized volatile files (> `max_volatile_file_bytes`): they
+            // never receive Sheets or recovery-ring entries (§4.3).
+            let class = classifier.classify(&classifier.root().join(&path), is_dir);
+            match class {
+                PathClass::HardIgnored => continue,
+                PathClass::Volatile => {
+                    if classifier.ring_excluded(&path)
+                        || (!is_dir && observed.size > max_volatile_file_bytes)
+                    {
+                        continue;
+                    }
+                }
+                PathClass::Tracked | PathClass::Litter => {}
+            }
+            if is_dir {
                 stack.push(path.clone());
             }
             entries.push(WalkEntry {
@@ -155,7 +175,13 @@ impl FuseState {
         if self.import_done {
             return Ok(());
         }
-        let (raw, complete, _dir_fds) = walk_backing_unlocked(&self.backing, &self.stop)?;
+        let walk_classifier = Classifier::with_pinned_backing_root(self.alias_root(), &self.options);
+        let (raw, complete, _dir_fds) = walk_backing_unlocked(
+            &self.backing,
+            &self.stop,
+            &walk_classifier,
+            self.options.max_volatile_file_bytes,
+        )?;
         let out = self.classify_walk(raw, complete, WalkMode::Import);
         self.finish_import(out.entries);
         self.import_done = true;
@@ -167,14 +193,25 @@ impl FuseState {
     /// reads, and BLAKE3 hashing WITHOUT holding `Mutex<FuseState>`, so live
     /// FUSE requests (`lookup`, `open`, `read`) never stall on startup import.
     pub fn run_import_pass_unlocked(state: &Arc<Mutex<FuseState>>) -> std::io::Result<()> {
-        let (backing, stop) = {
+        let (backing, stop, alias_root, options) = {
             let st = state_lock(state);
             if st.import_done {
                 return Ok(());
             }
-            (st.backing.clone(), st.stop.clone())
+            (
+                st.backing.clone(),
+                st.stop.clone(),
+                st.alias_root().to_path_buf(),
+                st.options.clone(),
+            )
         };
-        let (raw, complete, dir_fds) = walk_backing_unlocked(&backing, &stop)?;
+        let walk_classifier = Classifier::with_pinned_backing_root(&alias_root, &options);
+        let (raw, complete, dir_fds) = walk_backing_unlocked(
+            &backing,
+            &stop,
+            &walk_classifier,
+            options.max_volatile_file_bytes,
+        )?;
         // Brief lock: classify entries and baseline discovered inodes.
         let to_read: Vec<(u64, PathBuf, Observed, NodeKind, u32)> = {
             let mut st = state_lock(state);
@@ -274,7 +311,13 @@ impl FuseState {
         if !self.import_done {
             return Ok(());
         }
-        let (raw, complete, _dir_fds) = walk_backing_unlocked(&self.backing, &self.stop)?;
+        let walk_classifier = Classifier::with_pinned_backing_root(self.alias_root(), &self.options);
+        let (raw, complete, _dir_fds) = walk_backing_unlocked(
+            &self.backing,
+            &self.stop,
+            &walk_classifier,
+            self.options.max_volatile_file_bytes,
+        )?;
         let out = self.classify_walk(raw, complete, WalkMode::Reconcile);
         self.finish_reconcile(out);
         Ok(())
@@ -284,14 +327,25 @@ impl FuseState {
     /// directory walk outside `Mutex<FuseState>` and acquires the lock only
     /// to diff and process detected changes.
     pub fn run_reconcile_pass_unlocked(state: &Arc<Mutex<FuseState>>) -> std::io::Result<()> {
-        let (backing, stop) = {
+        let (backing, stop, alias_root, options) = {
             let st = state_lock(state);
             if !st.import_done {
                 return Ok(());
             }
-            (st.backing.clone(), st.stop.clone())
+            (
+                st.backing.clone(),
+                st.stop.clone(),
+                st.alias_root().to_path_buf(),
+                st.options.clone(),
+            )
         };
-        let (raw, complete, _dir_fds) = walk_backing_unlocked(&backing, &stop)?;
+        let walk_classifier = Classifier::with_pinned_backing_root(&alias_root, &options);
+        let (raw, complete, _dir_fds) = walk_backing_unlocked(
+            &backing,
+            &stop,
+            &walk_classifier,
+            options.max_volatile_file_bytes,
+        )?;
         let mut st = state_lock(state);
         let out = st.classify_walk(raw, complete, WalkMode::Reconcile);
         st.finish_reconcile(out);
@@ -514,15 +568,17 @@ impl FuseState {
         }
 
         // 2. Removals: records whose primary path was not visited.
+        self.refresh_classifier_rules();
         let mut removed: Vec<(u64, PathBuf)> = Vec::new();
         for (nodeid, rec) in &self.inodes {
             if *nodeid == self.root_nodeid {
                 continue;
             }
             if let Some(p) = &rec.primary_path {
-                if Self::path_hard_ignored(p) {
-                    // Hard-ignored records are never reconciled or removed
-                    // (§4.3); they pass through safely.
+                if self.skip_capture_for_path_cached(p, rec.kind == NodeKind::Directory, None) {
+                    // Hard-ignored and git-ignored ring-excluded records are
+                    // skipped by the walk (§4.3); never re-stat or emit
+                    // removals for them.
                     continue;
                 }
                 if !out.visited.contains(p) && !rec.unlinked {
@@ -616,7 +672,13 @@ impl FuseState {
                     // hardlink name. Classification (volatile ring / litter
                     // grace / hard-ignore) applies inside queue_upsert.
                     if let Some(kind) = self.rec_of(nodeid).map(|r| r.kind) {
-                        if kind.is_content() {
+                        let obs_size = self
+                            .rec_of(nodeid)
+                            .and_then(|r| r.observed.as_ref())
+                            .map(|o| o.size);
+                        if kind.is_content()
+                            && !self.skip_capture_for_path(&new_path, false, obs_size)
+                        {
                             if let Ok(bytes) = self.read_image(nodeid) {
                                 let mode = self.rec_of(nodeid).map(|r| r.mode).unwrap_or(0);
                                 let new_proj = Projection {
