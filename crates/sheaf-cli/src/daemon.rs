@@ -122,6 +122,19 @@ pub fn status(root: &Path, json_mode: bool) -> Result<(), CliError> {
     report::print_result("status", &result, json_mode)
 }
 
+/// Maximum size of `.sheaf/run/sheafd.log` before rotating to `sheafd.log.1`
+/// on daemon start (keeps total daemon logs bounded at ~10 MiB).
+const MAX_DAEMON_LOG_BYTES: u64 = 5 * 1024 * 1024;
+
+fn rotate_daemon_log_if_large(log_path: &Path) {
+    if let Ok(meta) = std::fs::metadata(log_path) {
+        if meta.len() >= MAX_DAEMON_LOG_BYTES {
+            let rotated = log_path.with_extension("log.1");
+            let _ = std::fs::rename(log_path, &rotated);
+        }
+    }
+}
+
 /// Spawn `sheafd run --root ROOT --backend watcher`, detached into its own
 /// process group. Its output goes to `.sheaf/run/sheafd.log`, never to the
 /// CLI's stdio: an inherited pipe would stay open for the daemon's lifetime
@@ -135,6 +148,7 @@ fn spawn_sheafd(sheafd: &Path, root: &Path) -> Result<Child, CliError> {
         CliError::new("io", format!("daemon log {}: {err}", log_path.display()))
     };
     std::fs::create_dir_all(&run_dir).map_err(log_err)?;
+    rotate_daemon_log_if_large(&log_path);
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)

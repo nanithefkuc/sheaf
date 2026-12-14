@@ -834,6 +834,12 @@ pub fn reconcile_loop(
     }
     let interval_secs = { state_lock(&state).options.reconcile_interval_s.max(1) };
     let mut next_reconcile = Instant::now() + Duration::from_secs(interval_secs);
+    // Exponential backoff + 30 s log rate-limiting for failing outbox drains
+    // so a wedged or busy sink never spins at 200 Hz or floods sheafd.log.
+    let mut drain_backoff_ms: u64 = 0;
+    let mut next_drain_retry: Option<Instant> = None;
+    let mut last_drain_warn: Option<Instant> = None;
+    let mut suppressed_drain_warns: u64 = 0;
     // Give `mount_fuse`'s `seed_projection_tracking()` a brief head start so
     // `run_import_pass_unlocked` observes the seeded store projections and
     // skips queueing redundant no-op upserts on mount.
@@ -867,8 +873,43 @@ pub fn reconcile_loop(
         // Deliver queued observations with no state lock held across sink
         // calls: the durable store commit may need filesystem responses to
         // finish, and those responses must not block on the commit.
-        if let Err(e) = FuseState::drain(&state) {
-            warn!(errno = e.raw_os_error(), "outbox drain failed; retained for retry");
+        let now = Instant::now();
+        if next_drain_retry.is_none_or(|t| now >= t) {
+            match FuseState::drain(&state) {
+                Ok(()) => {
+                    drain_backoff_ms = 0;
+                    next_drain_retry = None;
+                    last_drain_warn = None;
+                    suppressed_drain_warns = 0;
+                }
+                Err(e) => {
+                    drain_backoff_ms = if drain_backoff_ms == 0 {
+                        50
+                    } else {
+                        (drain_backoff_ms.saturating_mul(2)).min(5_000)
+                    };
+                    next_drain_retry = Some(now + Duration::from_millis(drain_backoff_ms));
+                    let should_log = match last_drain_warn {
+                        Some(prev) if now.duration_since(prev) < Duration::from_secs(30) => {
+                            suppressed_drain_warns = suppressed_drain_warns.saturating_add(1);
+                            false
+                        }
+                        _ => {
+                            last_drain_warn = Some(now);
+                            true
+                        }
+                    };
+                    if should_log {
+                        let suppressed = std::mem::take(&mut suppressed_drain_warns);
+                        warn!(
+                            errno = e.raw_os_error(),
+                            backoff_ms = drain_backoff_ms,
+                            suppressed,
+                            "outbox drain failed; retained for retry"
+                        );
+                    }
+                }
+            }
         }
         // Flush queued kernel-cache invalidations (lock-free sends; see
         // [`FuseState::flush_invalidations`] for why they are never sent
@@ -880,6 +921,9 @@ pub fn reconcile_loop(
             let mut next = next_reconcile;
             if let Some(d) = st.next_action_deadline() {
                 next = next.min(d);
+            }
+            if let Some(retry_at) = next_drain_retry {
+                next = next.min(retry_at);
             }
             sleep_for = next
                 .saturating_duration_since(Instant::now())
