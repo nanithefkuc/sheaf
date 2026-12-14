@@ -104,8 +104,9 @@ pub struct InodeRec {
     /// Kernel-side lookup references (bookkeeping only).
     pub nlookup: u64,
     pub observed: Option<Observed>,
-    /// Content projection (files and symlinks only).
-    pub projection: Option<Projection>,
+    /// Content projection (files and symlinks only; boxed so directories and
+    /// ignored inodes don't pay the inline size).
+    pub projection: Option<Box<Projection>>,
     pub kind: NodeKind,
     /// `st_mode` as last observed.
     pub mode: u32,
@@ -121,14 +122,15 @@ pub struct InodeRec {
     pub new_since_mount: bool,
     /// Path removed through this backend (unlink/rmdir/overwrite).
     pub unlinked: bool,
-    /// Attribution of the last through-the-mount writer.
-    pub last_writer: Option<super::provenance::Attribution>,
+    /// Attribution of the last through-the-mount writer (boxed to keep
+    /// `InodeRec` compact).
+    pub last_writer: Option<Box<super::provenance::Attribution>>,
     pub last_capture: Option<std::time::Instant>,
     /// Verified-clean content snapshot: when an inode's bytes were hashed and
     /// proved equal to a committed projection at this exact `Observed` stat,
     /// subsequent `O_RDONLY` opens with matching `fstat` can safely use
     /// `FOPEN_KEEP_CACHE` without re-hashing while preserving §4.6 read proof.
-    pub verified_clean: Option<(Observed, super::CommittedProjection)>,
+    pub verified_clean: Option<Box<(Observed, super::CommittedProjection)>>,
 }
 
 impl InodeRec {
@@ -156,6 +158,20 @@ impl InodeRec {
 
     pub fn has_live_handles(&self, handles: &HashMap<u64, super::handles::HandleRec>) -> bool {
         handles.values().any(|h| h.nodeid == self.nodeid)
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::InodeRec;
+
+    #[test]
+    fn inode_rec_stays_compact() {
+        assert!(
+            std::mem::size_of::<InodeRec>() <= 192,
+            "InodeRec grew unexpectedly: {} bytes",
+            std::mem::size_of::<InodeRec>()
+        );
     }
 }
 

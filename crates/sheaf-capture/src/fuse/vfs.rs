@@ -835,6 +835,7 @@ impl FuseVfs {
         let nodeid = st.alloc_nodeid(key, kind, s.st_mode);
         {
             let rec = st.inodes.get_mut(&nodeid).unwrap();
+            rec.nlookup = rec.nlookup.saturating_add(1);
             rec.observed = Some(Observed::from_stat(&s));
             rec.mode = s.st_mode;
             rec.kind = kind;
@@ -1464,6 +1465,7 @@ impl FuseVfs {
         let kind = NodeKind::from_mode(s.st_mode);
         let nodeid = st.alloc_nodeid(key, kind, s.st_mode);
         if let Some(rec) = st.inodes.get_mut(&nodeid) {
+            rec.nlookup = rec.nlookup.saturating_add(1);
             rec.observed = Some(Observed::from_stat(&s));
             rec.mode = s.st_mode;
             rec.kind = kind;
@@ -1547,6 +1549,7 @@ impl FuseVfs {
         let kind = NodeKind::from_mode(s.st_mode);
         let nodeid = st.alloc_nodeid(key, kind, s.st_mode);
         if let Some(rec) = st.inodes.get_mut(&nodeid) {
+            rec.nlookup = rec.nlookup.saturating_add(1);
             rec.observed = Some(Observed::from_stat(&s));
             rec.mode = s.st_mode;
             rec.kind = kind;
@@ -1563,7 +1566,7 @@ impl FuseVfs {
             st.pending.insert(nodeid, PendingObs { due, drift: false });
             let attribution = st.attribute(pid);
             if let Some(rec) = st.inodes.get_mut(&nodeid) {
-                rec.last_writer = Some(attribution);
+                rec.last_writer = Some(Box::new(attribution));
             }
             !st.is_daemon_task(pid)
         } else {
@@ -1591,6 +1594,7 @@ impl FuseVfs {
             st.backing.link(&src_path, &dst_path)?;
             let s = st.backing.stat(&dst_path, true)?;
             if let Some(r) = st.inodes.get_mut(&ino) {
+                r.nlookup = r.nlookup.saturating_add(1);
                 if r.primary_path.is_none() {
                     r.primary_path = Some(dst_path.clone());
                 } else if r.primary_path.as_deref() != Some(dst_path.as_path())
@@ -1669,6 +1673,7 @@ impl FuseVfs {
         let kind = NodeKind::from_mode(s.st_mode);
         let nodeid = st.alloc_nodeid(key, kind, s.st_mode);
         if let Some(rec) = st.inodes.get_mut(&nodeid) {
+            rec.nlookup = rec.nlookup.saturating_add(1);
             rec.observed = Some(Observed::from_stat(&s));
             rec.mode = s.st_mode;
             rec.kind = kind;
@@ -1753,7 +1758,7 @@ impl FuseVfs {
             r.kind,
             r.projection.is_some(),
             r.primary_path.clone(),
-            r.last_writer.clone(),
+            r.last_writer.as_deref().cloned(),
         ));
         let dst_existed = dst_stat.is_some();
         let dst_old_was_dir = dst_stat
@@ -1828,7 +1833,7 @@ impl FuseVfs {
                 if !skip_dst {
                     let old_proj = dst_old_nodeid
                         .and_then(|n| st.rec_of(n))
-                        .and_then(|r| r.projection.clone());
+                        .and_then(|r| r.projection.as_deref().cloned());
                     match st.read_image(moved_nodeid) {
                         Ok(bytes) => {
                             let new_proj = super::inodes::Projection {
@@ -2008,16 +2013,16 @@ dst_path.clone(),
         let dst_nodeid = dst_key.and_then(|k| st.by_key.get(&k).copied());
         let src_old_proj = src_nodeid
             .and_then(|n| st.rec_of(n))
-            .and_then(|r| r.projection.clone());
+            .and_then(|r| r.projection.as_deref().cloned());
         let dst_old_proj = dst_nodeid
             .and_then(|n| st.rec_of(n))
-            .and_then(|r| r.projection.clone());
+            .and_then(|r| r.projection.as_deref().cloned());
         let src_last_writer = src_nodeid
             .and_then(|n| st.rec_of(n))
-            .and_then(|r| r.last_writer.clone());
+            .and_then(|r| r.last_writer.as_deref().cloned());
         let dst_last_writer = dst_nodeid
             .and_then(|n| st.rec_of(n))
-            .and_then(|r| r.last_writer.clone());
+            .and_then(|r| r.last_writer.as_deref().cloned());
 
         let attribution = st.attribute(pid);
         let is_daemon = st.is_daemon_task(pid);

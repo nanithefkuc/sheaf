@@ -512,27 +512,63 @@ impl FuseState {
         self.inodes.get(&nodeid)
     }
 
-    /// Reaps `nodeid` from `inodes` (and `by_key`, if still pointing at it)
-    /// when the inode is completely dead: unlinked with no remaining paths,
-    /// kernel `nlookup == 0`, no open file or dir handles, and no pending
-    /// capture. Live inodes are always retained to avoid nodeid/projection
-    /// churn.
-    pub(crate) fn reap_dead_inode(&mut self, nodeid: u64) -> bool {
-        if nodeid == self.root_nodeid {
-            return false;
-        }
-        let Some(rec) = self.inodes.get(&nodeid) else {
-            return false;
-        };
-        if !rec.unlinked
-            || rec.primary_path.is_some()
-            || !rec.extra_paths.is_empty()
+    /// True when `rec` can be removed from `self.inodes` without losing any
+    /// live kernel reference or tracked projection:
+    /// 1. Unlinked, pathless, `nlookup == 0`, no open handles or pending work.
+    /// 2. Live, `nlookup == 0`, no open handles/pending/projection/dirty state,
+    ///    and every known path is hard-ignored or ring-excluded (e.g. `target/`,
+    ///    `.git/`, `.sheaf/views/`). Such inodes never carry Sheets or
+    ///    projections, so reaping them on `FORGET` keeps `self.inodes` bounded
+    ///    by the tracked tree rather than build-directory size.
+    fn is_reapable_inode(&self, nodeid: u64, rec: &InodeRec) -> bool {
+        if nodeid == self.root_nodeid
             || rec.nlookup > 0
             || rec.writable_handles > 0
             || self.pending.contains_key(&nodeid)
             || self.handles.any_on(nodeid).is_some()
             || self.dir_snaps.values().any(|s| s.nodeid == nodeid)
         {
+            return false;
+        }
+        if rec.unlinked && rec.primary_path.is_none() && rec.extra_paths.is_empty() {
+            return true;
+        }
+        if rec.projection.is_some() || rec.verified_clean.is_some() || rec.dirty {
+            return false;
+        }
+        let is_dir = rec.kind == NodeKind::Directory;
+        let primary_ignored = rec
+            .primary_path
+            .as_deref()
+            .is_some_and(|p| self.skip_capture_for_path_cached(p, is_dir, None));
+        primary_ignored
+            && rec
+                .extra_paths
+                .iter()
+                .all(|p| self.skip_capture_for_path_cached(p, is_dir, None))
+    }
+
+    fn maybe_shrink_inode_tables(&mut self) {
+        let len = self.inodes.len();
+        if self.inodes.capacity() > 4096 && self.inodes.capacity() > len.saturating_mul(4) {
+            let target = len.saturating_mul(2).max(1024);
+            self.inodes.shrink_to(target);
+        }
+        let key_len = self.by_key.len();
+        if self.by_key.capacity() > 4096 && self.by_key.capacity() > key_len.saturating_mul(4) {
+            let target = key_len.saturating_mul(2).max(1024);
+            self.by_key.shrink_to(target);
+        }
+    }
+
+    /// Reaps `nodeid` from `inodes` (and `by_key`, if still pointing at it)
+    /// when [`Self::is_reapable_inode`] holds. Live tracked inodes are always
+    /// retained to avoid nodeid/projection churn.
+    pub(crate) fn reap_dead_inode(&mut self, nodeid: u64) -> bool {
+        let Some(rec) = self.inodes.get(&nodeid) else {
+            return false;
+        };
+        if !self.is_reapable_inode(nodeid, rec) {
             return false;
         }
         let key = rec.key;
@@ -542,37 +578,30 @@ impl FuseState {
         }
         self.evict_fast_inode(nodeid);
         self.evict_dir_fd(nodeid);
+        self.maybe_shrink_inode_tables();
         true
     }
 
-    /// Sweeps any dead unlinked inodes (e.g. unlinked after `FORGET` or during
-    /// build churn) so `self.inodes` stays bounded by live tree size rather
-    /// than total lifetime creations.
+    /// Sweeps any reapable inodes (dead unlinked inodes and forgotten
+    /// ignored/ring-excluded inodes) and shrinks sparse inode tables so
+    /// `self.inodes` stays bounded by tracked tree size across heavy builds.
     pub(crate) fn reap_dead_inodes(&mut self) -> usize {
         let dead: Vec<u64> = self
             .inodes
             .iter()
-            .filter_map(|(&nodeid, rec)| {
-                if nodeid != self.root_nodeid
-                    && rec.unlinked
-                    && rec.primary_path.is_none()
-                    && rec.extra_paths.is_empty()
-                    && rec.nlookup == 0
-                    && rec.writable_handles == 0
-                    && !self.pending.contains_key(&nodeid)
-                    && self.handles.any_on(nodeid).is_none()
-                    && !self.dir_snaps.values().any(|s| s.nodeid == nodeid)
-                {
-                    Some(nodeid)
-                } else {
-                    None
-                }
-            })
+            .filter_map(|(&nodeid, rec)| self.is_reapable_inode(nodeid, rec).then_some(nodeid))
             .collect();
         let count = dead.len();
         for nodeid in dead {
-            self.reap_dead_inode(nodeid);
+            if let Some(rec) = self.inodes.remove(&nodeid) {
+                if self.by_key.get(&rec.key) == Some(&nodeid) {
+                    self.by_key.remove(&rec.key);
+                }
+                self.evict_fast_inode(nodeid);
+                self.evict_dir_fd(nodeid);
+            }
         }
+        self.maybe_shrink_inode_tables();
         count
     }
 
@@ -619,7 +648,7 @@ impl FuseState {
     ) {
         let (paths, fast_entry) = match self.inodes.get_mut(&nodeid) {
             Some(rec) if !rec.dirty && !rec.unlinked && rec.writable_handles == 0 => {
-                rec.verified_clean = Some((obs.clone(), committed));
+                rec.verified_clean = Some(Box::new((obs.clone(), committed)));
                 let mut ps = Vec::with_capacity(1 + rec.extra_paths.len());
                 if let Some(p) = &rec.primary_path {
                     ps.push(p.clone());
@@ -945,7 +974,7 @@ impl FuseState {
         self.evict_fast_inode(nodeid);
         if let Some(rec) = self.inodes.get_mut(&nodeid) {
             rec.verified_clean = None;
-            rec.last_writer = Some(attribution);
+            rec.last_writer = Some(Box::new(attribution));
             if daemon {
                 // §4.7: daemon materialization write through the visible
                 // path — the planner already knows; resync the projection
@@ -1193,7 +1222,7 @@ impl FuseState {
                 let revision = state.revision;
                 let verified = rec
                     .verified_clean
-                    .as_ref()
+                    .as_deref()
                     .is_some_and(|(v_obs, v_proj)| v_obs == obs && v_proj == committed);
                 if !verified {
                     return (false, None);
@@ -1401,7 +1430,7 @@ impl FuseState {
             return Ok(());
         }
         let new_since_mount = rec.new_since_mount && rec.projection.is_none();
-        let base = rec.projection.clone();
+        let base = rec.projection.as_deref().cloned();
         let path = rec
             .primary_path
             .clone()
@@ -1483,7 +1512,10 @@ impl FuseState {
             trigger
                 .as_ref()
                 .map(|t| t.attribution.clone())
-                .or_else(|| self.rec_of(nodeid).and_then(|r| r.last_writer.clone()))
+                .or_else(|| {
+                    self.rec_of(nodeid)
+                        .and_then(|r| r.last_writer.as_deref().cloned())
+                })
                 .unwrap_or_default()
         };
         let (provenance, read_base) =
@@ -1584,7 +1616,7 @@ impl FuseState {
     /// image.
     fn commit_capture(&mut self, c: CaptureCommit) {
         if let Some(rec) = self.inodes.get_mut(&c.nodeid) {
-            rec.projection = Some(c.new_proj);
+            rec.projection = Some(Box::new(c.new_proj));
             rec.dirty = false;
             rec.new_since_mount = false;
             rec.last_capture = Some(Instant::now());
@@ -1678,12 +1710,12 @@ impl FuseState {
                 if let Some(r) = self.inodes.get_mut(&nodeid) {
                     let kind = r.kind;
                     let mode = r.mode;
-                    r.projection = Some(Projection {
+                    r.projection = Some(Box::new(Projection {
                         hash: hash_image(&bytes),
                         size: bytes.len() as u64,
                         mode,
                         kind,
-                    });
+                    }));
                     r.daemon_pending = false;
                     r.dirty = false;
                 }
@@ -1828,7 +1860,7 @@ impl FuseState {
             mode: rec.mode,
             kind: rec.kind,
         };
-        if rec.projection.as_ref() == Some(&new_proj) {
+        if rec.projection.as_deref() == Some(&new_proj) {
             return Ok(());
         }
         let attribution = if drift {
@@ -1837,7 +1869,7 @@ impl FuseState {
                 session: None,
             }
         } else {
-            rec.last_writer.clone().unwrap_or_default()
+            rec.last_writer.as_deref().cloned().unwrap_or_default()
         };
         // First saves of mount-created files carry no read binding on the
         // emitting handle: at most Hint (the writer session's earliest
