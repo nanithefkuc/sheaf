@@ -30,7 +30,6 @@
 //! [`crate::fs::RealFs`].
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -53,14 +52,17 @@ use crate::blobs::{BlobStore, BlobStoreError};
 use crate::config::{ConfigError, StoreConfig};
 use crate::exec::{ExecError, ExecReport, Executor};
 use crate::format::{
-    FORMAT_FILE, FORMAT_MAGIC, FORMAT_MAJOR, FORMAT_MINOR, FormatError, FormatVersion, SHEAF_DIR,
-    SKELETON_DIRS,
+    FORMAT_FILE, FORMAT_MAGIC, FormatError, FormatVersion, OpenFormat, SHEAF_DIR, SKELETON_DIRS,
+    open_format_fs,
 };
-use crate::fs::Fs;
+#[cfg(all(test, unix))]
+use crate::format::{FORMAT_MAJOR, FORMAT_MINOR};
+use crate::fs::{Fs, ensure_dir_durable, os_str_to_bytes, write_new_durable};
 use crate::generation::{self, GenerationError, GenerationHeader};
 use crate::highwater::{Highwater, Watermark};
 use crate::materialize::MaterializeError;
 use crate::observations::{Observation, ObservationLog};
+use crate::profile::{PROFILE_FILE, StoreProfile};
 use crate::record::{ConsumeBy, DriftImage, ManifestImage, Record, TreeManifest};
 use crate::receipts::{IngressReceipt, ReceiptLog};
 use crate::recover::{RecoveryError, recover};
@@ -138,6 +140,8 @@ pub struct Store {
     sheaf: PathBuf,
     gen_dir: PathBuf,
     generation: GenerationHeader,
+    format_version: FormatVersion,
+    profile: StoreProfile,
     store_id: u64,
     blobs: BlobStore,
     worktree: Worktree,
@@ -169,21 +173,29 @@ impl Store {
     /// The caller-supplied root is both the repository root and the worktree
     /// root, so tracked paths are relative to it and `.sheaf/` lives inside.
     pub fn init(fs: Arc<dyn Fs>, root: impl Into<PathBuf>) -> Result<Store, StoreError> {
+        Self::init_with_profile(fs, root, StoreProfile::host_default())
+    }
+
+    /// Creates the v2 skeleton through `fs` using an explicit [`StoreProfile`]
+    /// and opens the store.
+    pub fn init_with_profile(
+        fs: Arc<dyn Fs>,
+        root: impl Into<PathBuf>,
+        profile: StoreProfile,
+    ) -> Result<Store, StoreError> {
         let root = root.into();
-        init_skeleton(&fs, &root)?;
+        init_skeleton_with_profile(&fs, &root, profile)?;
         Store::open(fs, root)
     }
 
     /// Opens an existing store for mutation.
     ///
-    /// Format validation mirrors [`crate::format::require_v2`]; because the
-    /// format module only reads real paths, a store on a virtual [`Fs`]
-    /// (FaultFs) falls back to an equivalent probe through the trait. The
+    /// Format validation goes through [`crate::format::open_format_fs`]. The
     /// current generation is resolved from `.sheaf/CURRENT`; a latched
     /// `REPAIR_REQUIRED` WAL refuses mutation ([`StoreError::RepairRequired`]).
     pub fn open(fs: Arc<dyn Fs>, root: impl Into<PathBuf>) -> Result<Store, StoreError> {
         let root = root.into();
-        validate_format(&*fs, &root)?;
+        let opened = open_store_format(&*fs, &root)?;
         let sheaf = root.join(SHEAF_DIR);
         let config = StoreConfig::load(&*fs, &sheaf)?;
         let options = config.wal_options();
@@ -294,6 +306,8 @@ impl Store {
             sheaf,
             gen_dir,
             generation,
+            format_version: opened.version,
+            profile: opened.profile,
             store_id,
             blobs,
             worktree,
@@ -399,6 +413,14 @@ impl Store {
 
     pub fn generation(&self) -> &GenerationHeader {
         &self.generation
+    }
+
+    pub fn format_version(&self) -> FormatVersion {
+        self.format_version
+    }
+
+    pub fn profile(&self) -> StoreProfile {
+        self.profile
     }
 
     pub fn store_id(&self) -> u64 {
@@ -690,7 +712,7 @@ impl Store {
                 self.timeline.apply_branch_delete(&name);
             }
             Record::Chapter(chapter) => self.timeline.apply_chapter(chapter)?,
-            Record::CommitFrame { .. } | Record::Purge { .. } => {}
+            Record::CommitFrame { .. } | Record::Purge { .. } | Record::ViewMeta(_) => {}
             _ => {}
         }
         Ok(lsn)
@@ -850,12 +872,11 @@ impl Store {
                         }
                         if seg.last_lsn.is_some_and(|last| last <= covered) {
                             let seg_path = wal_dir.join(format!("{:016}.log", seg.seq));
-                            if self.fs.remove_file(&seg_path).is_ok() {
+                            if self.fs.remove_file_durable(&seg_path).is_ok() {
                                 segments_removed += 1;
                             }
                         }
                     }
-                    let _ = self.fs.sync_dir(&wal_dir);
                 }
             }
 
@@ -1261,6 +1282,8 @@ pub struct ReadOnlyStore {
     sheaf: PathBuf,
     gen_dir: PathBuf,
     generation: GenerationHeader,
+    format_version: FormatVersion,
+    profile: StoreProfile,
     store_id: u64,
     blobs: BlobStore,
     timeline: Timeline,
@@ -1282,7 +1305,7 @@ impl std::fmt::Debug for ReadOnlyStore {
 impl ReadOnlyStore {
     fn open(fs: Arc<dyn Fs>, root: impl Into<PathBuf>) -> Result<ReadOnlyStore, StoreError> {
         let root = root.into();
-        validate_format(&*fs, &root)?;
+        let opened = open_store_format(&*fs, &root)?;
         let sheaf = root.join(SHEAF_DIR);
         let config = StoreConfig::load(&*fs, &sheaf)?;
         let options = config.wal_options();
@@ -1310,6 +1333,8 @@ impl ReadOnlyStore {
             sheaf,
             gen_dir,
             generation,
+            format_version: opened.version,
+            profile: opened.profile,
             store_id,
             blobs,
             timeline,
@@ -1344,6 +1369,12 @@ impl ReadOnlyStore {
     }
     pub fn generation(&self) -> &GenerationHeader {
         &self.generation
+    }
+    pub fn format_version(&self) -> FormatVersion {
+        self.format_version
+    }
+    pub fn profile(&self) -> StoreProfile {
+        self.profile
     }
     pub fn store_id(&self) -> u64 {
         self.store_id
@@ -1445,7 +1476,7 @@ impl Store {
         root: impl Into<PathBuf>,
     ) -> Result<RepairReport, StoreError> {
         let root = root.into();
-        validate_format(&*fs, &root)?;
+        let _opened = open_store_format(&*fs, &root)?;
         let sheaf = root.join(SHEAF_DIR);
         let config = StoreConfig::load(&*fs, &sheaf)?;
         let options = config.wal_options();
@@ -1537,9 +1568,6 @@ impl Store {
                 }
             }
         }
-        // Blob namespace durability: fsync the new blob directory.
-        fs.sync_dir(&new_blobs_root)?;
-
         // Validate the new generation read-only before switching.
         let (validator, _) = WalReader::open_at(fs.clone(), &new_wal, options, suffix_start)?;
         let validated = validator.read_all();
@@ -1562,12 +1590,12 @@ impl Store {
     }
 }
 
-/// Validates the format of a store at `root` through the [`Fs`] trait.
-fn validate_format(fs: &dyn Fs, root: &Path) -> Result<FormatVersion, StoreError> {
-    match crate::format::require_v2(root) {
-        Ok(_) => Ok(FormatVersion::CURRENT),
-        Err(FormatError::StoreMissing { .. }) => require_format_fs(fs, root),
-        Err(err) => Err(err.into()),
+/// Validates the format and profile of a store at `root` through [`Fs`].
+fn open_store_format(fs: &dyn Fs, root: &Path) -> Result<OpenFormat, StoreError> {
+    match open_format_fs(fs, root) {
+        Ok(opened) => Ok(opened),
+        Err(FormatError::Io(err)) => Err(StoreError::Io(err)),
+        Err(err) => Err(StoreError::Format(err)),
     }
 }
 
@@ -1675,11 +1703,30 @@ fn cleanup_committed_staging(
             let Some(plan) = plan else {
                 return false;
             };
-            let Some(step_idx) = entry
-                .file_name()
-                .and_then(|n| n.to_str())
-                .and_then(|s| s.parse::<usize>().ok())
-            else {
+            let Some(name) = entry.file_name().and_then(|n| n.to_str()) else {
+                return false;
+            };
+            if let Some(step_str) = name.strip_suffix(".old") {
+                let Some(step_idx) = step_str.parse::<usize>().ok() else {
+                    return false;
+                };
+                let Some(step) = plan.writes.get(step_idx) else {
+                    return false;
+                };
+                return step.expect.is_some()
+                    && crate::worktree::drift_image_matches_expect(image, step.expect.as_ref());
+            }
+            if let Some(step_str) = name.strip_suffix(".new") {
+                let Some(step_idx) = step_str.parse::<usize>().ok() else {
+                    return false;
+                };
+                let Some(step) = plan.writes.get(step_idx) else {
+                    return false;
+                };
+                return step.write.is_some()
+                    && crate::worktree::drift_image_matches_expect(image, step.write.as_ref());
+            }
+            let Some(step_idx) = name.parse::<usize>().ok() else {
                 return false;
             };
             let Some(step) = plan.writes.get(step_idx) else {
@@ -1706,9 +1753,8 @@ fn load_or_create_store_id(fs: &dyn Fs, sheaf: &Path) -> Result<u64, StoreError>
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             let id = fresh_store_id();
-            fs.write(&path, id.to_string().as_bytes())?;
-            fs.sync_file(&path)?;
-            fs.sync_dir(sheaf)?;
+            let tmp = sheaf.join(format!(".{STORE_ID}.tmp"));
+            write_new_durable(fs, &tmp, &path, id.to_string().as_bytes())?;
             Ok(id)
         }
         Err(err) => Err(err.into()),
@@ -1885,7 +1931,8 @@ fn replay(
             Record::Repair { .. }
             | Record::Import { .. }
             | Record::CommitFrame { .. }
-            | Record::Purge { .. } => {}
+            | Record::Purge { .. }
+            | Record::ViewMeta(_) => {}
         }
     }
     Ok(())
@@ -2153,11 +2200,11 @@ fn collect_manifest_blobs(manifest: &TreeManifest, out: &mut Vec<BlobHash>) {
 
 /// Reads the current bytes (file content or symlink target) at `path`.
 fn read_observed(fs: &dyn Fs, root: &Path, path: &RelPath) -> Result<Option<Vec<u8>>, StoreError> {
-    let abs = root.join(path.as_str());
+    let abs = sheaf_core::path_policy::join_rel_path(root, path);
     match fs.metadata(&abs) {
         Ok(meta) if meta.is_symlink => {
             let target = fs.read_link(&abs)?;
-            Ok(Some(target.as_os_str().as_bytes().to_vec()))
+            Ok(Some(os_str_to_bytes(target.as_os_str())?))
         }
         Ok(meta) if meta.is_file => Ok(Some(fs.read(&abs)?)),
         Ok(_) => Ok(None),
@@ -2171,53 +2218,79 @@ fn observe_file(
     fs: &dyn Fs,
     root: &Path,
     path: &RelPath,
-) -> Option<sheaf_core::timeline::ObservedFile> {
-    let abs = root.join(path.as_str());
-    let meta = fs.metadata(&abs).ok()?;
+) -> Result<Option<sheaf_core::timeline::ObservedFile>, sheaf_core::timeline::ObserveError> {
+    let abs = sheaf_core::path_policy::join_rel_path(root, path);
+    let to_err = |err: std::io::Error| sheaf_core::timeline::ObserveError {
+        path: path.clone(),
+        message: err.to_string(),
+    };
+    let meta = match fs.metadata(&abs) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(to_err(err)),
+    };
     if meta.is_symlink {
-        let target = fs.read_link(&abs).ok()?;
-        Some(sheaf_core::timeline::ObservedFile::new(
-            target.as_os_str().as_bytes().to_vec(),
+        let target = match fs.read_link(&abs) {
+            Ok(target) => target,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(to_err(err)),
+        };
+        Ok(Some(sheaf_core::timeline::ObservedFile::new(
+            os_str_to_bytes(target.as_os_str()).map_err(to_err)?,
             true,
             meta.mode,
-        ))
+        )))
     } else if meta.is_file {
-        let bytes = fs.read(&abs).ok()?;
-        Some(sheaf_core::timeline::ObservedFile::new(
+        let bytes = match fs.read(&abs) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(to_err(err)),
+        };
+        Ok(Some(sheaf_core::timeline::ObservedFile::new(
             bytes, false, meta.mode,
-        ))
+        )))
     } else {
-        None
+        Ok(None)
     }
 }
 
-/// Creates the v2 generation skeleton through the [`Fs`] trait: the top-level
-/// directories, `FORMAT`, `STORE_ID`, `ACTORS`, generation 1 (with its WAL,
-/// blobs, and HIGHWATER), and `CURRENT`. Shared by [`Store::init`] and
-/// [`crate::format::init_store`] so the real-path and virtual-Fs paths agree.
+/// Creates the v2 generation skeleton through the [`Fs`] trait using the host
+/// default profile.
 pub(crate) fn init_skeleton(fs: &Arc<dyn Fs>, root: &Path) -> Result<PathBuf, StoreError> {
+    init_skeleton_with_profile(fs, root, StoreProfile::host_default())
+}
+
+/// Creates the v2 generation skeleton through the [`Fs`] trait for `profile`.
+pub(crate) fn init_skeleton_with_profile(
+    fs: &Arc<dyn Fs>,
+    root: &Path,
+    profile: StoreProfile,
+) -> Result<PathBuf, StoreError> {
+    profile.validate().map_err(|reason| FormatError::InvalidProfile {
+        path: root.join(SHEAF_DIR).join(PROFILE_FILE),
+        reason,
+    })?;
     let sheaf = root.join(SHEAF_DIR);
-    match fs.metadata(&sheaf) {
-        Ok(_) => return Err(FormatError::AlreadyExists { path: sheaf }.into()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+    ensure_dir_durable(&**fs, root)?;
+    match fs.create_dir_durable(&sheaf) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(FormatError::AlreadyExists { path: sheaf }.into());
+        }
         Err(err) => return Err(err.into()),
     }
-    fs.create_dir_all(root)?;
-    fs.create_dir_all(&sheaf)?;
     for dir in SKELETON_DIRS {
-        fs.create_dir_all(&sheaf.join(dir))?;
+        ensure_dir_durable(&**fs, &sheaf.join(dir))?;
     }
-    // FORMAT.
-    let contents = format!("{FORMAT_MAGIC}\n{FORMAT_MAJOR}.{FORMAT_MINOR}\n");
-    let tmp = sheaf.join("FORMAT.tmp");
-    fs.write(&tmp, contents.as_bytes())?;
-    fs.sync_file(&tmp)?;
-    fs.rename(&tmp, &sheaf.join(FORMAT_FILE))?;
     // STORE_ID.
     let store_id = fresh_store_id();
     let store_id_path = sheaf.join(STORE_ID);
-    fs.write(&store_id_path, store_id.to_string().as_bytes())?;
-    fs.sync_file(&store_id_path)?;
+    write_new_durable(
+        &**fs,
+        &sheaf.join(format!(".{STORE_ID}.tmp")),
+        &store_id_path,
+        store_id.to_string().as_bytes(),
+    )?;
     // ACTORS: the reserved registry plus nothing else.
     actors::save(&**fs, &sheaf, &[ActorRecord { id: 0, name: "sheaf".to_owned() }])?;
     // Generation 1 and its HIGHWATER.
@@ -2226,86 +2299,27 @@ pub(crate) fn init_skeleton(fs: &Arc<dyn Fs>, root: &Path) -> Result<PathBuf, St
     Highwater::initialize(fs.clone(), &gen_dir.join("wal"), header.suffix_start_lsn)?;
     // CURRENT -> gen-1.
     generation::switch_current(fs, &sheaf, &format!("gen-{}", header.id))?;
-    // Make the skeleton durable.
-    fs.sync_dir(&sheaf)?;
-    fs.sync_dir(&gen_dir)?;
-    fs.sync_dir(&gen_dir.join("wal"))?;
-    fs.sync_dir(&gen_dir.join("blobs"))?;
-    fs.sync_dir(&sheaf.join("volatile"))?;
-    fs.sync_dir(root)?;
-    if let Some(parent) = root.parent() {
-        fs.sync_dir(parent)?;
+    // PROFILE (for format major 2+).
+    if profile.requires_profile_file() {
+        let profile_path = sheaf.join(PROFILE_FILE);
+        let body = profile.to_toml();
+        write_new_durable(
+            &**fs,
+            &sheaf.join(format!(".{PROFILE_FILE}.tmp")),
+            &profile_path,
+            body.as_bytes(),
+        )?;
     }
+    // FORMAT is published LAST so an interrupted init never exposes a valid store.
+    let version = profile.format_version();
+    let contents = format!("{FORMAT_MAGIC}\n{}.{}\n", version.major, version.minor);
+    write_new_durable(
+        &**fs,
+        &sheaf.join(format!(".{FORMAT_FILE}.tmp")),
+        &sheaf.join(FORMAT_FILE),
+        contents.as_bytes(),
+    )?;
     Ok(sheaf)
-}
-
-/// Trait-based equivalent of [`crate::format::require_v2`].
-fn require_format_fs(fs: &dyn Fs, root: &Path) -> Result<FormatVersion, StoreError> {
-    let sheaf = root.join(SHEAF_DIR);
-    let format_path = sheaf.join(FORMAT_FILE);
-    let bytes = match fs.read(&format_path) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return match fs.metadata(&sheaf) {
-                Ok(_) => Err(FormatError::Unrecognized {
-                    path: sheaf,
-                    reason: "no FORMAT file".to_owned(),
-                }
-                .into()),
-                Err(inner) if inner.kind() == std::io::ErrorKind::NotFound => {
-                    Err(FormatError::StoreMissing { path: sheaf }.into())
-                }
-                Err(inner) => Err(inner.into()),
-            };
-        }
-        Err(err) => return Err(err.into()),
-    };
-    let text = std::str::from_utf8(&bytes).map_err(|_| FormatError::InvalidFormat {
-        path: format_path.clone(),
-        reason: "not UTF-8".to_owned(),
-    })?;
-    let mut lines = text.lines();
-    if lines.next() != Some(FORMAT_MAGIC) {
-        return Err(FormatError::InvalidFormat {
-            path: format_path.clone(),
-            reason: "bad magic".to_owned(),
-        }
-        .into());
-    }
-    let version_line = lines.next().ok_or_else(|| FormatError::InvalidFormat {
-        path: format_path.clone(),
-        reason: "missing version line".to_owned(),
-    })?;
-    let (major, minor) =
-        version_line
-            .split_once('.')
-            .ok_or_else(|| FormatError::InvalidFormat {
-                path: format_path.clone(),
-                reason: "version is not major.minor".to_owned(),
-            })?;
-    let parse = |value: &str, what: &str| -> Result<u16, StoreError> {
-        value.parse::<u16>().map_err(|_| {
-            FormatError::InvalidFormat {
-                path: format_path.clone(),
-                reason: format!("bad {what}"),
-            }
-            .into()
-        })
-    };
-    let version = FormatVersion {
-        major: parse(major, "major")?,
-        minor: parse(minor, "minor")?,
-    };
-    if !version.is_supported() {
-        return Err(FormatError::UnsupportedMajor {
-            path: sheaf,
-            major: version.major,
-            minor: version.minor,
-            supported: FORMAT_MAJOR,
-        }
-        .into());
-    }
-    Ok(version)
 }
 
 #[cfg(test)]
@@ -2327,8 +2341,8 @@ mod tests {
     }
 
     fn format_error(fs: &FaultFs, root: &Path) -> FormatError {
-        match require_format_fs(fs, root) {
-            Ok(version) => panic!("unexpected format {version:?}"),
+        match open_store_format(fs, root) {
+            Ok(opened) => panic!("unexpected format {opened:?}"),
             Err(StoreError::Format(err)) => err,
             Err(other) => panic!("expected a format error, got {other:?}"),
         }
@@ -2389,27 +2403,71 @@ mod tests {
         fs.set_fault(Some(crate::fs::Fault::CrashAfter(1)));
         fs.write(Path::new("/f"), b"x")
             .expect("the op runs before the crash");
-        let err = require_format_fs(&*fs, Path::new("/repo")).expect_err("powered off");
+        let err = open_store_format(&*fs, Path::new("/repo")).expect_err("powered off");
         assert!(matches!(err, StoreError::Io(_)));
         let fs_dyn: Arc<dyn Fs> = fs.clone();
         let err = init_skeleton(&fs_dyn, Path::new("/repo")).expect_err("powered off");
         assert!(matches!(err, StoreError::Io(_)));
         assert!(read_observed(&*fs, Path::new("/"), &RelPath::new("f").unwrap()).is_err());
 
+        let (fs, root) = store_fs(Some(format!("{FORMAT_MAGIC}\n99.0\n").as_bytes()));
+        assert!(matches!(
+            format_error(&fs, &root),
+            FormatError::UnsupportedMajor { major: 99, .. }
+        ));
+
         let (fs, root) = store_fs(Some(format!("{FORMAT_MAGIC}\n2.0\n").as_bytes()));
         assert!(matches!(
             format_error(&fs, &root),
-            FormatError::UnsupportedMajor { major: 2, .. }
+            FormatError::InvalidProfile { .. }
+        ));
+        #[cfg(unix)]
+        let foreign = StoreProfile::windows_ntfs_v1();
+        #[cfg(windows)]
+        let foreign = StoreProfile::posix_v1();
+        fs.write(
+            &root.join(SHEAF_DIR).join(PROFILE_FILE),
+            foreign.to_toml().as_bytes(),
+        )
+        .unwrap();
+        assert!(matches!(
+            format_error(&fs, &root),
+            FormatError::IncompatiblePlatform { .. }
         ));
 
         let (fs, root) = store_fs(Some(format!("{FORMAT_MAGIC}\n1.0\n").as_bytes()));
+        #[cfg(unix)]
         assert_eq!(
-            require_format_fs(&*fs, &root).expect("1.0 is supported"),
+            open_store_format(&*fs, &root)
+                .expect("1.0 is supported on POSIX")
+                .version,
             FormatVersion {
                 major: FORMAT_MAJOR,
                 minor: FORMAT_MINOR
             }
         );
+        #[cfg(windows)]
+        {
+            assert!(matches!(
+                open_store_format(&*fs, &root),
+                Err(StoreError::Format(FormatError::IncompatiblePlatform { .. }))
+            ));
+            let (fs, root) = store_fs(Some(format!("{FORMAT_MAGIC}\n2.0\n").as_bytes()));
+            fs.write(
+                &root.join(SHEAF_DIR).join(PROFILE_FILE),
+                StoreProfile::windows_ntfs_v1().to_toml().as_bytes(),
+            )
+            .unwrap();
+            assert_eq!(
+                open_store_format(&*fs, &root)
+                    .expect("2.0 with windows profile is supported")
+                    .version,
+                FormatVersion {
+                    major: crate::format::FORMAT_MAJOR_PROFILED,
+                    minor: 0
+                }
+            );
+        }
     }
 
     #[test]
@@ -2438,17 +2496,32 @@ mod tests {
             None
         );
 
-        let file = observe_file(&fs, root, &RelPath::new("a.txt").unwrap()).unwrap();
+        let file = observe_file(&fs, root, &RelPath::new("a.txt").unwrap())
+            .unwrap()
+            .unwrap();
         assert_eq!(file.bytes, b"bytes");
         assert!(!file.is_symlink);
-        let link = observe_file(&fs, root, &RelPath::new("link").unwrap()).unwrap();
+        let link = observe_file(&fs, root, &RelPath::new("link").unwrap())
+            .unwrap()
+            .unwrap();
         assert_eq!(link.bytes, b"target");
         assert!(link.is_symlink);
-        assert_eq!(observe_file(&fs, root, &RelPath::new("dir").unwrap()), None);
         assert_eq!(
-            observe_file(&fs, root, &RelPath::new("missing").unwrap()),
+            observe_file(&fs, root, &RelPath::new("dir").unwrap()).unwrap(),
             None
         );
+        assert_eq!(
+            observe_file(&fs, root, &RelPath::new("missing").unwrap()).unwrap(),
+            None
+        );
+
+        // An I/O error (e.g. sharing violation / power off) is returned as Err, never Ok(None).
+        let fault_fs = FaultFs::new();
+        fault_fs.create_dir_all(root).unwrap();
+        fault_fs.write(Path::new("/repo/a.txt"), b"bytes").unwrap();
+        fault_fs.set_fault(Some(crate::fs::Fault::CrashAfter(fault_fs.ops() + 1)));
+        fault_fs.write(Path::new("/repo/b.txt"), b"x").unwrap();
+        assert!(observe_file(&fault_fs, root, &RelPath::new("a.txt").unwrap()).is_err());
     }
 
     use crate::record::RecordKind;

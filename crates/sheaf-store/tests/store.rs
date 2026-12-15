@@ -30,11 +30,19 @@ fn fresh_generation(fs: &Arc<dyn Fs>, sheaf: &Path) -> PathBuf {
 fn init_blob_wal_verify_roundtrip() {
     let tmp = tempfile::tempdir().unwrap();
     let sheaf = init_store(tmp.path()).unwrap();
+    #[cfg(unix)]
+    let (expected_major, expected_minor, expected_str) = (1, 0, "1.0");
+    #[cfg(windows)]
+    let (expected_major, expected_minor, expected_str) = (2, 0, "2.0");
+
     assert_eq!(
         probe(tmp.path()).unwrap(),
-        StoreProbe::V2 { major: 1, minor: 0 }
+        StoreProbe::V2 {
+            major: expected_major,
+            minor: expected_minor
+        }
     );
-    assert_eq!(require_v2(tmp.path()).unwrap().to_string(), "1.0");
+    assert_eq!(require_v2(tmp.path()).unwrap().to_string(), expected_str);
 
     let fs: Arc<dyn Fs> = Arc::new(RealFs::new());
     let gen_dir = fresh_generation(&fs, &sheaf);

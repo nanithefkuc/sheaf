@@ -16,9 +16,14 @@
 pub mod classifier;
 pub mod config;
 pub mod initial;
+pub mod intercepted;
 pub mod opgroup;
 pub mod ring;
 pub mod session;
+#[cfg(target_os = "linux")]
+pub mod watcher;
+#[cfg(windows)]
+#[path = "watcher_windows.rs"]
 pub mod watcher;
 
 /// Tier F in-place mount backend (design §4.2). Owned by the Fuse worker
@@ -26,6 +31,10 @@ pub mod watcher;
 /// crate builds as one unit, per the Phase 1.5+2 contract.
 #[cfg(target_os = "linux")]
 pub mod fuse;
+
+/// Opt-in Windows WinFsp Tier F mount backend (milestone W5).
+#[cfg(windows)]
+pub mod winfsp;
 
 use std::path::PathBuf;
 

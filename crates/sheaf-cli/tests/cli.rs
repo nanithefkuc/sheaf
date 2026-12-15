@@ -9,6 +9,8 @@
 //! reconciliation must fail rather than drop it; it assumes a non-root test
 //! runner (root bypasses permission bits).
 
+#![cfg(target_os = "linux")]
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -1377,6 +1379,214 @@ fn slice_e_secret_scanning_and_purge_with_generation_switch_and_persistent_rules
 
     assert!(run_sheaf(&[&root_arg, "daemon", "stop"]).status.success());
 }
+
+#[test]
+fn up_help_and_mount_flags_include_winfsp_attribution() {
+    let up_help = run_sheaf(&["up", "--help"]);
+    assert!(up_help.status.success(), "up --help failed: {}", stderr_str(&up_help));
+    let out = stdout_str(&up_help);
+    assert!(out.contains("--mount"), "missing --mount in up --help: {out}");
+    assert!(out.contains("--in-place"), "missing --in-place in up --help: {out}");
+    assert!(
+        out.contains("WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos"),
+        "missing WinFsp copyright in up --help: {out}"
+    );
+    assert!(
+        out.contains("https://github.com/winfsp/winfsp"),
+        "missing WinFsp repository URL in up --help: {out}"
+    );
+
+    let recover_help = run_sheaf(&["recover", "--help"]);
+    assert!(recover_help.status.success());
+    assert!(stdout_str(&recover_help).contains("--mount"));
+
+    let doctor_help = run_sheaf(&["doctor", "--help"]);
+    assert!(doctor_help.status.success());
+    assert!(stdout_str(&doctor_help).contains("--mount"));
+}
+
+#[test]
+fn mount_descriptor_redirects_cli_status_to_backing_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backing = tmp.path().join("repo");
+    let mount = tmp.path().join("repo.sheaf-mount");
+    std::fs::create_dir_all(&backing).unwrap();
+    std::fs::write(backing.join("hello.txt"), b"v1\n").unwrap();
+
+    let init = run_sheaf(&["-C", backing.to_str().unwrap(), "--json", "init"]);
+    assert!(init.status.success(), "init failed: {}", stderr_str(&init));
+
+    // Synthesize a read-only separate mount surface pointing at `backing`.
+    std::fs::create_dir_all(mount.join(".sheaf").join("run")).unwrap();
+    std::fs::copy(
+        backing.join(".sheaf").join("FORMAT"),
+        mount.join(".sheaf").join("FORMAT"),
+    )
+    .unwrap();
+    std::fs::write(
+        mount.join(".sheaf").join("run").join("mount-v1.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "schema": 1,
+            "topology": "separate",
+            "mount_id": "test",
+            "backing_root": backing.display().to_string(),
+            "visible_root": mount.display().to_string(),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let st = run_sheaf(&["-C", mount.to_str().unwrap(), "--json", "status"]);
+    assert!(st.status.success(), "status via mount failed: {}", stderr_str(&st));
+    let val: Value = serde_json::from_str(&stdout_str(&st)).unwrap();
+    let expected_backing = backing.canonicalize().unwrap();
+    assert_eq!(
+        std::path::PathBuf::from(val["root"].as_str().unwrap())
+            .canonicalize()
+            .unwrap(),
+        expected_backing,
+        "status from mount should resolve to physical backing_root: {val}"
+    );
+}
+
+#[test]
+fn usage_and_du_alias_work_offline_without_mutating_store() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("alpha.txt"), "hello sheaf usage\n").unwrap();
+
+    let init = run_sheaf(&["-C", root.to_str().unwrap(), "--json", "init"]);
+    assert!(init.status.success(), "init failed: {}", stderr_str(&init));
+
+    let st_before: Value = serde_json::from_str(&stdout_str(&run_sheaf(&[
+        "-C",
+        root.to_str().unwrap(),
+        "--json",
+        "status",
+    ])))
+    .unwrap();
+
+    let u = run_sheaf(&["-C", root.to_str().unwrap(), "--json", "du"]);
+    assert!(u.status.success(), "du failed: {}", stderr_str(&u));
+    let u_val: Value = serde_json::from_str(&stdout_str(&u)).unwrap();
+    assert_eq!(u_val["read_only"], json!(true));
+    assert!(u_val["history"]["blobs"]["file_count"].as_u64().unwrap() >= 1);
+
+    let st_after: Value = serde_json::from_str(&stdout_str(&run_sheaf(&[
+        "-C",
+        root.to_str().unwrap(),
+        "--json",
+        "status",
+    ])))
+    .unwrap();
+    assert_eq!(st_before["last_lsn"], st_after["last_lsn"]);
+    assert!(st_before["last_lsn"].is_u64());
+}
+
+#[test]
+fn discover_and_compact_status_work_from_unenrolled_workspace() {
+    let ws = tempfile::tempdir().unwrap();
+    let ws_canon = ws.path().canonicalize().unwrap();
+    let repo = ws_canon.join("proj_a");
+    let git_only = ws_canon.join("proj_git");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(git_only.join(".git")).unwrap();
+    std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+
+    let init = run_sheaf(&["-C", repo.to_str().unwrap(), "init"]);
+    assert!(init.status.success(), "init: {}", stderr_str(&init));
+
+    let compact = run_sheaf(&["-C", repo.to_str().unwrap(), "--json", "status", "--compact"]);
+    assert!(compact.status.success(), "status --compact: {}", stderr_str(&compact));
+    let cv: Value = serde_json::from_str(&stdout_str(&compact)).unwrap();
+    assert_eq!(cv["compact"], json!(true));
+    assert_eq!(cv["doctor_checked"], json!(false));
+    assert_eq!(cv["integrity"], json!("unchecked"));
+
+    let disc = run_sheaf(&["--json", "discover", ws_canon.to_str().unwrap(), "--doctor"]);
+    assert!(disc.status.success(), "discover: {}", stderr_str(&disc));
+    let dv: Value = serde_json::from_str(&stdout_str(&disc)).unwrap();
+    let repos = dv["repos"].as_array().unwrap();
+    assert!(repos.iter().any(|r| r["root"] == repo.to_str().unwrap() && r["integrity"] == "clean"));
+    assert!(repos.iter().any(|r| r["root"] == git_only.to_str().unwrap() && r["kind"] == "unenrolled_git"));
+}
+
+#[test]
+fn report_issue_cli_previews_offline_and_saves_private_draft_outside_repo() {
+    let outside = tempfile::tempdir().unwrap();
+    let draft_dir = tempfile::tempdir().unwrap();
+    let out = Command::new(sheaf_bin())
+        .current_dir(outside.path())
+        .env("SHEAF_ISSUE_DRAFT_DIR", draft_dir.path())
+        .args([
+            "--json",
+            "report-issue",
+            "--action",
+            "save-draft",
+            "--title",
+            "CLI report offline test",
+            "--description",
+            "Saving a private issue draft works outside any Sheaf store.",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr_str(&out));
+    let val: Value = serde_json::from_str(&stdout_str(&out)).unwrap();
+    assert_eq!(val["status"], json!("draft_saved"));
+    let draft_path = std::path::PathBuf::from(val["draft_path"].as_str().unwrap());
+    assert!(draft_path.exists());
+    assert!(draft_path.starts_with(draft_dir.path()));
+}
+
+#[test]
+fn report_issue_blocks_draft_dir_inside_unenrolled_git_repo_and_agent_summary_works() {
+    let git_only = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(git_only.path().join(".git")).unwrap();
+    let blocked = Command::new(sheaf_bin())
+        .current_dir(git_only.path())
+        .env("SHEAF_ISSUE_DRAFT_DIR", "private/new-drafts")
+        .args([
+            "--json",
+            "report-issue",
+            "--action",
+            "save-draft",
+            "--title",
+            "Containment check in unenrolled git repo",
+            "--description",
+            "Relative draft dir inside an unenrolled Git checkout must be refused.",
+        ])
+        .output()
+        .unwrap();
+    assert!(!blocked.status.success(), "draft dir inside git repo must fail");
+    assert!(!git_only.path().join("private/new-drafts").exists());
+
+    // M5: `sheaf view summary --json` works under `SHEAF_SESSION=agent/...`
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::write(repo.path().join("f.txt"), "hi\n").unwrap();
+    assert!(run_sheaf(&["-C", repo.path().to_str().unwrap(), "init"]).status.success());
+    let _daemon = spawn_daemon(repo.path());
+    let root_arg = format!("--root={}", repo.path().display());
+    wait_for_daemon(&root_arg, Instant::now() + Duration::from_secs(15));
+    let summary = Command::new(sheaf_bin())
+        .env("SHEAF_SESSION", "agent/test-sess")
+        .args([
+            "-C",
+            repo.path().to_str().unwrap(),
+            "--json",
+            "view",
+            "summary",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        summary.status.success(),
+        "agent session summary failed: {}",
+        stderr_str(&summary)
+    );
+    let sv: Value = serde_json::from_str(&stdout_str(&summary)).unwrap();
+    assert_eq!(sv["session"], json!("agent/test-sess"));
+}
+
 
 
 

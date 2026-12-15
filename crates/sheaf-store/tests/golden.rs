@@ -22,7 +22,10 @@ use sheaf_core::sheet::{ContentKind, PosOp, Sheet, SheetFlags, SheetPayload};
 use sheaf_core::txn::{DirPlan, DirStep, FileImage, FilePlan, MaterializeStep, TxnKind, TxnPlan};
 use sheaf_store::format::{FormatVersion, read_format};
 use sheaf_store::fs::RealFs;
-use sheaf_store::record::{ConsumeBy, DriftImage, Record, RecordKind};
+use sheaf_store::record::{
+    ConsumeBy, DriftImage, Record, RecordKind, ViewGitMode, ViewLifecycleState, ViewMetaRecord,
+    ViewPolicy, ViewVerificationRecord, ViewWorkerRecord,
+};
 use sheaf_store::wal::{
     BATCH_HEADER_LEN, BatchEncoding, Compression, RawSegment, SEGMENT_HEADER_LEN, WalOptions,
     WalReader, WalWriter, decode_segment, split_segment,
@@ -38,6 +41,9 @@ fn lock_golden() -> std::sync::MutexGuard<'static, ()> {
 }
 
 fn golden_dir() -> PathBuf {
+    if let Some(override_dir) = std::env::var_os("SHEAF_GOLDEN_DIR") {
+        return PathBuf::from(override_dir);
+    }
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden")
 }
 
@@ -331,6 +337,41 @@ fn golden_records() -> Vec<Record> {
             redacted_blobs: 0,
             rule_count: 1,
         },
+        Record::ViewMeta(ViewMetaRecord {
+            view: 3,
+            view_uid: "vw-0123456789abcdef".to_owned(),
+            name: "agent-scratch".to_owned(),
+            owner_session: Some("agent/claude-1".to_owned()),
+            owner_actor: Some("agent/claude".to_owned()),
+            owner_pid: Some(4242),
+            policy: ViewPolicy::Temporary,
+            purpose: Some("scratch".to_owned()),
+            git_mode: ViewGitMode::StubBoundary,
+            git_worktree_requested: false,
+            git_fallback_reason: None,
+            created_at_ns: 1_700_000_000_000_000_100,
+            last_activity_ns: 1_700_000_000_000_000_200,
+            delegated_workers: vec![ViewWorkerRecord {
+                worker_id: "worker-1".to_owned(),
+                session: Some("agent/worker-1".to_owned()),
+                actor: Some("agent/codex".to_owned()),
+                pid: Some(4243),
+                role: Some("implementer".to_owned()),
+                attached_at_ns: 1_700_000_000_000_000_110,
+                last_seen_ns: 1_700_000_000_000_000_150,
+                active: true,
+            }],
+            last_verification: Some(ViewVerificationRecord {
+                passed: true,
+                at_lsn: 21,
+                view_digest: "deadbeef".to_owned(),
+                command: "cargo test".to_owned(),
+                timestamp_ns: 1_700_000_000_000_000_180,
+                exit_code: Some(0),
+                timed_out: false,
+            }),
+            lifecycle_state: ViewLifecycleState::Active,
+        }),
     ]
 }
 

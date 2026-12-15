@@ -32,6 +32,7 @@
 pub mod actors;
 pub mod blobs;
 pub mod config;
+pub mod discover;
 pub mod exec;
 pub mod format;
 pub mod fs;
@@ -40,6 +41,7 @@ pub mod highwater;
 pub mod import;
 pub mod materialize;
 pub mod observations;
+pub mod profile;
 pub mod purge;
 pub mod record;
 pub mod receipts;
@@ -55,15 +57,19 @@ pub use actors::ActorRecord;
 pub use blobs::BlobStore;
 pub use config::StoreConfig;
 pub use exec::{ExecError, ExecReport, Executor};
-pub use format::{FormatVersion, StoreProbe};
+pub use format::{FormatVersion, OpenFormat, StoreProbe};
 pub use fs::{Fs, RealFs};
+pub use profile::{MaterializationPolicy, ModePolicy, StorePlatform, StoreProfile};
 pub use generation::{GenerationError, GenerationHeader};
 pub use highwater::{Highwater, WatermarkSlot};
 pub use import::ImportEntry;
 pub use materialize::{MaterializeError, Materializer, StepOutcome};
 pub use observations::{Observation, ObservationLog};
 pub use purge::{PurgeOptions, PurgeReport, RedactionRule, RedactionRuleSet, purge_store};
-pub use record::{ConsumeBy, DriftImage, Record, RecordCodec, RecordKind, TreeManifest};
+pub use record::{
+    ConsumeBy, DriftImage, Record, RecordCodec, RecordKind, TreeManifest, ViewGitMode,
+    ViewLifecycleState, ViewMetaRecord, ViewPolicy, ViewVerificationRecord, ViewWorkerRecord,
+};
 pub use receipts::{IngressReceipt, ReceiptLog};
 pub use recover::{RecoveredTxn, RecoveryError, RecoveryReport, recover};
 pub use store::{GcRoots, ReadOnlyStore, RepairReport, Store, StoreError};

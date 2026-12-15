@@ -103,6 +103,7 @@ proptest! {
                 | Err(PlanError::Timeline(_))
                 | Err(PlanError::Compact(_))
                 | Err(PlanError::Regenesis(_)) => continue,
+                Err(PlanError::Observe(err)) => panic!("unexpected observe error: {err}"),
             };
             let mut work = tl.clone();
             cursor = commit(&mut work, undo, &blobs);

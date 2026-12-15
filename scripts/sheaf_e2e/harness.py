@@ -656,9 +656,12 @@ class StraceRecorder:
         cmd: list[str],
         out_dir: Path,
         metadata: dict[str, Any],
-        trace_expr: str = "openat,open,write,close,ftruncate,truncate,rename,renameat2,"
-        "renameat,unlink,unlinkat,mkdir,mkdirat,link,linkat,symlink,symlinkat,chmod,fchmod,"
-        "read,mmap,munmap,fsync,fdatasync",
+        trace_expr: str = (
+            "openat,?open,write,close,ftruncate,truncate,?rename,renameat2,"
+            "?renameat,?unlink,unlinkat,?mkdir,mkdirat,?link,linkat,"
+            "?symlink,symlinkat,?chmod,fchmod,fchmodat,?fchmodat2,"
+            "read,mmap,munmap,fsync,fdatasync"
+        ),
     ) -> Path:
         if not self.available:
             raise ToolUnavailable("strace", "not installed; cannot record real syscall traces")

@@ -71,6 +71,8 @@ pub enum RecordKind {
     CommitFrame = 19,
     /// Secret-free purge marker written at the start of a purged generation (Phase 3, §8.3).
     Purge = 20,
+    /// Additive skippable metadata for View ownership, policy, workers, and verification.
+    ViewMeta = 21,
 }
 
 /// Whether a reader must understand a kind.
@@ -85,7 +87,7 @@ pub enum KindClass {
 pub const FLAG_SKIPPABLE: u16 = 0x0001;
 
 impl RecordKind {
-    pub const ALL: [RecordKind; 20] = [
+    pub const ALL: [RecordKind; 21] = [
         RecordKind::Sheet,
         RecordKind::MaskTransition,
         RecordKind::DirMaskTransition,
@@ -106,6 +108,7 @@ impl RecordKind {
         RecordKind::ViewDrop,
         RecordKind::CommitFrame,
         RecordKind::Purge,
+        RecordKind::ViewMeta,
     ];
 
     pub const fn code(self) -> u16 {
@@ -134,14 +137,20 @@ impl RecordKind {
             18 => Some(RecordKind::ViewDrop),
             19 => Some(RecordKind::CommitFrame),
             20 => Some(RecordKind::Purge),
+            21 => Some(RecordKind::ViewMeta),
             _ => None,
         }
     }
 
-    /// Every kind present at Phase 0/1 is required, so this is a property of
-    /// the code, not of a particular record.
+    /// Required/skippable classification for each WAL record kind.
+    ///
+    /// Kinds 1..=20 are required; additive metadata kinds like `ViewMeta`
+    /// are skippable by older readers.
     pub const fn class(self) -> KindClass {
-        KindClass::Required
+        match self {
+            RecordKind::ViewMeta => KindClass::Skippable,
+            _ => KindClass::Required,
+        }
     }
 
     pub const fn is_skippable(self) -> bool {
@@ -178,8 +187,110 @@ impl RecordKind {
             RecordKind::ViewDrop => "view-drop",
             RecordKind::CommitFrame => "commit-frame",
             RecordKind::Purge => "purge",
+            RecordKind::ViewMeta => "view-meta",
         }
     }
+}
+
+/// Retention/ownership policy of a View.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ViewPolicy {
+    Temporary,
+    Persistent,
+}
+
+impl ViewPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ViewPolicy::Temporary => "temporary",
+            ViewPolicy::Persistent => "persistent",
+        }
+    }
+}
+
+/// Effective Git integration mode of a View directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ViewGitMode {
+    LinkedWorktree,
+    StubBoundary,
+}
+
+impl ViewGitMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ViewGitMode::LinkedWorktree => "linked_worktree",
+            ViewGitMode::StubBoundary => "stub_boundary",
+        }
+    }
+}
+
+/// Lifecycle state of a View across spawn, apply, finish, and abandon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ViewLifecycleState {
+    Active,
+    AppliedPartial,
+    AppliedFull,
+    Abandoned,
+    Finished,
+}
+
+impl ViewLifecycleState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ViewLifecycleState::Active => "active",
+            ViewLifecycleState::AppliedPartial => "applied_partial",
+            ViewLifecycleState::AppliedFull => "applied_full",
+            ViewLifecycleState::Abandoned => "abandoned",
+            ViewLifecycleState::Finished => "finished",
+        }
+    }
+}
+
+/// Delegated worker session/process registered on a View (distinct from owner).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewWorkerRecord {
+    pub worker_id: String,
+    pub session: Option<String>,
+    pub actor: Option<String>,
+    pub pid: Option<u32>,
+    pub role: Option<String>,
+    pub attached_at_ns: u64,
+    pub last_seen_ns: u64,
+    pub active: bool,
+}
+
+/// Last recorded verification outcome for a View at a specific state digest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewVerificationRecord {
+    pub passed: bool,
+    pub at_lsn: Lsn,
+    pub view_digest: String,
+    pub command: String,
+    pub timestamp_ns: u64,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+}
+
+/// Durable additive WAL metadata record for View ownership, policy, workers,
+/// and verification state (`RecordKind::ViewMeta`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewMetaRecord {
+    pub view: ViewId,
+    pub view_uid: String,
+    pub name: String,
+    pub owner_session: Option<String>,
+    pub owner_actor: Option<String>,
+    pub owner_pid: Option<u32>,
+    pub policy: ViewPolicy,
+    pub purpose: Option<String>,
+    pub git_mode: ViewGitMode,
+    pub git_worktree_requested: bool,
+    pub git_fallback_reason: Option<String>,
+    pub created_at_ns: u64,
+    pub last_activity_ns: u64,
+    pub delegated_workers: Vec<ViewWorkerRecord>,
+    pub last_verification: Option<ViewVerificationRecord>,
+    pub lifecycle_state: ViewLifecycleState,
 }
 
 /// A typed worktree image observed during materialization or recovery (§3.9).
@@ -378,6 +489,8 @@ pub enum Record {
         redacted_blobs: u64,
         rule_count: u64,
     },
+    /// Additive skippable metadata for View ownership, policy, workers, and verification.
+    ViewMeta(ViewMetaRecord),
 }
 
 /// `Record`'s equality is structural, and every payload leaf is `Eq`:
@@ -410,6 +523,7 @@ impl Record {
             Record::ViewDrop { .. } => RecordKind::ViewDrop,
             Record::CommitFrame { .. } => RecordKind::CommitFrame,
             Record::Purge { .. } => RecordKind::Purge,
+            Record::ViewMeta(_) => RecordKind::ViewMeta,
         }
     }
 
@@ -625,6 +739,7 @@ impl RecordCodec {
                 redacted_blobs: *redacted_blobs,
                 rule_count: *rule_count,
             })?,
+            Record::ViewMeta(meta) => encode_value(meta)?,
         };
         if payload.len() > u32::MAX as usize {
             return Err(RecordError::PayloadTooLarge { len: payload.len() });
@@ -789,6 +904,7 @@ impl RecordCodec {
                     rule_count: wire.rule_count,
                 }
             }
+            RecordKind::ViewMeta => Record::ViewMeta(decode("view-meta", payload)?),
         };
         Ok(Some(record))
     }
@@ -1176,6 +1292,41 @@ mod tests {
                 group: 12,
                 sheets: vec![1, 2, 3],
             },
+            Record::ViewMeta(ViewMetaRecord {
+                view: 3,
+                view_uid: "vw-0123456789abcdef".to_owned(),
+                name: "exp".to_owned(),
+                owner_session: Some("agent/parent".to_owned()),
+                owner_actor: Some("agent/claude".to_owned()),
+                owner_pid: Some(1234),
+                policy: ViewPolicy::Temporary,
+                purpose: Some("refactor".to_owned()),
+                git_mode: ViewGitMode::StubBoundary,
+                git_worktree_requested: false,
+                git_fallback_reason: None,
+                created_at_ns: 100,
+                last_activity_ns: 200,
+                delegated_workers: vec![ViewWorkerRecord {
+                    worker_id: "w-1".to_owned(),
+                    session: Some("agent/worker-1".to_owned()),
+                    actor: Some("agent/codex".to_owned()),
+                    pid: Some(5678),
+                    role: Some("implementer".to_owned()),
+                    attached_at_ns: 120,
+                    last_seen_ns: 180,
+                    active: true,
+                }],
+                last_verification: Some(ViewVerificationRecord {
+                    passed: true,
+                    at_lsn: 12,
+                    view_digest: "abc".to_owned(),
+                    command: "cargo test".to_owned(),
+                    timestamp_ns: 190,
+                    exit_code: Some(0),
+                    timed_out: false,
+                }),
+                lifecycle_state: ViewLifecycleState::Active,
+            }),
         ]
     }
 
@@ -1185,9 +1336,18 @@ mod tests {
         for kind in RecordKind::ALL {
             assert!(seen.insert(kind.code()), "duplicate code {}", kind.code());
             assert_eq!(RecordKind::from_code(kind.code()), Some(kind));
-            assert_eq!(kind.flags(), 0);
-            assert_eq!(kind.class(), KindClass::Required);
-            assert!(!kind.is_skippable());
+            match kind {
+                RecordKind::ViewMeta => {
+                    assert_eq!(kind.flags(), FLAG_SKIPPABLE);
+                    assert_eq!(kind.class(), KindClass::Skippable);
+                    assert!(kind.is_skippable());
+                }
+                _ => {
+                    assert_eq!(kind.flags(), 0);
+                    assert_eq!(kind.class(), KindClass::Required);
+                    assert!(!kind.is_skippable());
+                }
+            }
             assert!(!kind.name().is_empty());
         }
         assert_eq!(RecordKind::from_code(0), None);
@@ -1196,6 +1356,7 @@ mod tests {
         assert_eq!(RecordKind::Regenesis.code(), 10);
         assert_eq!(RecordKind::Branch.code(), 14);
         assert_eq!(RecordKind::OpGroup.code(), 15);
+        assert_eq!(RecordKind::ViewMeta.code(), 21);
     }
 
     #[test]
@@ -1209,7 +1370,7 @@ mod tests {
         let mut decoder = RecordCodec::new();
         for (record, encoded) in records.iter().zip(&encoded) {
             assert_eq!(encoded.kind, record.kind().code());
-            assert_eq!(encoded.flags, 0);
+            assert_eq!(encoded.flags, record.kind().flags());
             let decoded = decoder
                 .decode(encoded.kind, encoded.flags, &encoded.payload)
                 .unwrap()

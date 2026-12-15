@@ -23,7 +23,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use sheaf_core::ids::Lsn;
 
-use crate::fs::Fs;
+use crate::fs::{Fs, PublishMode, ensure_dir_durable, publish_file, write_new_durable};
 
 /// Name of the ingress directory under `.sheaf/` (§6.3).
 pub const INGRESS_DIR: &str = "ingress";
@@ -80,19 +80,23 @@ impl ReceiptLog {
         &self.path
     }
 
-    /// Appends one receipt and fsyncs it and its directory.
+    /// Appends one receipt and fsyncs it (enrolling the file durably on first receipt).
     pub fn add(&self, receipt: &IngressReceipt) -> Result<(), ReceiptError> {
         let dir = self
             .path
             .parent()
             .expect("receipt log always has an ingress directory");
-        self.fs.create_dir_all(dir)?;
+        ensure_dir_durable(&*self.fs, dir)?;
         let mut line = postcard::to_allocvec(receipt)
             .map_err(|err| ReceiptError::Decode { reason: err.to_string() })?;
         line.push(b'\n');
-        self.fs.append(&self.path, &line)?;
-        self.fs.sync_file(&self.path)?;
-        self.fs.sync_dir(dir)?;
+        if self.fs.exists(&self.path) {
+            self.fs.append(&self.path, &line)?;
+            self.fs.sync_file(&self.path)?;
+        } else {
+            let tmp = self.path.with_extension("log.init.tmp");
+            write_new_durable(&*self.fs, &tmp, &self.path, &line)?;
+        }
         Ok(())
     }
 
@@ -140,7 +144,7 @@ impl ReceiptLog {
             .path
             .parent()
             .expect("receipt log always has an ingress directory");
-        self.fs.create_dir_all(dir)?;
+        ensure_dir_durable(&*self.fs, dir)?;
         let mut out = Vec::new();
         for receipt in &kept {
             let mut line = postcard::to_allocvec(receipt)
@@ -151,8 +155,7 @@ impl ReceiptLog {
         let tmp = self.path.with_extension("log.tmp");
         self.fs.write(&tmp, &out)?;
         self.fs.sync_file(&tmp)?;
-        self.fs.rename(&tmp, &self.path)?;
-        self.fs.sync_dir(dir)?;
+        publish_file(&*self.fs, &tmp, &self.path, PublishMode::ReplaceOwned)?;
         Ok(())
     }
 }

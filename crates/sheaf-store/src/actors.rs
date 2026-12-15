@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use sheaf_core::ids::ActorId;
 use sheaf_core::timeline::Timeline;
 
-use crate::fs::Fs;
+use crate::fs::{Fs, PublishMode, ensure_dir_durable, publish_file};
 
 /// Name of the durable actor registry inside `.sheaf/`.
 pub const ACTORS_FILE: &str = "ACTORS";
@@ -60,7 +60,7 @@ pub fn load(fs: &dyn Fs, sheaf: &Path) -> Result<Vec<ActorRecord>, ActorError> {
 
 /// Writes the registry atomically (temp, fsync, rename, directory fsync).
 pub fn save(fs: &dyn Fs, sheaf: &Path, records: &[ActorRecord]) -> Result<(), ActorError> {
-    fs.create_dir_all(sheaf)?;
+    ensure_dir_durable(fs, sheaf)?;
     let bytes = postcard::to_allocvec(records)
         .map_err(|err| ActorError::Corrupt {
             path: sheaf.join(ACTORS_FILE),
@@ -70,8 +70,7 @@ pub fn save(fs: &dyn Fs, sheaf: &Path, records: &[ActorRecord]) -> Result<(), Ac
     let tmp = sheaf.join(format!("{ACTORS_FILE}.tmp"));
     fs.write(&tmp, &bytes)?;
     fs.sync_file(&tmp)?;
-    fs.rename(&tmp, &path)?;
-    fs.sync_dir(sheaf)?;
+    publish_file(fs, &tmp, &path, PublishMode::ReplaceOwned)?;
     Ok(())
 }
 

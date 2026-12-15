@@ -65,12 +65,15 @@ impl RedactionRuleSet {
     }
 
     pub fn save(&self, gen_dir: &Path) -> std::io::Result<()> {
+        use crate::fs::{PublishMode, RealFs, publish_file};
         let bytes = postcard::to_allocvec(self)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
         let path = gen_dir.join("rules");
         let tmp = gen_dir.join(".rules.tmp");
-        std::fs::write(&tmp, &bytes)?;
-        std::fs::rename(&tmp, &path)?;
+        let fs = RealFs;
+        fs.write(&tmp, &bytes)?;
+        fs.sync_file(&tmp)?;
+        publish_file(&fs, &tmp, &path, PublishMode::ReplaceOwned)?;
         Ok(())
     }
 
@@ -234,7 +237,7 @@ where
         if entry.entry != sheaf_core::dirop::EntryKind::File {
             continue;
         }
-        let abs = root.join(entry.path.as_str());
+        let abs = sheaf_core::path_policy::join_rel_path(root, &entry.path);
         if let Ok(mut bytes) = std::fs::read(&abs) {
             if redact_fn(&mut bytes) > 0 {
                 live_matched.push(entry.path.as_str().to_owned());
@@ -435,8 +438,6 @@ where
             }
         }
     }
-    fs.sync_dir(&new_blobs_root)
-        .map_err(|err| format!("sync blobs dir: {err}"))?;
 
     // Write redacted snapshot at `valid_cut`.
     let extras = SnapshotExtras {

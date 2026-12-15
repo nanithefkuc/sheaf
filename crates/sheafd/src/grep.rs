@@ -25,7 +25,7 @@ use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sheaf_core::blob::{BlobHash, BlobSource, hash_bytes};
-use sheaf_core::dirop::RelPath;
+use sheaf_core::dirop::{DirOpKind, RelPath};
 use sheaf_core::ids::{FileId, Lsn, SheetId, ViewId};
 use sheaf_core::mask::Mask;
 use sheaf_core::sheet::{ContentKind, PosOp, SheetFlags, SheetPayload};
@@ -398,11 +398,15 @@ pub fn execute_grep(
         let Some(dag) = timeline.file_dag(file) else {
             continue;
         };
-        let path_str = paths_main.path_of(file).map(|p| p.as_str().to_owned());
+        let fallback_path = if paths_main.path_of(file).is_none() {
+            fallback_file_path(timeline, file)
+        } else {
+            None
+        };
+        let resolved_rel = paths_main.path_of(file).or(fallback_path.as_ref());
+        let path_str = resolved_rel.map(|p| p.as_str().to_owned());
         if let Some(ref filter) = path_filter {
-            let under = paths_main
-                .path_of(file)
-                .is_some_and(|p| p.starts_with(filter));
+            let under = resolved_rel.is_some_and(|p| p.starts_with(filter));
             if !under {
                 continue;
             }
@@ -706,6 +710,18 @@ fn enclosing_chapter(timeline: &Timeline, view: ViewId, lsn: Lsn) -> Option<Stri
         .rev()
         .find(|ch| ch.view_id == view && ch.lsn <= lsn)
         .map(|ch| ch.label.clone())
+}
+
+fn fallback_file_path(timeline: &Timeline, file: FileId) -> Option<RelPath> {
+    timeline
+        .dir_log()
+        .ops_for(file)
+        .iter()
+        .rev()
+        .find_map(|op| match &op.kind {
+            DirOpKind::Link { path, .. } | DirOpKind::Move { to: path, .. } => Some(path.clone()),
+            DirOpKind::Unlink => None,
+        })
 }
 
 // ---------------------------------------------------------------------------

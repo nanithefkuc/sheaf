@@ -45,33 +45,14 @@ use fuser::{MountOption, Session};
 use tracing::{info, warn};
 
 use crate::{CaptureOptions, CaptureSink};
-use sheaf_core::{blob::BlobHash, mask::Mask};
+pub use crate::intercepted::CommittedProjection;
 
 use self::reconcile::state_lock;
 use self::save::FuseState;
 use self::vfs::FuseVfs;
 
-
-/// The exact committed typed projection fingerprint for one repo-relative
-/// path (§4.6 served-generation proof): the Store's resolved projection
-/// for the supplied mask — never current visible/backing bytes and never
-/// a source cache. The runtime computes `hash`/`size`/`executable`/
-/// `is_symlink` from `sheaf_core::content::Resolved` of the exact mask;
-/// `executable` follows the typed image's executable bits
-/// (`Resolved.mode` with `mode & 0o111 != 0`). The backend binds a handle
-/// only when the bytes actually returned in a read match this fingerprint
-/// exactly; a mask alone can never prove image equivalence.
-#[derive(Clone, Debug, PartialEq)]
-pub struct CommittedProjection {
-    pub mask: Mask,
-    pub hash: BlobHash,
-    pub size: u64,
-    pub executable: bool,
-    pub is_symlink: bool,
-}
-
 /// Linux `EBUSY`, re-exported so consumers and tests do not need libc.
-pub const EBUSY: i32 = 16;
+pub const EBUSY: i32 = libc::EBUSY;
 
 /// Compile-time guarantee: the mount handle is `Send` so the daemon runtime
 /// can move it across threads (host requirement).

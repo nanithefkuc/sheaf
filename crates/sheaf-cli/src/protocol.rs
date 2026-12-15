@@ -15,7 +15,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
-use sheaf_protocol::{PROTOCOL_VERSION, Request, RpcError, call, socket_path};
+use sheaf_protocol::{
+    PROTOCOL_VERSION, Request, RpcError, call, endpoint_display, probe_endpoint_absent,
+};
 
 use crate::error::CliError;
 
@@ -70,10 +72,10 @@ impl Client {
                 format!(
                     "protocol version mismatch: daemon answered v{} at {}, this CLI speaks v{} only; no v1/v2 fallback is attempted",
                     response.version,
-                    socket_path(&self.root).display(),
+                    endpoint_display(&self.root).display(),
                     PROTOCOL_VERSION
                 ),
-                json!({ "socket": socket_path(&self.root).display().to_string() }),
+                endpoint_error_data(&endpoint_display(&self.root)),
             ));
         }
         if let Some(err) = response.error {
@@ -99,7 +101,7 @@ pub fn call_read_only(root: &Path, method: &str, params: Value) -> Result<Value,
             tracing::debug!(method, "daemon not running; serving read-only from the store");
             crate::offline::serve(root, method, &offline_params)
         }
-        Err(err) if err.code == "daemon_connection" && socket_has_no_listener(root) => {
+        Err(err) if err.code == "daemon_connection" && probe_endpoint_absent(root) => {
             tracing::debug!(
                 method,
                 "daemon shut down during call; serving read-only from the store"
@@ -107,16 +109,6 @@ pub fn call_read_only(root: &Path, method: &str, params: Value) -> Result<Value,
             crate::offline::serve(root, method, &offline_params)
         }
         Err(err) => Err(err),
-    }
-}
-
-fn socket_has_no_listener(root: &Path) -> bool {
-    match std::os::unix::net::UnixStream::connect(socket_path(root)) {
-        Ok(_) => false,
-        Err(err) => matches!(
-            err.kind(),
-            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-        ),
     }
 }
 
@@ -140,7 +132,7 @@ impl CliError {
 /// missing socket, refused connection, deadline, protocol-version refusal,
 /// malformed response, or other I/O failure.
 pub(crate) fn diagnose(root: &Path, err: &std::io::Error) -> CliError {
-    let socket = socket_path(root);
+    let endpoint = endpoint_display(root);
     let message = err.to_string();
     let code = match err.kind() {
         std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => {
@@ -159,21 +151,38 @@ pub(crate) fn diagnose(root: &Path, err: &std::io::Error) -> CliError {
         }
         _ => "daemon_connection",
     };
+    #[cfg(unix)]
+    let (label, target_kind) = ("socket", "socket");
+    #[cfg(windows)]
+    let (label, target_kind) = ("endpoint", "endpoint");
     let hint = match code {
         "daemon_not_running" => {
-            "\nhint: start the daemon with `sheaf daemon start` (or run `sheafd run` yourself)"
+            "\nhint: start the daemon with `sheaf daemon start` (or run `sheafd run` yourself)".to_string()
         }
         "daemon_timeout" => {
-            "\nhint: a daemon is listening on the control socket but did not answer before the deadline (daemon busy or stalled); inspect .sheaf/run/sheafd.log"
+            format!(
+                "\nhint: a daemon is listening on the control {target_kind} but did not answer before the deadline (daemon busy or stalled); inspect .sheaf/run/sheafd.log"
+            )
         }
-        _ => "",
+        _ => String::new(),
     };
     CliError::with_data(
         code,
         format!(
-            "cannot reach the sheaf daemon: {err}\nsocket: {}{hint}",
-            socket.display()
+            "cannot reach the sheaf daemon: {err}\n{label}: {}{hint}",
+            endpoint.display()
         ),
-        json!({ "socket": socket.display().to_string() }),
+        endpoint_error_data(&endpoint),
     )
+}
+
+fn endpoint_error_data(endpoint: &Path) -> serde_json::Value {
+    #[cfg(unix)]
+    {
+        json!({ "socket": endpoint.display().to_string() })
+    }
+    #[cfg(windows)]
+    {
+        json!({ "endpoint": endpoint.display().to_string() })
+    }
 }

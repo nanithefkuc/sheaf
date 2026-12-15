@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! Isolated server/protocol tests: version handshake, method routing, error
 //! shapes, and the bounded frame codec. No daemon, store, or mounts needed —
 //! `serve_connection` is driven over a socketpair with a mock dispatch.

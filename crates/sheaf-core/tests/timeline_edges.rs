@@ -143,7 +143,7 @@ fn read_surface_and_planning_inputs_are_covered() {
     assert_eq!(world.blobs.0.len(), 1);
 
     // The blanket observer impl for closures.
-    let observed = |_: &RelPath| Some(ObservedFile::file(b"one\n".to_vec()));
+    let observed = |_: &RelPath| Ok(Some(ObservedFile::file(b"one\n".to_vec())));
     let ctx = world.ctx().with_observer(&observed);
     let planned = world
         .tl
@@ -536,7 +536,7 @@ fn drift_then_rewind_forward_composes_a_non_empty_on_set() {
         .expect("undo plans");
     world.commit(undo);
 
-    let observed = |_: &RelPath| Some(ObservedFile::file(b"drifted\n".to_vec()));
+    let observed = |_: &RelPath| Ok(Some(ObservedFile::file(b"drifted\n".to_vec())));
     let ctx = world.ctx().with_observer(&observed);
     let planned = world
         .tl

@@ -12,8 +12,8 @@ use sheaf_core::dirop::RelPath;
 use sheaf_core::ids::Lsn;
 use sheaf_core::timeline::ObservedFile;
 use sheaf_core::timeline::{
-    DEFAULT_FILE_MODE, PlanCtx, PlanError, Planned, Target, Timeline, TimelineError,
-    WorktreeObserver,
+    DEFAULT_FILE_MODE, ObserveError, PlanCtx, PlanError, Planned, Target, Timeline,
+    TimelineError, WorktreeObserver,
 };
 
 fn p(text: &str) -> RelPath {
@@ -106,8 +106,8 @@ impl MapObserver {
 }
 
 impl WorktreeObserver for MapObserver {
-    fn observe(&self, path: &RelPath) -> Option<ObservedFile> {
-        self.files.get(path).cloned()
+    fn observe(&self, path: &RelPath) -> Result<Option<ObservedFile>, ObserveError> {
+        Ok(self.files.get(path).cloned())
     }
 }
 
@@ -117,12 +117,24 @@ struct RestlessObserver {
 }
 
 impl WorktreeObserver for RestlessObserver {
-    fn observe(&self, _path: &RelPath) -> Option<ObservedFile> {
+    fn observe(&self, _path: &RelPath) -> Result<Option<ObservedFile>, ObserveError> {
         let call = self.calls.get();
         self.calls.set(call + 1);
-        Some(ObservedFile::file(
+        Ok(Some(ObservedFile::file(
             format!("revision {call}\n").into_bytes(),
-        ))
+        )))
+    }
+}
+
+/// Always fails to observe a path (e.g., sharing violation or permission denied).
+struct FailingObserver;
+
+impl WorktreeObserver for FailingObserver {
+    fn observe(&self, path: &RelPath) -> Result<Option<ObservedFile>, ObserveError> {
+        Err(ObserveError {
+            path: path.clone(),
+            message: "sharing violation".to_owned(),
+        })
     }
 }
 
@@ -401,4 +413,17 @@ fn multiple_drifted_paths_get_distinct_record_ids() {
     world.commit(planned);
     assert_eq!(world.disk("d/a.txt"), Some(b"a1\n".to_vec()));
     assert_eq!(world.disk("d/b.txt"), Some(b"b1\n".to_vec()));
+}
+
+#[test]
+fn observe_error_propagates_instead_of_implying_absence() {
+    let mut world = World::new();
+    world.capture("a.txt", b"one\n");
+    let second = world.capture("a.txt", b"one two\n");
+    let ctx = world.ctx().with_observer(&FailingObserver);
+    let err = world
+        .tl
+        .plan_undo(0, &Target::sheets([second.sheets[0].id]), &ctx)
+        .unwrap_err();
+    assert!(matches!(err, PlanError::Observe(ObserveError { .. })), "{err:?}");
 }

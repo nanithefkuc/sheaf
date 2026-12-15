@@ -52,30 +52,34 @@ Key subcommands (all support `--json`; mutating commands support `--dry-run`):
 work offline without a running daemon (`doctor --repair` runs offline under the
 store lock). Rewind retains the displaced state as `tip-<lsn>`.
 
-The control socket is `.sheaf/run/control-v2.sock` (newline-delimited JSON,
-protocol version 2, backed by a symlink into `$XDG_RUNTIME_DIR/sheaf/`). Daemon
-logs are written to `.sheaf/run/sheafd.log`.
+The control endpoint is `.sheaf/run/control-v2.sock` on Unix (backed by a
+symlink into `$XDG_RUNTIME_DIR/sheaf/`) and `.sheaf/run/control-v2.endpoint`
+pointing at a local user-restricted named pipe on Windows (newline-delimited
+JSON, protocol version 2). Daemon logs are written to `.sheaf/run/sheafd.log`.
 
 ## Capture Backends
 
 ### Watcher (default, Tier W)
 
-The default capture backend uses Linux `inotify` plus periodic stat
-reconciliation. It runs completely unprivileged — no `CAP_SYS_ADMIN` required.
-`sheaf init` checks `max_user_watches` and reports an actionable message if it
-needs to be raised.
+The default capture backend uses Linux `inotify` (or `ReadDirectoryChangesW` on
+Windows) plus periodic stat reconciliation. It runs completely unprivileged —
+no root/`CAP_SYS_ADMIN` or driver installation required. On Linux, `sheaf init`
+checks `max_user_watches` and reports an actionable message if it needs to be
+raised.
 
 ```bash
 sheafd run --root <repo> --backend watcher
 ```
 
-### Optional FUSE (Tier F)
+### Optional FUSE / WinFsp (Tier F)
 
-Tier F provides an opt-in in-place FUSE mount for synchronous capture and
-per-process actor attribution:
+Tier F provides an opt-in mounted filesystem view for synchronous save-cycle
+capture and per-process actor attribution:
+
+**Linux (FUSE):**
 
 ```bash
-sheaf up   --root <repo>          # mount
+sheaf up   --root <repo>          # mount in place
 sheaf down --root <repo> [--lazy] # unmount
 ```
 
@@ -83,6 +87,23 @@ On daemon exit or crash, an independent watchdog lazy-unmounts the FUSE layer
 so the workspace drops cleanly back to Watcher mode. A systemd user unit is
 provided at [`deploy/sheafd.service`](./deploy/sheafd.service) with an
 `ExecStopPost` safety-net detach (`sheafd unmount --root ROOT --lazy`).
+
+**Windows (opt-in WinFsp):**
+
+Tier W works on Windows with zero external dependencies. If you install
+[WinFsp](https://github.com/winfsp/winfsp) (`winfsp-x64.dll` on x64 or `winfsp-a64.dll` on ARM64 via WinFsp 2.2+),
+`sheafd` loads it dynamically at `sheaf up` time:
+
+```powershell
+# Default safe topology: sibling mountpoint <repo>.sheaf-mount (or --mount X:)
+sheaf up --root C:\path\to\repo [--mount C:\path\to\repo.sheaf-mount | X:]
+sheaf down --root C:\path\to\repo
+
+# Explicit opt-in in-place move-aside protected by an external recovery ledger
+sheaf up --root C:\path\to\repo --in-place
+sheaf doctor --root C:\path\to\repo --mount
+sheaf recover --root C:\path\to\repo --mount   # offline recovery after hard crash
+```
 
 ## MCP Server
 
@@ -151,3 +172,11 @@ pytest scripts/tests/
   and optional FUSE trace suite over isolated temp repos.
 - `scripts/perf_gate.py` + `scripts/perf-budgets.json` — performance benchmark
   harness.
+
+## Third-Party Notices
+
+- **WinFsp** (optional Windows Tier F runtime support, dynamically loaded via
+  `winfsp-x64.dll` / `winfsp-a64.dll` only when installed):
+  `WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos`
+  (<https://github.com/winfsp/winfsp>). Used under the WinFsp GPLv3 FLOSS
+  Exception for MIT-licensed open-source software.

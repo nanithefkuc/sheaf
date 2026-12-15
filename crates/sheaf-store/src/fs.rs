@@ -36,13 +36,72 @@
 //! [`Fs::sync_dir`] of that directory. Symlink modes are not supported.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
+#[cfg(unix)]
 use std::fs::{self, File, OpenOptions};
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
+
+/// Encodes an [`OsStr`] into store bytes.
+///
+/// Unix preserves raw arbitrary bytes; Windows requires valid UTF-8 so foreign
+/// or ill-formed surrogate targets fail explicitly instead of corrupting hashes.
+#[cfg(unix)]
+pub(crate) fn os_str_to_bytes(s: &OsStr) -> io::Result<Vec<u8>> {
+    use std::os::unix::ffi::OsStrExt;
+    Ok(s.as_bytes().to_vec())
+}
+
+/// Encodes an [`OsStr`] into store bytes (strict UTF-8 on Windows).
+#[cfg(windows)]
+pub(crate) fn os_str_to_bytes(s: &OsStr) -> io::Result<Vec<u8>> {
+    s.to_str().map(|text| text.as_bytes().to_vec()).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "non-UTF-8 path or symlink target is unsupported on Windows",
+        )
+    })
+}
+
+/// Decodes store bytes into an [`OsString`].
+#[cfg(unix)]
+pub(crate) fn bytes_to_os_string(bytes: &[u8]) -> io::Result<OsString> {
+    use std::os::unix::ffi::OsStringExt;
+    Ok(OsString::from_vec(bytes.to_vec()))
+}
+
+/// Decodes store bytes into an [`OsString`] (strict UTF-8 on Windows).
+#[cfg(windows)]
+pub(crate) fn bytes_to_os_string(bytes: &[u8]) -> io::Result<OsString> {
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "non-UTF-8 path or symlink target is unsupported on Windows",
+        )
+    })?;
+    Ok(OsString::from(text))
+}
+
+/// How [`Fs::publish_moves`] handles an existing destination entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PublishMode {
+    /// Replace a store-owned destination entry atomically.
+    ReplaceOwned,
+    /// Fail with [`io::ErrorKind::AlreadyExists`] if `to` already exists.
+    NoReplace,
+}
+
+/// One atomic namespace publication step `(from -> to)`.
+#[derive(Clone, Copy, Debug)]
+pub struct PublishMove<'a> {
+    pub from: &'a Path,
+    pub to: &'a Path,
+    pub mode: PublishMode,
+}
 
 /// Permission bits reported by [`FsMetadata::mode`] and accepted by
 /// [`Fs::set_mode`] (`st_mode & 0o7777`, including set-id and sticky bits).
@@ -141,6 +200,16 @@ pub trait Fs: Send + Sync + fmt::Debug {
     /// Makes the directory's entries durable.
     fn sync_dir(&self, path: &Path) -> io::Result<()>;
 
+    /// Whether the directory's entries can be made durable via [`Fs::sync_dir`].
+    fn supports_dir_sync(&self) -> bool {
+        true
+    }
+
+    /// Whether atomic namespace exchange ([`Fs::rename_exchange`]) is supported.
+    fn supports_rename_exchange(&self) -> bool {
+        true
+    }
+
     /// Lists directory entries as full paths, sorted for determinism.
     fn read_dir(&self, path: &Path) -> io::Result<Vec<PathBuf>>;
 
@@ -151,8 +220,163 @@ pub trait Fs: Send + Sync + fmt::Debug {
     fn exists(&self, path: &Path) -> bool {
         self.metadata(path).is_ok()
     }
+
+    /// Publishes one or more pre-flushed namespace entries durably.
+    ///
+    /// On POSIX (`RealFs` and `FaultFs`), executes each rename according to its
+    /// [`PublishMode`] and syncs every touched parent directory once. On
+    /// Windows NTFS, performs qualified write-through handle renames.
+    fn publish_moves(&self, moves: &[PublishMove<'_>]) -> io::Result<()> {
+        publish_moves_posix(self, moves)
+    }
+
+    /// Creates a new directory `path` and makes both `path` and its parent
+    /// directory entry durable.
+    fn create_dir_durable(&self, path: &Path) -> io::Result<()> {
+        self.create_dir(path)?;
+        self.sync_dir(path)?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                self.sync_dir(parent)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes a file or symlink and makes the removal durable in its parent.
+    fn remove_file_durable(&self, path: &Path) -> io::Result<()> {
+        self.remove_file(path)?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                self.sync_dir(parent)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes an empty directory and makes the removal durable in its parent.
+    fn remove_dir_durable(&self, path: &Path) -> io::Result<()> {
+        self.remove_dir(path)?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                self.sync_dir(parent)?;
+            }
+        }
+        Ok(())
+    }
 }
 
+fn publish_moves_posix<F: Fs + ?Sized>(fs: &F, moves: &[PublishMove<'_>]) -> io::Result<()> {
+    if moves.is_empty() {
+        return Ok(());
+    }
+    let mut dirs: BTreeSet<&Path> = BTreeSet::new();
+    for mv in moves {
+        match mv.mode {
+            PublishMode::ReplaceOwned => fs.rename(mv.from, mv.to)?,
+            PublishMode::NoReplace => fs.rename_noreplace(mv.from, mv.to)?,
+        }
+        if let Some(parent) = mv.to.parent() {
+            if !parent.as_os_str().is_empty() {
+                dirs.insert(parent);
+            }
+        }
+        if let Some(parent) = mv.from.parent() {
+            if !parent.as_os_str().is_empty() {
+                dirs.insert(parent);
+            }
+        }
+    }
+    for dir in dirs {
+        fs.sync_dir(dir)?;
+    }
+    Ok(())
+}
+
+/// Publishes a single already-flushed file `tmp` to `dest` durably.
+pub fn publish_file(fs: &dyn Fs, tmp: &Path, dest: &Path, mode: PublishMode) -> io::Result<()> {
+    fs.publish_moves(&[PublishMove {
+        from: tmp,
+        to: dest,
+        mode,
+    }])
+}
+
+/// Exclusively creates `tmp`, writes and flushes `data`, and publishes `tmp`
+/// to `dest` without replacing any existing destination.
+pub fn write_new_durable(fs: &dyn Fs, tmp: &Path, dest: &Path, data: &[u8]) -> io::Result<()> {
+    match fs.write_new(tmp, data) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            fs.remove_file(tmp)?;
+            fs.write_new(tmp, data)?;
+        }
+        Err(err) => return Err(err),
+    }
+    if let Err(err) = fs
+        .sync_file(tmp)
+        .and_then(|()| publish_file(fs, tmp, dest, PublishMode::NoReplace))
+    {
+        let _ = fs.remove_file(tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Ensures `path` and any missing ancestors exist as durable directories.
+pub fn ensure_dir_durable(fs: &dyn Fs, path: &Path) -> io::Result<()> {
+    match fs.metadata(path) {
+        Ok(meta) if meta.is_dir => return Ok(()),
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{} exists and is not a directory", path.display()),
+            ));
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let mut missing = Vec::new();
+    let mut cur = path;
+    loop {
+        missing.push(cur);
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        match fs.metadata(parent) {
+            Ok(meta) if meta.is_dir => break,
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    format!("{} exists and is not a directory", parent.display()),
+                ));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => cur = parent,
+            Err(err) => return Err(err),
+        }
+    }
+    for dir in missing.into_iter().rev() {
+        match fs.create_dir_durable(dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                let meta = fs.metadata(dir)?;
+                if !meta.is_dir {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("{} exists and is not a directory", dir.display()),
+                    ));
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn reject_symlink(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => Err(io::Error::new(
@@ -207,7 +431,12 @@ impl RealFs {
     }
 }
 
+#[cfg(unix)]
 impl Fs for RealFs {
+    fn supports_rename_exchange(&self) -> bool {
+        cfg!(target_os = "linux")
+    }
+
     fn create_dir_all(&self, path: &Path) -> io::Result<()> {
         fs::create_dir_all(path)
     }
@@ -280,7 +509,7 @@ impl Fs for RealFs {
         use std::os::unix::fs::FileExt;
         reject_symlink(path)?;
         let file = OpenOptions::new().write(true).open(path)?;
-        file.write_at(data, offset).map(|_| ())
+        file.write_all_at(data, offset)
     }
 
     fn write_new(&self, path: &Path, data: &[u8]) -> io::Result<()> {
@@ -333,6 +562,10 @@ impl Fs for RealFs {
         })
     }
 }
+
+#[cfg(windows)]
+#[path = "fs_windows.rs"]
+mod fs_windows;
 
 /// A fault to inject at the *n*-th mutating call (1-based).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -421,6 +654,7 @@ struct Inner {
     /// `None` selects a mode per crash from `crash_seed`.
     crash_mode: Option<CrashMode>,
     crash_seed: u64,
+    guarded_displacement: bool,
 }
 
 impl Inner {
@@ -445,6 +679,7 @@ impl Inner {
             powered_off: false,
             crash_mode: Some(CrashMode::Drop),
             crash_seed: 0,
+            guarded_displacement: false,
         }
     }
 
@@ -702,6 +937,11 @@ impl FaultFs {
 
     pub fn set_fault(&self, fault: Option<Fault>) {
         self.lock().fault = fault;
+    }
+
+    /// Simulates a platform without `rename_exchange` (Windows W4 guarded displacement).
+    pub fn set_guarded_displacement(&self, enabled: bool) {
+        self.lock().guarded_displacement = enabled;
     }
 
     /// Uses `mode` for every future crash.
@@ -984,6 +1224,12 @@ impl Fs for FaultFs {
     fn rename_exchange(&self, from: &Path, to: &Path) -> io::Result<()> {
         let from_comps = components(from)?;
         let to_comps = components(to)?;
+        if self.lock().guarded_displacement {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "rename_exchange disabled in guarded_displacement mode",
+            ));
+        }
         self.lock().mutate(|inner| {
             // RENAME_EXCHANGE requires both names to exist.
             let source = inner.lookup(&from_comps)?;
@@ -1139,6 +1385,10 @@ impl Fs for FaultFs {
             }
             Ok(())
         })
+    }
+
+    fn supports_rename_exchange(&self) -> bool {
+        !self.lock().guarded_displacement
     }
 
     fn read_dir(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
@@ -1757,39 +2007,76 @@ mod tests {
         fs.truncate(&dir.join("a"), 1).unwrap();
         assert_eq!(fs.read(&dir.join("a")).unwrap(), b"1");
         fs.set_mode(&dir.join("a"), 0o600).unwrap();
-        assert_eq!(fs.metadata(&dir.join("a")).unwrap().mode, 0o600);
-        fs.rename(&dir.join("a"), &dir.join("nested/b")).unwrap();
-        assert!(!fs.exists(&dir.join("a")));
-        fs.sync_file(&dir.join("nested/b")).unwrap();
-        fs.sync_dir(&dir.join("nested")).unwrap();
-        fs.sync_dir(&dir).unwrap();
-        assert_eq!(fs.metadata(&dir.join("nested/b")).unwrap().len, 1);
-        let entries = fs.read_dir(&dir.join("nested")).unwrap();
-        assert_eq!(entries, vec![dir.join("nested/b")]);
 
-        fs.create_dir(&dir.join("empty")).unwrap();
-        assert!(fs.metadata(&dir.join("empty")).unwrap().is_dir);
-        fs.remove_dir(&dir.join("empty")).unwrap();
-        assert!(!fs.exists(&dir.join("empty")));
+        #[cfg(unix)]
+        {
+            assert_eq!(fs.metadata(&dir.join("a")).unwrap().mode, 0o600);
+            fs.rename(&dir.join("a"), &dir.join("nested/b")).unwrap();
+            assert!(!fs.exists(&dir.join("a")));
+            fs.sync_file(&dir.join("nested/b")).unwrap();
+            fs.sync_dir(&dir.join("nested")).unwrap();
+            fs.sync_dir(&dir).unwrap();
+            assert_eq!(fs.metadata(&dir.join("nested/b")).unwrap().len, 1);
+            let entries = fs.read_dir(&dir.join("nested")).unwrap();
+            assert_eq!(entries, vec![dir.join("nested/b")]);
 
-        fs.symlink(&dir.join("nested/b"), &dir.join("link"))
-            .unwrap();
-        assert_eq!(
-            fs.read_link(&dir.join("link")).unwrap(),
-            dir.join("nested/b")
-        );
-        let meta = fs.metadata(&dir.join("link")).unwrap();
-        assert!(meta.is_symlink && !meta.is_file && !meta.is_dir);
-        assert_eq!(
-            fs.set_mode(&dir.join("link"), 0o600).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
-        assert_eq!(
-            fs.sync_file(&dir.join("link")).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
-        fs.remove_file(&dir.join("link")).unwrap();
-        fs.remove_file(&dir.join("nested/b")).unwrap();
-        assert!(!fs.exists(&dir.join("nested/b")));
+            fs.create_dir(&dir.join("empty")).unwrap();
+            assert!(fs.metadata(&dir.join("empty")).unwrap().is_dir);
+            fs.remove_dir(&dir.join("empty")).unwrap();
+            assert!(!fs.exists(&dir.join("empty")));
+
+            fs.symlink(&dir.join("nested/b"), &dir.join("link"))
+                .unwrap();
+            assert_eq!(
+                fs.read_link(&dir.join("link")).unwrap(),
+                dir.join("nested/b")
+            );
+            let meta = fs.metadata(&dir.join("link")).unwrap();
+            assert!(meta.is_symlink && !meta.is_file && !meta.is_dir);
+            assert_eq!(
+                fs.set_mode(&dir.join("link"), 0o600).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                fs.sync_file(&dir.join("link")).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            fs.remove_file(&dir.join("link")).unwrap();
+            fs.remove_file(&dir.join("nested/b")).unwrap();
+            assert!(!fs.exists(&dir.join("nested/b")));
+        }
+
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                fs.metadata(&dir.join("a")).unwrap().mode,
+                DEFAULT_FILE_MODE
+            );
+            assert_eq!(
+                fs.sync_dir(&dir).unwrap_err().kind(),
+                io::ErrorKind::Unsupported
+            );
+            fs.sync_file(&dir.join("a")).unwrap();
+            publish_file(&fs, &dir.join("a"), &dir.join("nested/b"), PublishMode::ReplaceOwned)
+                .unwrap();
+            assert!(!fs.exists(&dir.join("a")));
+            assert_eq!(fs.metadata(&dir.join("nested/b")).unwrap().len, 1);
+            let entries = fs.read_dir(&dir.join("nested")).unwrap();
+            assert_eq!(entries, vec![dir.join("nested/b")]);
+
+            fs.create_dir_durable(&dir.join("empty")).unwrap();
+            assert!(fs.metadata(&dir.join("empty")).unwrap().is_dir);
+            fs.remove_dir_durable(&dir.join("empty")).unwrap();
+            assert!(!fs.exists(&dir.join("empty")));
+
+            assert_eq!(
+                fs.symlink(&dir.join("nested/b"), &dir.join("link"))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::Unsupported
+            );
+            fs.remove_file_durable(&dir.join("nested/b")).unwrap();
+            assert!(!fs.exists(&dir.join("nested/b")));
+        }
     }
 }

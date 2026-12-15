@@ -619,6 +619,10 @@ impl Timeline {
         members
     }
 
+    pub fn is_op_group_expired(&self, id: OpGroupId) -> bool {
+        self.expired_op_groups.contains_key(&id)
+    }
+
     pub fn view_ids(&self) -> impl DoubleEndedIterator<Item = ViewId> + '_ {
         self.views.keys().copied()
     }
@@ -1665,6 +1669,23 @@ impl Timeline {
         })
     }
 
+    /// Plan a selective §5.2 `view apply` from `src` into `dst` with per-file
+    /// whole-path, explicit-Sheet, or hunk-synthesized text selections, plus
+    /// optional unlinked deletions (`unlinked_files`), without silently
+    /// expanding missing Sheet dependencies.
+    pub fn plan_apply_selective(
+        &self,
+        src: ViewId,
+        dst: ViewId,
+        specs: &BTreeMap<FileId, ViewApplyFileSpec>,
+        unlinked_files: &[FileId],
+        ctx: &PlanCtx<'_>,
+    ) -> Result<Planned, PlanError> {
+        self.with_drift(ctx, |timeline, ctx| {
+            timeline.plan_apply_selective_once(src, dst, specs, unlinked_files, ctx)
+        })
+    }
+
     /// Plan a compaction of `members` for `file` (§3.8.1), in the
     /// `TxnKind::Compact` transaction `ctx.next_lsn`. No worktree writes.
     ///
@@ -1821,7 +1842,7 @@ impl Timeline {
             let inner = plan(&work, &sub)?;
             let mut mismatches: Vec<(RelPath, Option<ObservedFile>)> = Vec::new();
             for step in &inner.plan.writes {
-                let observed = observer.observe(&step.path);
+                let observed = observer.observe(&step.path)?;
                 if !observed_matches(observed.as_ref(), step.expect.as_ref()) {
                     mismatches.push((step.path.clone(), observed));
                 }
@@ -2819,6 +2840,84 @@ impl Timeline {
         Build::new(self, view, draft, ctx.next_lsn, ctx.blobs)?.finish(ctx, None)
     }
 
+    fn apply_path_catchup(
+        &self,
+        file: FileId,
+        src_path: &RelPath,
+        src_state: &ViewState,
+        dst_path: Option<&RelPath>,
+        dst_state: &ViewState,
+        draft: &mut Draft,
+        next_id: &mut Lsn,
+    ) -> Result<(), PlanError> {
+        if dst_path == Some(src_path) {
+            return Ok(());
+        }
+        let has_on = self
+            .dir_log
+            .ops_for(file)
+            .iter()
+            .any(|op| dst_state.dir.contains(op.id));
+        let op = match dst_path {
+            None if !has_on => {
+                for op in self.dir_log.ops_for(file) {
+                    if src_state.dir.contains(op.id) {
+                        draft.dir_new.insert(op.id);
+                    }
+                }
+                return Ok(());
+            }
+            None => {
+                let id = *next_id;
+                *next_id += 1;
+                self.dir_log
+                    .link(id, file, src_path.clone(), EntryKind::File, &dst_state.dir)
+                    .map_err(TimelineError::from)?
+            }
+            Some(path) => {
+                let id = *next_id;
+                *next_id += 1;
+                self.dir_log
+                    .move_file(id, file, path, src_path.clone(), &dst_state.dir)
+                    .map_err(TimelineError::from)?
+            }
+        };
+        draft.dir_new.insert(op.id);
+        draft.new_dirops.push(op);
+        Ok(())
+    }
+
+    fn apply_unlink_catchup(
+        &self,
+        file: FileId,
+        src_state: &ViewState,
+        dst_state: &ViewState,
+        draft: &mut Draft,
+        next_id: &mut Lsn,
+    ) -> Result<(), PlanError> {
+        let file_ops = self.dir_log.ops_for(file);
+        let dst_is_prefix = file_ops
+            .iter()
+            .all(|op| !dst_state.dir.contains(op.id) || src_state.dir.contains(op.id));
+        if dst_is_prefix {
+            for op in file_ops {
+                if src_state.dir.contains(op.id) && !dst_state.dir.contains(op.id) {
+                    draft.dir_new.insert(op.id);
+                }
+            }
+        } else {
+            let id = *next_id;
+            *next_id += 1;
+            let op = self
+                .dir_log
+                .unlink(id, file, &dst_state.dir)
+                .map_err(TimelineError::from)?;
+            draft.dir_new.insert(op.id);
+            draft.new_dirops.push(op);
+        }
+        Ok(())
+    }
+
     fn plan_apply_once(
         &self,
         src: ViewId,
@@ -2837,6 +2936,7 @@ impl Timeline {
             .path_state(&dst_state.dir)
             .map_err(TimelineError::from)?;
         let mut draft = self.empty_draft(dst, TxnKind::Apply)?;
+        let mut next_id = ctx.next_lsn + 1;
         let selected: Vec<(FileId, RelPath)> = src_paths
             .iter()
             .filter(|(_, entry)| entry.entry == EntryKind::File)
@@ -2856,47 +2956,22 @@ impl Timeline {
             if on.is_empty() && dst_path.as_ref() == Some(&src_path) {
                 continue;
             }
-            {
+            if !on.is_empty() {
                 let entry = draft.touch(file, &dst_mask);
                 for id in on.iter() {
                     entry.new.insert(id);
                 }
             }
-            if dst_path.as_ref() == Some(&src_path) {
-                continue;
-            }
-            let has_on = self
-                .dir_log
-                .ops_for(file)
-                .iter()
-                .any(|op| dst_state.dir.contains(op.id));
-            let id = ctx.next_lsn + 1 + draft.new_dirops.len() as Lsn;
-            let op = match dst_path {
-                None if !has_on => {
-                    // Turn the source's whole ON chain on.
-                    for op in self.dir_log.ops_for(file) {
-                        if src_state.dir.contains(op.id) {
-                            draft.dir_new.insert(op.id);
-                        }
-                    }
-                    continue;
-                }
-                None => self
-                    .dir_log
-                    .link(id, file, src_path.clone(), EntryKind::File, &dst_state.dir)
-                    .map_err(TimelineError::from)?,
-                Some(path) => self
-                    .dir_log
-                    .move_file(id, file, &path, src_path.clone(), &dst_state.dir)
-                    .map_err(TimelineError::from)?,
-            };
-            draft.dir_new.insert(op.id);
-            draft.new_dirops.push(op);
+            self.apply_path_catchup(
+                file,
+                &src_path,
+                src_state,
+                dst_path.as_ref(),
+                dst_state,
+                &mut draft,
+                &mut next_id,
+            )?;
         }
-        // Deletions: files live in `dst` that `src` actively unlinked.
-        // Only files where `src` turned ON an `Unlink` DirOp not ON in `dst`
-        // qualify — a file newly created in `dst` after `src` was spawned has
-        // no `Unlink` in `src_state.dir` and must not be deleted.
         let unlinked: Vec<FileId> = dst_paths
             .iter()
             .filter(|(_, entry)| entry.entry == EntryKind::File)
@@ -2914,32 +2989,321 @@ impl Timeline {
             .map(|(file, _)| file)
             .collect();
         for file in unlinked {
-            let file_ops = self.dir_log.ops_for(file);
-            let dst_is_prefix = file_ops
-                .iter()
-                .all(|op| !dst_state.dir.contains(op.id) || src_state.dir.contains(op.id));
-            if dst_is_prefix {
-                // `src`'s ON chain cleanly extends `dst`'s ON chain to the
-                // Unlink: turn ON the View's own Unlink (and any intermediate
-                // ops) directly without allocating a duplicate DirOp.
-                for op in file_ops {
-                    if src_state.dir.contains(op.id) && !dst_state.dir.contains(op.id) {
-                        draft.dir_new.insert(op.id);
-                    }
-                }
-            } else {
-                // `dst` diverged on `file`'s DirOp chain (e.g. moved after
-                // spawn): append a fresh Unlink on top of `dst`'s live head.
-                let id = ctx.next_lsn + 1 + draft.new_dirops.len() as Lsn;
-                let op = self
-                    .dir_log
-                    .unlink(id, file, &dst_state.dir)
-                    .map_err(TimelineError::from)?;
-                draft.dir_new.insert(op.id);
-                draft.new_dirops.push(op);
-            }
+            self.apply_unlink_catchup(file, src_state, dst_state, &mut draft, &mut next_id)?;
         }
         draft.files.retain(|_, entry| entry.old != entry.new);
+        if draft.files.is_empty() && draft.dir_old == draft.dir_new {
+            return Ok(Planned::empty(ctx.next_lsn, TxnKind::Apply, dst));
+        }
+        Build::new(self, dst, draft, ctx.next_lsn, ctx.blobs)?.finish(ctx, None)
+    }
+
+    fn plan_apply_selective_once(
+        &self,
+        src: ViewId,
+        dst: ViewId,
+        specs: &BTreeMap<FileId, ViewApplyFileSpec>,
+        unlinked_files: &[FileId],
+        ctx: &PlanCtx<'_>,
+    ) -> Result<Planned, PlanError> {
+        if src == dst {
+            return Err(TimelineError::InvalidApplySelection(
+                "source and destination views must differ".to_owned(),
+            )
+            .into());
+        }
+        let src_state = self.view_state(src)?;
+        let dst_state = self.view_state(dst)?;
+        if specs.is_empty() && unlinked_files.is_empty() {
+            return Ok(Planned::empty(ctx.next_lsn, TxnKind::Apply, dst));
+        }
+        for &file in unlinked_files {
+            if specs.contains_key(&file) {
+                return Err(TimelineError::InvalidApplySelection(format!(
+                    "file {file} cannot be both applied and unlinked in one request"
+                ))
+                .into());
+            }
+        }
+        let src_paths = self
+            .dir_log
+            .path_state(&src_state.dir)
+            .map_err(TimelineError::from)?;
+        let dst_paths = self
+            .dir_log
+            .path_state(&dst_state.dir)
+            .map_err(TimelineError::from)?;
+        let mut draft = self.empty_draft(dst, TxnKind::Apply)?;
+        let mut staged = MemBlobs::default();
+        let mut next_id = ctx.next_lsn + 1;
+
+        for (&file, spec) in specs {
+            let file_state = self
+                .files
+                .get(&file)
+                .ok_or(TimelineError::UnknownFile(file))?;
+            let src_mask = src_state.masks.get(&file).cloned().unwrap_or_default();
+            let dst_mask = dst_state.masks.get(&file).cloned().unwrap_or_default();
+            let src_path = src_paths.path_of(file).cloned();
+            let dst_path = dst_paths.path_of(file).cloned();
+
+            match spec {
+                ViewApplyFileSpec::WholePath => {
+                    let Some(sp) = src_path else {
+                        return Err(TimelineError::InvalidApplySelection(format!(
+                            "file {file} is not live in source view {src}"
+                        ))
+                        .into());
+                    };
+                    if src_mask.is_empty() {
+                        return Err(TimelineError::InvalidApplySelection(format!(
+                            "file {file} has empty source mask in view {src}"
+                        ))
+                        .into());
+                    }
+                    let on = src_mask.difference(&dst_mask);
+                    if !on.is_empty() {
+                        let entry = draft.touch(file, &dst_mask);
+                        for id in on.iter() {
+                            entry.new.insert(id);
+                        }
+                    }
+                    self.apply_path_catchup(
+                        file,
+                        &sp,
+                        src_state,
+                        dst_path.as_ref(),
+                        dst_state,
+                        &mut draft,
+                        &mut next_id,
+                    )?;
+                }
+                ViewApplyFileSpec::Sheets {
+                    sheets,
+                    include_dirops,
+                } => {
+                    if sheets.is_empty() && !*include_dirops {
+                        return Err(TimelineError::InvalidApplySelection(format!(
+                            "file {file} selection has no sheets and include_dirops is false"
+                        ))
+                        .into());
+                    }
+                    let mut selected_set = BTreeSet::new();
+                    for &sid in sheets {
+                        let Some(&owner) = self.sheet_file.get(&sid) else {
+                            return Err(TimelineError::UnknownSheet(sid).into());
+                        };
+                        if owner != file {
+                            return Err(TimelineError::SheetWrongFile {
+                                sheet: sid,
+                                expected: file,
+                                actual: owner,
+                            }
+                            .into());
+                        }
+                        if !src_mask.contains(sid) || dst_mask.contains(sid) {
+                            return Err(TimelineError::InvalidApplySelection(format!(
+                                "sheet {sid} on file {file} is not a view-only sheet of view {src}"
+                            ))
+                            .into());
+                        }
+                        selected_set.insert(sid);
+                    }
+                    // Verify parent dependency closure within view-only sheets without silent expansion.
+                    let mut missing = Vec::new();
+                    for &sid in &selected_set {
+                        let Some(sheet) = file_state.dag.get(sid) else {
+                            return Err(TimelineError::UnknownSheet(sid).into());
+                        };
+                        for parent_id in sheet.parents.iter() {
+                            if src_mask.contains(parent_id)
+                                && !dst_mask.contains(parent_id)
+                                && !selected_set.contains(&parent_id)
+                            {
+                                missing.push(parent_id);
+                            }
+                        }
+                    }
+                    if !missing.is_empty() {
+                        missing.sort_unstable();
+                        missing.dedup();
+                        return Err(TimelineError::MissingApplyDependencies {
+                            file,
+                            missing,
+                            requested: selected_set.into_iter().collect(),
+                        }
+                        .into());
+                    }
+
+                    if !selected_set.is_empty() {
+                        let entry = draft.touch(file, &dst_mask);
+                        for sid in &selected_set {
+                            entry.new.insert(*sid);
+                        }
+                    }
+                    if *include_dirops {
+                        match src_path {
+                            Some(sp) => {
+                                self.apply_path_catchup(
+                                    file,
+                                    &sp,
+                                    src_state,
+                                    dst_path.as_ref(),
+                                    dst_state,
+                                    &mut draft,
+                                    &mut next_id,
+                                )?;
+                            }
+                            None => {
+                                if dst_path.is_none() {
+                                    return Err(TimelineError::InvalidApplySelection(format!(
+                                        "file {file} is absent in both source and destination"
+                                    ))
+                                    .into());
+                                }
+                                let has_unlink = self.dir_log.ops_for(file).iter().any(|op| {
+                                    matches!(op.kind, crate::dirop::DirOpKind::Unlink)
+                                        && src_state.dir.contains(op.id)
+                                        && !dst_state.dir.contains(op.id)
+                                });
+                                if !has_unlink {
+                                    return Err(TimelineError::InvalidApplySelection(format!(
+                                        "file {file} was not unlinked by view {src}"
+                                    ))
+                                    .into());
+                                }
+                                self.apply_unlink_catchup(
+                                    file,
+                                    src_state,
+                                    dst_state,
+                                    &mut draft,
+                                    &mut next_id,
+                                )?;
+                            }
+                        }
+                    } else if dst_path.is_none() && !selected_set.is_empty() {
+                        return Err(TimelineError::InvalidApplySelection(format!(
+                            "cannot apply sheets for unlinked file {file} without path creation DirOps"
+                        ))
+                        .into());
+                    }
+                }
+                ViewApplyFileSpec::SynthesizedTextSheet {
+                    base_mask,
+                    text,
+                    actor,
+                    include_create_link,
+                } => {
+                    let Some(sp) = src_path else {
+                        return Err(TimelineError::InvalidApplySelection(format!(
+                            "cannot synthesize text sheet for unlinked file {file} in view {src}"
+                        ))
+                        .into());
+                    };
+                    if src_mask.is_empty() {
+                        return Err(TimelineError::InvalidApplySelection(format!(
+                            "file {file} has empty source mask in view {src}"
+                        ))
+                        .into());
+                    }
+                    for sid in base_mask.iter() {
+                        if !src_mask.contains(sid) || !dst_mask.contains(sid) {
+                            return Err(TimelineError::InvalidApplySelection(format!(
+                                "base_mask sheet {sid} on file {file} is not shared between view {src} and destination {dst}"
+                            ))
+                            .into());
+                        }
+                    }
+                    let base_resolved = if base_mask.is_empty() {
+                        None
+                    } else {
+                        let resolved = self.resolve_mask(file, base_mask, ctx.blobs)?;
+                        if resolved.kind != ContentKind::Text {
+                            return Err(TimelineError::InvalidApplySelection(format!(
+                                "base_mask for file {file} resolves to non-text kind {:?}",
+                                resolved.kind
+                            ))
+                            .into());
+                        }
+                        Some(resolved)
+                    };
+                    let prev_pair = base_resolved
+                        .as_ref()
+                        .map(|r| (r.kind, r.bytes.as_slice()));
+                    if let Some(payload) = crate::diff::payload_for_capture(
+                        prev_pair,
+                        ContentKind::Text,
+                        text.as_bytes(),
+                        &mut staged,
+                    ) {
+                        let sid = next_id;
+                        next_id += 1;
+                        let sheet = Sheet {
+                            id: sid,
+                            file_id: file,
+                            parents: base_mask.clone(),
+                            actor: *actor,
+                            op_group: None,
+                            flags: SheetFlags::NONE,
+                            stale_base: None,
+                            timestamp_ns: ctx.timestamp_ns,
+                            payload,
+                        };
+                        let entry = draft.touch(file, &dst_mask);
+                        entry.new.insert(sid);
+                        entry.new_sheets.push(sheet);
+                    }
+                    if dst_path.is_none() {
+                        if *include_create_link {
+                            self.apply_path_catchup(
+                                file,
+                                &sp,
+                                src_state,
+                                None,
+                                dst_state,
+                                &mut draft,
+                                &mut next_id,
+                            )?;
+                        } else {
+                            return Err(TimelineError::InvalidApplySelection(format!(
+                                "cannot synthesize text sheet for unlinked file {file} without create link"
+                            ))
+                            .into());
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut seen_unlink = BTreeSet::new();
+        for &file in unlinked_files {
+            if !seen_unlink.insert(file) {
+                continue;
+            }
+            if dst_paths.path_of(file).is_none() || src_paths.path_of(file).is_some() {
+                return Err(TimelineError::InvalidApplySelection(format!(
+                    "file {file} is not an active unlinked file from view {src} to destination {dst}"
+                ))
+                .into());
+            }
+            let has_unlink = self.dir_log.ops_for(file).iter().any(|op| {
+                matches!(op.kind, crate::dirop::DirOpKind::Unlink)
+                    && src_state.dir.contains(op.id)
+                    && !dst_state.dir.contains(op.id)
+            });
+            if !has_unlink {
+                return Err(TimelineError::InvalidApplySelection(format!(
+                    "file {file} does not have a view-only Unlink DirOp in view {src}"
+                ))
+                .into());
+            }
+            self.apply_unlink_catchup(file, src_state, dst_state, &mut draft, &mut next_id)?;
+        }
+
+        draft.staged = staged;
+        draft
+            .files
+            .retain(|_, entry| entry.old != entry.new || !entry.new_sheets.is_empty());
         if draft.files.is_empty() && draft.dir_old == draft.dir_new {
             return Ok(Planned::empty(ctx.next_lsn, TxnKind::Apply, dst));
         }
@@ -3255,19 +3619,28 @@ impl Target {
     }
 }
 
+/// Failure observing a worktree path during preflight drift reconciliation.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("failed to observe worktree path {path}: {message}")]
+pub struct ObserveError {
+    pub path: RelPath,
+    pub message: String,
+}
+
 /// The caller-observed worktree, used to reconcile drift before a
 /// materialization write (§3.9 step 3, I2). Implementations read the real
 /// filesystem; tests use a map.
 pub trait WorktreeObserver {
-    /// Current content at `path`, or `None` when nothing is there.
-    fn observe(&self, path: &RelPath) -> Option<ObservedFile>;
+    /// Current content at `path`, or `Ok(None)` when nothing is there.
+    /// Filesystem/permission/sharing errors MUST return `Err`, never `Ok(None)`.
+    fn observe(&self, path: &RelPath) -> Result<Option<ObservedFile>, ObserveError>;
 }
 
 impl<F> WorktreeObserver for F
 where
-    F: Fn(&RelPath) -> Option<ObservedFile>,
+    F: Fn(&RelPath) -> Result<Option<ObservedFile>, ObserveError>,
 {
-    fn observe(&self, path: &RelPath) -> Option<ObservedFile> {
+    fn observe(&self, path: &RelPath) -> Result<Option<ObservedFile>, ObserveError> {
         self(path)
     }
 }
@@ -3432,10 +3805,31 @@ pub struct Refusal {
     pub cascade: Option<CascadeClosure>,
 }
 
+/// Per-file specification for [`Timeline::plan_apply_selective`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ViewApplyFileSpec {
+    /// Apply all View-only Sheets and catch up the PathMap to `src`.
+    WholePath,
+    /// Apply an explicit subset of View-only Sheets, optionally catching up DirOps.
+    Sheets {
+        sheets: Vec<SheetId>,
+        include_dirops: bool,
+    },
+    /// Synthesize one text Sheet from `base_mask` to `text` (for hunk-level cherry-pick).
+    SynthesizedTextSheet {
+        base_mask: Mask,
+        text: String,
+        actor: ActorId,
+        include_create_link: bool,
+    },
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum PlanError {
     #[error("policy {:?} refused the transaction with {} hazard(s)", .0.policy, .0.hazards.len())]
     Refused(Box<Refusal>),
+    #[error(transparent)]
+    Observe(#[from] ObserveError),
     #[error(transparent)]
     Timeline(#[from] TimelineError),
     #[error(transparent)]
@@ -3635,6 +4029,14 @@ pub enum TimelineError {
     ExpiredReference { file: FileId, lsn: Lsn, generation: u64 },
     #[error("identity validation refused the rewrite of file {file}")]
     RewriteValidationFailed { file: FileId },
+    #[error("selective apply on file {file} requires parent sheet(s) {missing:?} which were not selected")]
+    MissingApplyDependencies {
+        file: FileId,
+        missing: Vec<SheetId>,
+        requested: Vec<SheetId>,
+    },
+    #[error("invalid selective apply selection: {0}")]
+    InvalidApplySelection(String),
     #[error(transparent)]
     Compact(#[from] CompactError),
     #[error(transparent)]

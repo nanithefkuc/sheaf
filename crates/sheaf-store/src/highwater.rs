@@ -32,7 +32,7 @@ use std::sync::Arc;
 
 use sheaf_core::ids::Lsn;
 
-use crate::fs::Fs;
+use crate::fs::{Fs, PublishMode, publish_file};
 
 /// Name of the watermark file inside the generation's `wal/` directory.
 pub const HIGHWATER_FILE: &str = "HIGHWATER";
@@ -194,21 +194,28 @@ impl Highwater {
     }
 
     /// Enrolls a fresh watermark: both slots are initialized with `counter = 0`
-    /// and `reserved_lsn = reserved_floor`, written as one durable file. Must
-    /// happen before the first mutation (§6.1).
+    /// and `reserved_lsn = reserved_floor`, written to a temporary file, flushed,
+    /// and published without replacement before the first mutation (§6.1).
     pub fn initialize(
         fs: Arc<dyn Fs>,
         dir: &Path,
         reserved_lsn: Lsn,
     ) -> Result<Highwater, HighwaterError> {
         let path = dir.join(HIGHWATER_FILE);
+        let tmp = dir.join(format!(".{HIGHWATER_FILE}.tmp"));
         let slot = WatermarkSlot::initial(reserved_lsn);
         let bytes = slot.encode();
         let mut file = Vec::with_capacity(HW_FILE_LEN as usize);
         file.extend_from_slice(&bytes);
         file.extend_from_slice(&bytes);
-        fs.write(&path, &file)?;
-        fs.sync_file(&path)?;
+        fs.write(&tmp, &file)?;
+        if let Err(err) = fs
+            .sync_file(&tmp)
+            .and_then(|()| publish_file(&*fs, &tmp, &path, PublishMode::NoReplace))
+        {
+            let _ = fs.remove_file(&tmp);
+            return Err(err.into());
+        }
         Ok(Highwater {
             fs,
             path,

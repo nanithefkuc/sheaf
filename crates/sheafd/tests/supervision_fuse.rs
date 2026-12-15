@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 //! Supervision end-to-end tests on REAL daemons and REAL FUSE mounts:
 //!
 //! * an actual daemon crash (`kill -9`) detaches the owned mount within the

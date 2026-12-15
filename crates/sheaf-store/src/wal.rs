@@ -77,7 +77,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use sheaf_core::ids::{DirOpId, Lsn, SheetId, TxnId};
 
-use crate::fs::Fs;
+use crate::fs::{Fs, PublishMode, ensure_dir_durable, publish_file};
 use crate::highwater::{Highwater, HighwaterError, Watermark, WatermarkSlot};
 use crate::record::{EncodedRecord, Record, RecordCodec, RecordError};
 
@@ -246,6 +246,12 @@ pub enum WalError {
     WatermarkDamaged { reason: String },
     #[error("highwater: {0}")]
     Highwater(#[from] HighwaterError),
+    #[error("failed to publish REPAIR_REQUIRED latch after {cause}: {latch}")]
+    LatchFailed {
+        #[source]
+        cause: Box<WalError>,
+        latch: io::Error,
+    },
 }
 
 /// One decoded record with its frame Lsn.
@@ -394,8 +400,6 @@ pub struct WalWriter {
     segment_records: u64,
     segment_exists: bool,
     dirty: bool,
-    dir_dirty: bool,
-    parent_dirty: bool,
     /// The most recent appended batch awaiting acknowledgement:
     /// `(segment_seq, end_offset, last_lsn)`.
     pending: Option<(u64, u64, Lsn)>,
@@ -448,7 +452,9 @@ impl WalWriter {
     ) -> Result<(WalWriter, WalOpenReport), WalError> {
         let dir = dir.into();
         let existed = fs.metadata(&dir).map(|meta| meta.is_dir).unwrap_or(false);
-        fs.create_dir_all(&dir)?;
+        if !existed {
+            ensure_dir_durable(&*fs, &dir)?;
+        }
 
         // The watermark bounds every classification below. A damaged slot is
         // ambiguous even with a clean EOF; segments without a watermark cannot
@@ -501,8 +507,6 @@ impl WalWriter {
             segment_records,
             segment_exists,
             dirty: false,
-            dir_dirty: false,
-            parent_dirty: !existed,
             pending: None,
             unacked: unacknowledged.clone(),
             staged: Vec::new(),
@@ -623,16 +627,15 @@ impl WalWriter {
             self.fs.truncate(&acked_path, wm.acked_offset)?;
             self.fs.sync_file(&acked_path)?;
         } else {
-            let _ = self.fs.remove_file(&acked_path);
+            let _ = self.fs.remove_file_durable(&acked_path);
         }
         // Remove every later segment.
         for seq in (wm.acked_seq + 1)..=self.max_segment_seq()? {
             let path = segment_path(&self.dir, seq);
             if self.fs.exists(&path) {
-                self.fs.remove_file(&path)?;
+                self.fs.remove_file_durable(&path)?;
             }
         }
-        self.fs.sync_dir(&self.dir)?;
         self.unacked.clear();
         self.reload()?;
         Ok(())
@@ -803,20 +806,27 @@ impl WalWriter {
             self.segment_len = 0;
             self.segment_records = 0;
             self.segment_exists = false;
-            self.dir_dirty = true;
             self.codec = fresh_codec;
         }
 
         let path = segment_path(&self.dir, self.segment_seq);
         if !self.segment_exists {
             let header = encode_segment_header(self.segment_seq, start);
-            if let Err(err) = self.fs.write(&path, &header) {
+            let tmp = self
+                .dir
+                .join(format!(".{:016}.log.tmp", self.segment_seq));
+            if let Err(err) = self
+                .fs
+                .write(&tmp, &header)
+                .and_then(|()| self.fs.sync_file(&tmp))
+                .and_then(|()| publish_file(&*self.fs, &tmp, &path, PublishMode::NoReplace))
+            {
+                let _ = self.fs.remove_file(&tmp);
                 self.poisoned = true;
                 return Err(err.into());
             }
             self.segment_exists = true;
             self.segment_len = header.len() as u64;
-            self.dir_dirty = true;
         }
         if let Err(err) = self.fs.append(&path, &batch) {
             self.poisoned = true;
@@ -868,28 +878,6 @@ impl WalWriter {
                 }
             }
         }
-        if self.dir_dirty {
-            match self.fs.sync_dir(&self.dir) {
-                Ok(()) => self.dir_dirty = false,
-                Err(err) => {
-                    self.poisoned = true;
-                    return Err(err.into());
-                }
-            }
-        }
-        if self.parent_dirty {
-            match self.dir.parent() {
-                Some(parent) if !parent.as_os_str().is_empty() => match self.fs.sync_dir(parent) {
-                    Ok(()) => self.parent_dirty = false,
-                    Err(err) => {
-                        self.poisoned = true;
-                        return Err(err.into());
-                    }
-                },
-                // A relative directory has no parent path to fsync.
-                _ => self.parent_dirty = false,
-            }
-        }
         // Step 4: durably advance the watermark past the batch.
         if let Some((seq, offset, last_lsn)) = self.pending.take() {
             match self.highwater.acknowledge(seq, offset, last_lsn) {
@@ -925,15 +913,25 @@ fn dir_has_segments(fs: &Arc<dyn Fs>, dir: &Path) -> Result<bool, WalError> {
     Ok(false)
 }
 
-/// Writes the `REPAIR_REQUIRED` latch (fsynced) and returns `err`. The latch
-/// is written before the active log is touched (§6.1).
+/// Writes the `REPAIR_REQUIRED` latch durably before the active log is touched (§6.1).
 fn latch_and_err(fs: &Arc<dyn Fs>, dir: &Path, err: WalError) -> WalError {
     let latch = dir.join(crate::wal::REPAIR_REQUIRED);
+    let tmp = dir.join(format!(".{}.tmp", crate::wal::REPAIR_REQUIRED));
     let reason = err.to_string();
-    let _ = fs.write(&latch, reason.as_bytes());
-    let _ = fs.sync_file(&latch);
-    let _ = fs.sync_dir(dir);
-    err
+    let res = fs
+        .write(&tmp, reason.as_bytes())
+        .and_then(|()| fs.sync_file(&tmp))
+        .and_then(|()| publish_file(&**fs, &tmp, &latch, PublishMode::ReplaceOwned));
+    match res {
+        Ok(()) => err,
+        Err(latch_err) => {
+            let _ = fs.remove_file(&tmp);
+            WalError::LatchFailed {
+                cause: Box::new(err),
+                latch: latch_err,
+            }
+        }
+    }
 }
 
 /// Name of the fail-closed repair latch inside a generation's `wal/` (§6.1).
@@ -1913,8 +1911,7 @@ fn scan(
             if repair {
                 // Quarantine the cut bytes before touching the active log.
                 quarantine_tail(fs, dir, seq, 0, &bytes)?;
-                fs.remove_file(path)?;
-                fs.sync_dir(dir)?;
+                fs.remove_file_durable(path)?;
                 truncation = Some(Truncation {
                     segment_seq: seq,
                     from_bytes: file_bytes,
@@ -2002,7 +1999,7 @@ fn quarantine_tail(
     bytes: &[u8],
 ) -> Result<PathBuf, WalError> {
     let qdir = dir.join(QUARANTINE_DIR);
-    fs.create_dir_all(&qdir)?;
+    ensure_dir_durable(&**fs, &qdir)?;
     let ns = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -2014,12 +2011,24 @@ fn quarantine_tail(
         } else {
             format!("{seq}-{offset}-{ns}-{attempt}.tail")
         };
-        let path = qdir.join(name);
-        match fs.write_new(&path, bytes) {
+        let path = qdir.join(&name);
+        let tmp = qdir.join(format!(".{name}.tmp"));
+        match fs.write_new(&tmp, bytes) {
             Ok(()) => {
-                fs.sync_file(&path)?;
-                fs.sync_dir(&qdir)?;
-                return Ok(path);
+                let res = fs
+                    .sync_file(&tmp)
+                    .and_then(|()| publish_file(&**fs, &tmp, &path, PublishMode::NoReplace));
+                match res {
+                    Ok(()) => return Ok(path),
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists && attempt < 1000 => {
+                        let _ = fs.remove_file(&tmp);
+                        attempt += 1;
+                    }
+                    Err(err) => {
+                        let _ = fs.remove_file(&tmp);
+                        return Err(err.into());
+                    }
+                }
             }
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists && attempt < 1000 => {
                 attempt += 1;
@@ -3183,7 +3192,18 @@ mod tests {
 
     #[test]
     fn sync_failures_poison_the_writer() {
-        // File fsync failure.
+        // Segment durable publication failure during initial segment creation.
+        let fs = FaultFs::new();
+        let (mut writer, _) = open_writer(&fs, WalOptions::default());
+        let lsn = writer.next_lsn();
+        fs.set_fault(Some(Fault::ErrorAt(fs.ops() + 3)));
+        assert!(matches!(
+            writer.append_batch(&[Record::Sheet(sheet(lsn, 1))]),
+            Err(WalError::Io(_))
+        ));
+        assert!(matches!(writer.sync(), Err(WalError::Poisoned)));
+
+        // File fsync failure during sync().
         let fs = FaultFs::new();
         let (mut writer, _) = open_writer(&fs, WalOptions::default());
         let lsn = writer.next_lsn();
@@ -3194,31 +3214,16 @@ mod tests {
         assert!(matches!(writer.sync(), Err(WalError::Io(_))));
         assert!(matches!(writer.sync(), Err(WalError::Poisoned)));
 
-        // Directory fsync failure after a successful file fsync.
+        // Watermark sync failure after segment fsync and watermark pwrite.
         let fs = FaultFs::new();
         let (mut writer, _) = open_writer(&fs, WalOptions::default());
         let lsn = writer.next_lsn();
         writer
             .append_batch(&[Record::Sheet(sheet(lsn, 1))])
             .unwrap();
-        fs.set_fault(Some(Fault::ErrorAt(fs.ops() + 2)));
-        assert!(matches!(writer.sync(), Err(WalError::Io(_))));
-        assert!(matches!(writer.sync(), Err(WalError::Poisoned)));
-
-        // Parent-directory fsync failure when the WAL directory is new.
-        let fs = FaultFs::new();
-        fs.create_dir_all(&p("/store")).unwrap();
-        fs.sync_dir(&p("/")).unwrap();
-        fs.sync_dir(&p("/store")).unwrap();
-        let (mut writer, report) =
-            WalWriter::open(Arc::new(fs.clone()), p("/store/wal"), WalOptions::default()).unwrap();
-        assert_eq!(report.info.records, 0);
-        let lsn = writer.next_lsn();
-        writer
-            .append_batch(&[Record::Sheet(sheet(lsn, 1))])
-            .unwrap();
         fs.set_fault(Some(Fault::ErrorAt(fs.ops() + 3)));
-        assert!(matches!(writer.sync(), Err(WalError::Io(_))));
+        assert!(matches!(writer.sync(), Err(WalError::Highwater(_))));
+        assert!(matches!(writer.sync(), Err(WalError::Poisoned)));
     }
 
     #[test]
@@ -3312,9 +3317,8 @@ mod tests {
             .append_batch(&[Record::Sheet(sheet(lsn, 1))])
             .unwrap();
         // Fail the HIGHWATER pwrite inside the acknowledgement step: sync's
-        // mutating calls are segment fsync, WAL dir fsync, parent dir fsync,
-        // watermark pwrite, watermark fsync.
-        fs.set_fault(Some(Fault::ErrorAt(fs.ops() + 4)));
+        // mutating calls are segment fsync, watermark pwrite, watermark fsync.
+        fs.set_fault(Some(Fault::ErrorAt(fs.ops() + 2)));
         assert!(matches!(writer.sync(), Err(WalError::Highwater(_))));
         // Publication is uncertain: the writer refuses further appends and
         // the unacknowledged records never join the delta.

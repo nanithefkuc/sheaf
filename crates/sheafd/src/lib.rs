@@ -29,14 +29,20 @@ pub mod git_interop;
 pub mod grep;
 pub mod lock;
 pub mod methods;
+#[cfg(windows)]
+pub mod mount_windows;
 pub mod privacy;
 pub mod refs;
 pub mod runtime;
 pub mod server;
+#[cfg(target_os = "linux")]
 pub mod unmount;
+pub mod usage;
 pub mod view_mgr;
+#[cfg(target_os = "linux")]
 pub mod watchdog;
 pub mod views;
 
 pub use runtime::{BackendChoice, Runtime, run};
+#[cfg(target_os = "linux")]
 pub use watchdog::watchdog;

@@ -22,39 +22,75 @@
 //! guarantee); `down`/`finish` always detach on their own threads first.
 
 use std::io;
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "linux", windows))]
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "linux")]
 use std::sync::{Arc, Mutex, RwLock, mpsc};
+#[cfg(windows)]
+use std::sync::{Arc, mpsc};
+#[cfg(not(any(target_os = "linux", windows)))]
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(any(target_os = "linux", windows))]
 use sheaf_capture::{
     CaptureBackend, CaptureEvent, CaptureOptions, CaptureSink,
     classifier::Classifier,
-    fuse::{CommittedProjection, FuseVfsBackend},
+    initial::InitialWalk,
+    intercepted::CommittedProjection,
+    opgroup::OpGroupTracker,
+    ring::RecoveryRing,
+    watcher::WatcherBackend,
+};
+#[cfg(target_os = "linux")]
+use sheaf_capture::fuse::FuseVfsBackend;
+#[cfg(windows)]
+use sheaf_capture::winfsp::{WinFspMountConfig, WinFspMountHandle, WinFspVfsBackend};
+#[cfg(not(any(target_os = "linux", windows)))]
+use sheaf_capture::{
+    CaptureBackend, CaptureOptions,
+    classifier::Classifier,
     initial::InitialWalk,
     opgroup::OpGroupTracker,
     ring::RecoveryRing,
     watcher::WatcherBackend,
 };
+#[cfg(any(target_os = "linux", windows))]
 use sheaf_core::blob::hash_bytes;
+#[cfg(any(target_os = "linux", windows))]
 use sheaf_core::dirop::{EntryKind, RelPath};
+#[cfg(any(target_os = "linux", windows))]
 use sheaf_core::ids::FileId;
+#[cfg(any(target_os = "linux", windows))]
 use sheaf_core::mask::Mask;
+#[cfg(any(target_os = "linux", windows))]
 use sheaf_core::sheet::ContentKind;
 use sheaf_store::fs::RealFs;
 use sheaf_store::store::{ImportEntry, Store};
 use sheaf_store::wal::FIRST_LSN;
 
+#[cfg(any(target_os = "linux", windows))]
 use crate::capture::{
     CaptureBridge, CaptureDelivery, CapturePending, FuseSinkBridge, OpGroupDrive, PathReuseTable,
     ReuseDrive, RuntimeStats, now_ms, process_event,
 };
+#[cfg(not(any(target_os = "linux", windows)))]
+use crate::capture::{CaptureBridge, CapturePending, PathReuseTable, RuntimeStats, now_ms};
 use crate::error::DaemonError;
 use crate::lock::WriterLock;
 use crate::server::ControlServer;
+#[cfg(target_os = "linux")]
 use crate::watchdog;
+#[cfg(windows)]
+use crate::mount_windows::{
+    InPlaceLease, MountPhase, current_process_identity, generate_mount_id, has_unresolved_ledger,
+    spawn_windows_watchdog, stop_owned_watchdog as stop_win_watchdog, strip_verbatim_prefix,
+    validate_separate_mount_point,
+};
 
 /// Backend selection for `sheafd run`. FUSE is opt-in (design §2.1, §4.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,9 +103,11 @@ pub enum BackendChoice {
 /// one cycle plus handler time (far inside the protocol deadline).
 const IDLE_POLL: Duration = Duration::from_millis(20);
 /// Sleep budget while the FUSE backend drives captures through the sink.
+#[cfg(target_os = "linux")]
 const FUSE_IDLE: Duration = Duration::from_millis(5);
 /// How long `down` waits for a synchronous unmount completion before
 /// reporting it honestly as pending and letting the loop finish it.
+#[cfg(target_os = "linux")]
 const UNMOUNT_GRACE: Duration = Duration::from_secs(2);
 /// Cadence for evicting cold `FugueTree`s and returning freed glibc heap pages
 /// to the OS.
@@ -97,6 +135,7 @@ fn trim_allocator() {}
 /// `.sheaf/staging` and worktree materialization on the visible mount so
 /// atomic `rename_exchange` never crosses devices (`EXDEV`) and §4.7 kernel
 /// cache invalidations apply cleanly.
+#[cfg(target_os = "linux")]
 #[derive(Debug)]
 struct MountBypassFs {
     sheaf_dir: PathBuf,
@@ -105,6 +144,7 @@ struct MountBypassFs {
     alias_sheaf: RwLock<Option<PathBuf>>,
 }
 
+#[cfg(target_os = "linux")]
 impl MountBypassFs {
     fn new(root: &Path) -> Self {
         Self {
@@ -184,6 +224,7 @@ impl MountBypassFs {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl sheaf_store::fs::Fs for MountBypassFs {
     fn create_dir_all(&self, path: &Path) -> io::Result<()> {
         RealFs.create_dir_all(&self.map_path(path))
@@ -259,14 +300,41 @@ impl sheaf_store::fs::Fs for MountBypassFs {
     fn metadata(&self, path: &Path) -> io::Result<sheaf_store::fs::FsMetadata> {
         RealFs.metadata(&self.map_path(path))
     }
+    fn publish_moves(&self, moves: &[sheaf_store::fs::PublishMove<'_>]) -> io::Result<()> {
+        let mapped_pairs: Vec<_> = moves
+            .iter()
+            .map(|mv| (self.map_pair(mv.from, mv.to), mv.mode))
+            .collect();
+        let mapped_moves: Vec<_> = mapped_pairs
+            .iter()
+            .map(|((from, to), mode)| sheaf_store::fs::PublishMove {
+                from: from.as_ref(),
+                to: to.as_ref(),
+                mode: *mode,
+            })
+            .collect();
+        RealFs.publish_moves(&mapped_moves)
+    }
+    fn create_dir_durable(&self, path: &Path) -> io::Result<()> {
+        RealFs.create_dir_durable(&self.map_path(path))
+    }
+    fn remove_file_durable(&self, path: &Path) -> io::Result<()> {
+        RealFs.remove_file_durable(&self.map_path(path))
+    }
+    fn remove_dir_durable(&self, path: &Path) -> io::Result<()> {
+        RealFs.remove_dir_durable(&self.map_path(path))
+    }
 }
 
 /// The running daemon: store, backend, control server, retention queue, and
 /// the held lock.
 pub struct Runtime {
     root: PathBuf,
+    #[cfg(target_os = "linux")]
     store_fs: Arc<MountBypassFs>,
-    store: Store,
+    #[cfg(not(target_os = "linux"))]
+    store_fs: Arc<RealFs>,
+    store: Option<Store>,
     backend: Backend,
     stats: RuntimeStats,
     /// Retained-but-uncommitted capture events (never acknowledged while
@@ -292,19 +360,71 @@ pub struct Runtime {
     last_git_poll: Instant,
     last_mem_trim: Instant,
     server: ControlServer,
-    lock: WriterLock,
+    lock: Option<WriterLock>,
     shutdown: Arc<AtomicBool>,
+    #[cfg(target_os = "linux")]
     marker: PathBuf,
     started: Instant,
 }
 
 enum Backend {
     Watcher(WatcherBackend),
+    #[cfg(target_os = "linux")]
     Fuse(FuseState),
+    #[cfg(windows)]
+    WinFsp(WinFspState),
+    #[cfg(windows)]
+    Transitioning,
+}
+
+#[cfg(windows)]
+pub(crate) enum WinFspTopology {
+    Separate,
+    InPlace {
+        lease: InPlaceLease,
+        watchdog: Option<Child>,
+    },
+}
+
+#[cfg(windows)]
+pub(crate) struct WinFspState {
+    pub handle: Option<WinFspMountHandle>,
+    pub backing_watcher: WatcherBackend,
+    pub sink_rx: mpsc::Receiver<CaptureDelivery>,
+    pub topology: WinFspTopology,
+    pub backing_root: PathBuf,
+    pub mount_root: PathBuf,
+    pub mount_id: String,
+}
+
+#[cfg(windows)]
+impl WinFspState {
+    pub(crate) fn topology_name(&self) -> &'static str {
+        match self.topology {
+            WinFspTopology::Separate => "separate",
+            WinFspTopology::InPlace { .. } => "in_place",
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) struct WinFspMountReport {
+    pub topology: &'static str,
+    pub backing_root: PathBuf,
+    pub mount_root: PathBuf,
+    pub mount_id: String,
+    pub watchdog_pid: u32,
+}
+
+#[cfg(windows)]
+pub(crate) struct WinFspUnmountReport {
+    pub topology: &'static str,
+    pub previous_mount_root: PathBuf,
 }
 
 /// FUSE-mode state: the mount handle (gone while unmounting), the capture
 /// delivery channel, the retained backing fd, and the owned watchdog child.
+#[cfg(target_os = "linux")]
 pub struct FuseState {
     pub handle: Option<sheaf_capture::fuse::MountHandle>,
     pub sink_rx: mpsc::Receiver<CaptureDelivery>,
@@ -328,8 +448,10 @@ pub struct FuseState {
 /// closed with the FUSE state. Raw fd ownership is expressed with
 /// [`OwnedFd`]; the fd is only ever used for identity inspection and as the
 /// daemon's recursion-free backing handle.
+#[cfg(target_os = "linux")]
 pub struct BackingFd(OwnedFd);
 
+#[cfg(target_os = "linux")]
 impl BackingFd {
     fn open(root: &Path) -> io::Result<Self> {
         use std::ffi::CString;
@@ -379,6 +501,20 @@ impl BackingFd {
 impl Runtime {
     /// Full startup: format gate, lock, store, socket, backend.
     pub fn startup(root: PathBuf, choice: BackendChoice) -> Result<Self, DaemonError> {
+        #[cfg(not(target_os = "linux"))]
+        if choice == BackendChoice::Fuse {
+            return Err(DaemonError::Backend(
+                "FUSE capture backend is only supported on Linux".to_owned(),
+            ));
+        }
+        #[cfg(windows)]
+        if has_unresolved_ledger(&root) {
+            return Err(DaemonError::Backend(format!(
+                "unresolved in-place WinFsp mount ledger exists for {}; run `sheaf recover --mount --root {}` first",
+                root.display(),
+                root.display()
+            )));
+        }
         install_signal_handlers();
         let root = root.canonicalize().map_err(|err| DaemonError::NotEnrolled {
             path: root.clone(),
@@ -401,10 +537,17 @@ impl Runtime {
         })?;
         // The lock proves no daemon is running, so a fuse marker left behind
         // by a dead one is stale.
-        let marker = watchdog::fuse_marker_path(&root);
-        let _ = std::fs::remove_file(&marker);
+        #[cfg(target_os = "linux")]
+        let marker = {
+            let marker = watchdog::fuse_marker_path(&root);
+            let _ = std::fs::remove_file(&marker);
+            marker
+        };
 
+        #[cfg(target_os = "linux")]
         let store_fs = Arc::new(MountBypassFs::new(&root));
+        #[cfg(not(target_os = "linux"))]
+        let store_fs = Arc::new(RealFs);
         let mut store = Store::open(store_fs.clone(), root.clone())
             .map_err(|err| DaemonError::Store(err.to_string()))?;
         // User config loads before backend construction; a malformed config
@@ -437,7 +580,7 @@ impl Runtime {
         let mut runtime = Runtime {
             root,
             store_fs,
-            store,
+            store: Some(store),
             backend: Backend::Watcher(watcher),
             stats: RuntimeStats::default(),
             pending: CapturePending::new(),
@@ -450,8 +593,9 @@ impl Runtime {
             last_git_poll: Instant::now(),
             last_mem_trim: Instant::now(),
             server,
-            lock,
+            lock: Some(lock),
             shutdown: Arc::new(AtomicBool::new(false)),
+            #[cfg(target_os = "linux")]
             marker,
             started: Instant::now(),
         };
@@ -459,12 +603,15 @@ impl Runtime {
         // events through the normal source sink — unchanged data is a no-op
         // (no empty WAL txns), changed observations commit.
         runtime.initial_import()?;
+        #[cfg(target_os = "linux")]
         if choice == BackendChoice::Fuse {
             // Direct FUSE startup: the temporary watcher served the initial
             // scan/reconcile; mount now (loads user config; seeds projection
             // tracking — fail closed on failure).
             runtime.mount_fuse(false)?;
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = choice;
         Ok(runtime)
     }
 
@@ -488,7 +635,7 @@ impl Runtime {
         };
         let mut bridge =
             CaptureBridge::new_tracked(
-                &mut self.store,
+                self.store.as_mut().expect("store available"),
                 &mut self.stats,
                 &mut self.pending,
                 &mut self.opgroups,
@@ -515,27 +662,108 @@ impl Runtime {
             // 0. Poll gitdir state machine periodically (~50ms cadence, §5.4).
             if self.last_git_poll.elapsed() >= Duration::from_millis(50) {
                 self.last_git_poll = Instant::now();
-                self.git.poll(&mut self.store, 75);
+                self.git
+                    .poll(self.store.as_mut().expect("store available"), 75);
             }
             // 1. Serve every ready control connection on this thread.
+            #[cfg(unix)]
             while let Some(stream) = self.server.try_accept()? {
                 crate::server::serve_connection(stream, &mut |request| self.dispatch(request));
             }
+            #[cfg(windows)]
+            while let Some(pending) = self.server.try_recv() {
+                let response = self.dispatch(&pending.request);
+                pending.reply(response);
+            }
             // 2. Process backend events.
-            let watcher = matches!(self.backend, Backend::Watcher(_));
-            if watcher {
-                let Backend::Watcher(backend) = &mut self.backend else {
-                    unreachable!("watcher branch")
-                };
-                let mut bridge =
-                    CaptureBridge::new_tracked(
-                        &mut self.store,
+            #[cfg(target_os = "linux")]
+            {
+                let watcher = matches!(self.backend, Backend::Watcher(_));
+                if watcher {
+                    let Backend::Watcher(backend) = &mut self.backend else {
+                        unreachable!("watcher branch")
+                    };
+                    let mut bridge = CaptureBridge::new_tracked(
+                        self.store.as_mut().expect("store available"),
                         &mut self.stats,
                         &mut self.pending,
                         &mut self.opgroups,
                         Some(&mut self.reuse),
                         self.reuse_window_ms,
                     );
+                    match backend.poll(IDLE_POLL, &mut bridge) {
+                        Ok(()) => poll_streak = 0,
+                        Err(err) => {
+                            poll_streak += 1;
+                            tracing::error!(
+                                error = %err,
+                                streak = poll_streak,
+                                retained = self.pending.len(),
+                                "capture backend poll failed; events are retained"
+                            );
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+                } else {
+                    self.drain_fuse_sink();
+                    std::thread::sleep(FUSE_IDLE);
+                }
+            }
+            #[cfg(windows)]
+            {
+                if matches!(self.backend, Backend::Watcher(_)) {
+                    let Backend::Watcher(backend) = &mut self.backend else {
+                        unreachable!("watcher branch")
+                    };
+                    let mut bridge = CaptureBridge::new_tracked(
+                        self.store.as_mut().expect("store available"),
+                        &mut self.stats,
+                        &mut self.pending,
+                        &mut self.opgroups,
+                        Some(&mut self.reuse),
+                        self.reuse_window_ms,
+                    );
+                    match backend.poll(IDLE_POLL, &mut bridge) {
+                        Ok(()) => poll_streak = 0,
+                        Err(err) => {
+                            poll_streak += 1;
+                            tracing::error!(
+                                error = %err,
+                                streak = poll_streak,
+                                retained = self.pending.len(),
+                                "capture backend poll failed; events are retained"
+                            );
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+                } else if matches!(self.backend, Backend::WinFsp(_)) {
+                    self.drain_winfsp_sink();
+                    match self.poll_winfsp_backing_watcher(Duration::from_millis(5)) {
+                        Ok(()) => poll_streak = 0,
+                        Err(err) => {
+                            poll_streak += 1;
+                            tracing::error!(
+                                error = %err,
+                                streak = poll_streak,
+                                retained = self.pending.len(),
+                                "winfsp backing watcher poll failed; events are retained"
+                            );
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+                }
+            }
+            #[cfg(not(any(target_os = "linux", windows)))]
+            {
+                let Backend::Watcher(backend) = &mut self.backend;
+                let mut bridge = CaptureBridge::new_tracked(
+                    self.store.as_mut().expect("store available"),
+                    &mut self.stats,
+                    &mut self.pending,
+                    &mut self.opgroups,
+                    Some(&mut self.reuse),
+                    self.reuse_window_ms,
+                );
                 match backend.poll(IDLE_POLL, &mut bridge) {
                     Ok(()) => poll_streak = 0,
                     Err(err) => {
@@ -549,9 +777,6 @@ impl Runtime {
                         std::thread::sleep(Duration::from_millis(100));
                     }
                 }
-            } else {
-                self.drain_fuse_sink();
-                std::thread::sleep(FUSE_IDLE);
             }
             // §4.4: flush due OpGroup windows at the idle deadline.
             self.flush_opgroups(false);
@@ -559,13 +784,34 @@ impl Runtime {
             // freed glibc heap pages to the OS.
             if self.last_mem_trim.elapsed() >= MEM_TRIM_INTERVAL {
                 self.last_mem_trim = Instant::now();
-                let evicted = self.store.evict_cold_trees(MAX_RESIDENT_TREES);
+                let (auto_reap, stale_after_s) = {
+                    let vcfg = &self.store.as_ref().expect("store available").config().views;
+                    (vcfg.auto_reap, vcfg.stale_after_s)
+                };
+                if auto_reap && !self.stats.commit_uncertain {
+                    let store = self.store.as_mut().expect("store available");
+                    let _ = crate::view_mgr::cleanup_orphan_views(
+                        store,
+                        &self.dirty_buffers,
+                        "sheaf/auto-reap",
+                        false,
+                        Some(stale_after_s),
+                        None,
+                        false,
+                    );
+                }
+                let evicted = self
+                    .store
+                    .as_mut()
+                    .expect("store available")
+                    .evict_cold_trees(MAX_RESIDENT_TREES);
                 trim_allocator();
                 if evicted > 0 {
                     tracing::debug!(evicted, "evicted cold fugue trees and trimmed heap");
                 }
             }
             // 3. Complete a pending unmount (down/shutdown async path).
+            #[cfg(target_os = "linux")]
             self.check_unmount_complete();
         }
         Ok(())
@@ -574,88 +820,103 @@ impl Runtime {
     /// Shutdown cleanup: unmount (lazy fallback), remove the marker and the
     /// socket, release the lock.
     pub fn finish(mut self) {
-        // Ordinary shutdown: stop and reap ONLY the owned watchdog child
-        // first — it must not act during shutdown (a crash leaves the
-        // independent child alive by design; drops never run there).
-        if let Backend::Fuse(state) = &mut self.backend {
-            if let Some(child) = state.watchdog.take() {
-                stop_owned_watchdog(child);
+        #[cfg(target_os = "linux")]
+        {
+            // Ordinary shutdown: stop and reap ONLY the owned watchdog child
+            // first — it must not act during shutdown (a crash leaves the
+            // independent child alive by design; drops never run there).
+            if let Backend::Fuse(state) = &mut self.backend {
+                if let Some(child) = state.watchdog.take() {
+                    stop_owned_watchdog(child);
+                }
             }
+            // Clear `.sheaf/` and `.git/` backing-fd bypass BEFORE dropping the old
+            // FuseState (and its BackingFd) so subsequent I/O uses direct `root`.
+            self.store_fs.clear();
+            self.git.set_backing_root(None);
         }
-        // Clear `.sheaf/` and `.git/` backing-fd bypass BEFORE dropping the old
-        // FuseState (and its BackingFd) so subsequent I/O uses direct `root`.
-        self.store_fs.clear();
-        self.git.set_backing_root(None);
         // §4.4: drive grouping to completion at shutdown (confirmed windows
         // persist; dissolved ones leave ordinary per-save Sheets).
         self.flush_opgroups(true);
-        let handle = match &mut self.backend {
-            Backend::Fuse(state) => state.handle.take(),
-            Backend::Watcher(_) => None,
-        };
-        if let Some(handle) = handle {
-            // Lazy on shutdown: never hang exit on busy holders (§4.2).
-            // The unmount drains queued observations through the sink,
-            // whose commits run on THIS thread: run it on its own thread
-            // and keep serving deliveries until it finishes (the same loop
-            // design `down` uses).
-            let (tx, rx) = mpsc::channel();
-            std::thread::spawn(move || {
-                let _ = tx.send(handle.unmount(true));
-            });
-            let result = loop {
-                match rx.try_recv() {
-                    Ok(result) => break result,
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        break Err(io::Error::other("unmount thread ended without a result"));
-                    }
-                    Err(mpsc::TryRecvError::Empty) => {
-                        self.drain_fuse_sink();
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                }
+        #[cfg(target_os = "linux")]
+        {
+            let handle = match &mut self.backend {
+                Backend::Fuse(state) => state.handle.take(),
+                Backend::Watcher(_) => None,
             };
-            match result {
-                Ok(()) => tracing::info!("fuse mount unmounted at shutdown"),
-                Err(err) => {
-                    tracing::warn!(error = %err, "fuse unmount at shutdown failed; attempting lazy unmount");
-                    if let Err(err) = sheaf_capture::fuse::lazy_unmount(&self.root) {
-                        tracing::error!(error = %err, "lazy unmount at shutdown failed");
+            if let Some(handle) = handle {
+                // Lazy on shutdown: never hang exit on busy holders (§4.2).
+                // The unmount drains queued observations through the sink,
+                // whose commits run on THIS thread: run it on its own thread
+                // and keep serving deliveries until it finishes (the same loop
+                // design `down` uses).
+                let (tx, rx) = mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(handle.unmount(true));
+                });
+                let result = loop {
+                    match rx.try_recv() {
+                        Ok(result) => break result,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            break Err(io::Error::other("unmount thread ended without a result"));
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {
+                            self.drain_fuse_sink();
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    }
+                };
+                match result {
+                    Ok(()) => tracing::info!("fuse mount unmounted at shutdown"),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "fuse unmount at shutdown failed; attempting lazy unmount");
+                        if let Err(err) = sheaf_capture::fuse::lazy_unmount(&self.root) {
+                            tracing::error!(error = %err, "lazy unmount at shutdown failed");
+                        }
                     }
                 }
+            } else if let Backend::Fuse(state) = &self.backend {
+                // A `down` unmount may still be in flight on its own thread,
+                // waiting on deliveries only this thread commits: keep serving
+                // them for the grace period.
+                let done = state.unmount_done.clone();
+                let deadline = Instant::now() + UNMOUNT_GRACE;
+                while !done.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    self.drain_fuse_sink();
+                    std::thread::sleep(Duration::from_millis(1));
+                }
             }
-        } else if let Backend::Fuse(state) = &self.backend {
-            // A `down` unmount may still be in flight on its own thread,
-            // waiting on deliveries only this thread commits: keep serving
-            // them for the grace period.
-            let done = state.unmount_done.clone();
-            let deadline = Instant::now() + UNMOUNT_GRACE;
-            while !done.load(Ordering::SeqCst) && Instant::now() < deadline {
-                self.drain_fuse_sink();
-                std::thread::sleep(Duration::from_millis(1));
+            // Exit never strands our mount: whatever path left it attached (an
+            // unfinished or refused `down`), this daemon serves it only while
+            // alive, so detach it lazily now.
+            if matches!(
+                watchdog::mountinfo_fstype(&self.root).as_ref().map(|t| t.as_deref()),
+                Ok(Some(watchdog::SHEAF_FSTYPE))
+            ) {
+                tracing::warn!("sheaf mount still attached at shutdown; detaching lazily");
+                if let Err(err) = sheaf_capture::fuse::lazy_unmount(&self.root) {
+                    tracing::error!(error = %err, "lazy unmount at shutdown failed");
+                }
+            }
+            let _ = std::fs::remove_file(&self.marker);
+        }
+        #[cfg(windows)]
+        {
+            if matches!(self.backend, Backend::WinFsp(_)) {
+                if let Err(err) = self.unmount_winfsp() {
+                    tracing::error!(error = %err, "winfsp unmount at shutdown failed");
+                }
             }
         }
-        // Exit never strands our mount: whatever path left it attached (an
-        // unfinished or refused `down`), this daemon serves it only while
-        // alive, so detach it lazily now.
-        if matches!(
-            watchdog::mountinfo_fstype(&self.root).as_ref().map(|t| t.as_deref()),
-            Ok(Some(watchdog::SHEAF_FSTYPE))
-        ) {
-            tracing::warn!("sheaf mount still attached at shutdown; detaching lazily");
-            if let Err(err) = sheaf_capture::fuse::lazy_unmount(&self.root) {
-                tracing::error!(error = %err, "lazy unmount at shutdown failed");
-            }
-        }
-        let _ = std::fs::remove_file(&self.marker);
         self.server.remove_socket();
-        drop(self.lock);
+        drop(self.lock.take());
         tracing::info!("daemon stopped");
     }
 
     /// Drains queued FUSE capture deliveries, committing each one before its
     /// worker thread is released, recording §4.4 grouping, and feeding the
     /// mount's projection tracking (§4.6) for every successful commit.
+    #[cfg(target_os = "linux")]
     pub(crate) fn drain_fuse_sink(&mut self) {
         let Backend::Fuse(state) = &mut self.backend else {
             return;
@@ -684,7 +945,7 @@ impl Runtime {
                 now_ms: now,
             };
             let result = process_event(
-                &mut self.store,
+                self.store.as_mut().expect("store available"),
                 &mut self.stats,
                 &mut self.pending,
                 event,
@@ -697,7 +958,10 @@ impl Runtime {
                 // durable commit, feedback failure is explicit/fail closed —
                 // never another hidden success: the reply is Err and the
                 // worker retains the event (its contract) and retries.
-                if let Err(err) = projection_entries_for_paths(&feedback, &self.store)
+                if let Err(err) = projection_entries_for_paths(
+                    &feedback,
+                    self.store.as_ref().expect("store available"),
+                )
                     .and_then(|entries| self.note_projection_committed(&entries))
                 {
                     let _ = reply.send(Err(io::Error::new(
@@ -712,6 +976,7 @@ impl Runtime {
     }
 
     /// Completes a pending unmount and restores watcher reconciliation.
+    #[cfg(target_os = "linux")]
     fn check_unmount_complete(&mut self) {
         let done = match &self.backend {
             Backend::Fuse(state) => state.unmount_done.load(Ordering::SeqCst),
@@ -740,6 +1005,7 @@ impl Runtime {
 
     /// Rebuilds the watcher backend after an unmount and reconciles, so
     /// changes that happened behind the mount are captured (§4.2).
+    #[cfg(target_os = "linux")]
     pub(crate) fn restore_watcher(&mut self) -> Result<(), DaemonError> {
         // Ordinary down: stop and reap ONLY the owned watchdog child (the
         // handle avoids killing recycled PIDs; no broad process kills).
@@ -769,7 +1035,7 @@ impl Runtime {
         };
         let mut bridge =
             CaptureBridge::new_tracked(
-                &mut self.store,
+                self.store.as_mut().expect("store available"),
                 &mut self.stats,
                 &mut self.pending,
                 &mut self.opgroups,
@@ -794,26 +1060,66 @@ impl Runtime {
     /// It also clears the §3.7 rule 3 reuse table: a mutation restructures
     /// state wholesale, and no pending revival may cross it.
     pub(crate) fn mutation_barrier(&mut self) -> Result<(), sheaf_protocol::RpcError> {
-        let watcher = matches!(self.backend, Backend::Watcher(_));
-        if watcher {
-            let Backend::Watcher(backend) = &mut self.backend else {
-                unreachable!("watcher branch")
-            };
-            let mut bridge =
-                CaptureBridge::new_tracked(
-                    &mut self.store,
+        #[cfg(target_os = "linux")]
+        {
+            let watcher = matches!(self.backend, Backend::Watcher(_));
+            if watcher {
+                let Backend::Watcher(backend) = &mut self.backend else {
+                    unreachable!("watcher branch")
+                };
+                let mut bridge = CaptureBridge::new_tracked(
+                    self.store.as_mut().expect("store available"),
                     &mut self.stats,
                     &mut self.pending,
                     &mut self.opgroups,
                     Some(&mut self.reuse),
                     self.reuse_window_ms,
                 );
+                backend
+                    .mutation_barrier(&mut bridge)
+                    .map_err(|err| crate::error::io_error_to_rpc("mutation barrier failed", err))?;
+            } else {
+                self.reconcile_fuse_backing()?;
+                self.drain_fuse_sink();
+            }
+        }
+        #[cfg(windows)]
+        {
+            if matches!(self.backend, Backend::Watcher(_)) {
+                let Backend::Watcher(backend) = &mut self.backend else {
+                    unreachable!("watcher branch")
+                };
+                let mut bridge = CaptureBridge::new_tracked(
+                    self.store.as_mut().expect("store available"),
+                    &mut self.stats,
+                    &mut self.pending,
+                    &mut self.opgroups,
+                    Some(&mut self.reuse),
+                    self.reuse_window_ms,
+                );
+                backend
+                    .mutation_barrier(&mut bridge)
+                    .map_err(|err| crate::error::io_error_to_rpc("mutation barrier failed", err))?;
+            } else if matches!(self.backend, Backend::WinFsp(_)) {
+                self.reconcile_winfsp_backing()?;
+                self.drain_winfsp_sink();
+                self.barrier_winfsp_backing_watcher()?;
+            }
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
+            let Backend::Watcher(backend) = &mut self.backend;
+            let mut bridge = CaptureBridge::new_tracked(
+                self.store.as_mut().expect("store available"),
+                &mut self.stats,
+                &mut self.pending,
+                &mut self.opgroups,
+                Some(&mut self.reuse),
+                self.reuse_window_ms,
+            );
             backend
                 .mutation_barrier(&mut bridge)
                 .map_err(|err| crate::error::io_error_to_rpc("mutation barrier failed", err))?;
-        } else {
-            self.reconcile_fuse_backing()?;
-            self.drain_fuse_sink();
         }
         // §4.4: confirm OpGroup windows before any mutation plans (Target::
         // OpGroup sees confirmed membership; flush_all decides every open
@@ -840,6 +1146,7 @@ impl Runtime {
     /// the delivery channel: running it on this thread would deadlock the
     /// reply wait (the loop IS this thread), exactly the loop design
     /// `down`'s unmount uses.
+    #[cfg(target_os = "linux")]
     pub(crate) fn reconcile_fuse_backing(&mut self) -> Result<u64, sheaf_protocol::RpcError> {
         let control = match self.fuse_state() {
             Some(state) => state.handle.as_ref().map(|h| h.reconcile_control()),
@@ -911,6 +1218,7 @@ impl Runtime {
 
     /// Mounts FUSE at runtime (`up`): checks holders, arms the pending
     /// marker + the independent watchdog, mounts, records the mount id.
+    #[cfg(target_os = "linux")]
     pub(crate) fn mount_fuse(&mut self, force: bool) -> Result<u32, DaemonError> {
         let state = mount_fuse_state(&self.root, force)?;
         let watchdog_pid = state.watchdog.as_ref().map_or(0, |child| child.id());
@@ -928,6 +1236,7 @@ impl Runtime {
     }
 
     /// The FUSE state when mounted or unmounting.
+    #[cfg(target_os = "linux")]
     pub(crate) fn fuse_state(&self) -> Option<&FuseState> {
         match &self.backend {
             Backend::Fuse(state) => Some(state),
@@ -935,6 +1244,7 @@ impl Runtime {
         }
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn fuse_state_mut(&mut self) -> Option<&mut FuseState> {
         match &mut self.backend {
             Backend::Fuse(state) => Some(state),
@@ -946,12 +1256,17 @@ impl Runtime {
     pub(crate) fn watcher_ring_mut(&mut self) -> Option<&mut RecoveryRing> {
         match &mut self.backend {
             Backend::Watcher(backend) => Some(backend.ring_mut()),
+            #[cfg(target_os = "linux")]
             Backend::Fuse(_) => None,
+            #[cfg(windows)]
+            Backend::WinFsp(state) => Some(state.backing_watcher.ring_mut()),
+            #[cfg(windows)]
+            Backend::Transitioning => None,
         }
     }
 
     pub(crate) fn store(&self) -> &Store {
-        &self.store
+        self.store.as_ref().expect("store available")
     }
 
     pub(crate) fn stats(&self) -> &RuntimeStats {
@@ -963,7 +1278,7 @@ impl Runtime {
     }
 
     pub(crate) fn store_mut(&mut self) -> &mut Store {
-        &mut self.store
+        self.store.as_mut().expect("store available")
     }
 
     /// Filesystem handle used for `.sheaf/` metadata I/O (bypasses FUSE while
@@ -975,10 +1290,15 @@ impl Runtime {
     /// Rebinds the daemon's open [`Store`] after a generation switch (e.g.
     /// `sheaf purge`, §8.3) and discards old-generation derived caches.
     pub(crate) fn rebind_store(&mut self) -> Result<(), DaemonError> {
-        let reopened = Store::open(self.store_fs.clone(), self.root.clone())
+        let store_root = self
+            .store
+            .as_ref()
+            .map(|s| s.root().to_path_buf())
+            .unwrap_or_else(|| self.root.clone());
+        let reopened = Store::open(self.store_fs.clone(), store_root)
             .map_err(|err| DaemonError::Store(format!("rebind store after generation switch: {err}")))?;
         let gen_id = reopened.generation().id;
-        self.store = reopened;
+        self.store = Some(reopened);
         self.trigram_index = crate::grep::TrigramIndex::new(gen_id);
         self.stats.secret_warnings.clear();
         Ok(())
@@ -988,6 +1308,7 @@ impl Runtime {
         self.started
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn unmount_grace() -> Duration {
         UNMOUNT_GRACE
     }
@@ -1006,7 +1327,7 @@ impl Runtime {
         };
         let mut bridge =
             CaptureBridge::new_tracked(
-                &mut self.store,
+                self.store.as_mut().expect("store available"),
                 &mut self.stats,
                 &mut self.pending,
                 &mut self.opgroups,
@@ -1031,35 +1352,58 @@ impl Runtime {
     /// `MountHandle::note_projection_committed` hook. Watcher mode (Tier W)
     /// has no read cache — so there is no call and no error: the capability
     /// is simply absent (never a dummy or logged fake hook).
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn note_projection_committed(
         &self,
         entries: &[(PathBuf, Option<CommittedProjection>, Option<String>)],
     ) -> Result<(), DaemonError> {
-        let Backend::Fuse(state) = &self.backend else {
-            return Ok(()); // Tier W: no read cache (capability absent).
-        };
-        let Some(handle) = state.handle.as_ref() else {
-            return Ok(()); // unmounting: no mount to feed.
-        };
-        for (path, projection, session) in entries {
-            handle
-                .note_projection_committed(path, projection.clone(), session.as_deref())
-                .map_err(|err| {
-                    DaemonError::Backend(format!("projection feedback failed: {err}"))
-                })?;
+        #[cfg(target_os = "linux")]
+        {
+            let Backend::Fuse(state) = &self.backend else {
+                return Ok(()); // Tier W: no read cache (capability absent).
+            };
+            let Some(handle) = state.handle.as_ref() else {
+                return Ok(()); // unmounting: no mount to feed.
+            };
+            for (path, projection, session) in entries {
+                handle
+                    .note_projection_committed(path, projection.clone(), session.as_deref())
+                    .map_err(|err| {
+                        DaemonError::Backend(format!("projection feedback failed: {err}"))
+                    })?;
+            }
+            return Ok(());
         }
-        Ok(())
+        #[cfg(windows)]
+        {
+            let Backend::WinFsp(state) = &self.backend else {
+                return Ok(());
+            };
+            let Some(handle) = state.handle.as_ref() else {
+                return Ok(());
+            };
+            for (path, projection, session) in entries {
+                handle.note_projection_committed(path, projection.clone(), session.as_deref());
+            }
+            Ok(())
+        }
     }
 
-    /// Seeds the FUSE mount's projection tracking with exact typed
+    /// Seeds the FUSE/WinFsp mount's projection tracking with exact typed
     /// fingerprints for all current tracked paths after mount (§4.6: the
     /// mount starts from the committed state). Errors propagate (fail
-    /// closed). FUSE mode only.
+    /// closed).
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn seed_projection_tracking(&mut self) -> Result<(), DaemonError> {
+        #[cfg(target_os = "linux")]
         if !matches!(self.backend, Backend::Fuse(_)) {
             return Ok(());
         }
-        let entries = current_projection_entries(&self.store)?;
+        #[cfg(windows)]
+        if !matches!(self.backend, Backend::WinFsp(_)) {
+            return Ok(());
+        }
+        let entries = current_projection_entries(self.store.as_ref().expect("store available"))?;
         self.note_projection_committed(&entries)?;
         Ok(())
     }
@@ -1099,8 +1443,603 @@ impl Runtime {
     pub(crate) fn watcher_watch_count(&self) -> Option<usize> {
         match &self.backend {
             Backend::Watcher(backend) => Some(backend.watch_count()),
+            #[cfg(target_os = "linux")]
             Backend::Fuse(_) => None,
+            #[cfg(windows)]
+            Backend::WinFsp(state) => Some(state.backing_watcher.watch_count()),
+            #[cfg(windows)]
+            Backend::Transitioning => None,
         }
+    }
+}
+
+#[cfg(windows)]
+struct WinFspBypassSink<'a> {
+    store: &'a mut Store,
+    stats: &'a mut RuntimeStats,
+    pending: &'a mut CapturePending,
+    opgroups: &'a mut OpGroupTracker,
+    reuse: &'a mut PathReuseTable,
+    reuse_window_ms: u64,
+    active_writable: std::collections::HashSet<String>,
+    committed_paths: Vec<PathBuf>,
+}
+
+#[cfg(windows)]
+impl WinFspBypassSink<'_> {
+    fn win_key(path: &Path) -> String {
+        path.to_string_lossy()
+            .replace('\\', "/")
+            .trim_matches('/')
+            .to_ascii_lowercase()
+    }
+}
+
+#[cfg(windows)]
+impl CaptureSink for WinFspBypassSink<'_> {
+    fn capture(&mut self, event: CaptureEvent) -> io::Result<()> {
+        let paths: Vec<PathBuf> = match &event {
+            CaptureEvent::Upsert { path, .. }
+            | CaptureEvent::Remove { path, .. }
+            | CaptureEvent::Mkdir { path, .. } => vec![path.clone()],
+            CaptureEvent::Rename { from, to, .. } => vec![from.clone(), to.clone()],
+        };
+        if paths
+            .iter()
+            .any(|p| self.active_writable.contains(&Self::win_key(p)))
+        {
+            return Ok(());
+        }
+        let before_commits = self.stats.commits;
+        let mut bridge = CaptureBridge::new_tracked(
+            self.store,
+            self.stats,
+            self.pending,
+            self.opgroups,
+            Some(self.reuse),
+            self.reuse_window_ms,
+        );
+        bridge.capture(event)?;
+        if self.stats.commits > before_commits {
+            self.committed_paths.extend(paths);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl Runtime {
+    pub(crate) fn winfsp_state(&self) -> Option<&WinFspState> {
+        match &self.backend {
+            Backend::WinFsp(state) => Some(state),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn notify_winfsp_backing(&self, paths: &[PathBuf]) {
+        if let Backend::WinFsp(state) = &self.backend {
+            if let Some(handle) = state.handle.as_ref() {
+                handle.notify_backing_changed(paths);
+            }
+        }
+    }
+
+    pub(crate) fn drain_winfsp_sink(&mut self) {
+        let deliveries: Vec<CaptureDelivery> = {
+            let Backend::WinFsp(state) = &mut self.backend else {
+                return;
+            };
+            let mut out = Vec::new();
+            while let Ok(delivery) = state.sink_rx.try_recv() {
+                out.push(delivery);
+            }
+            out
+        };
+        for CaptureDelivery { event, reply } in deliveries {
+            let feedback = event_feedback_paths(&event);
+            let now = now_ms();
+            let mut drive = OpGroupDrive {
+                tracker: &mut self.opgroups,
+                now_ms: now,
+            };
+            let mut reuse = ReuseDrive {
+                table: &mut self.reuse,
+                window_ms: self.reuse_window_ms,
+                now_ms: now,
+            };
+            let result = process_event(
+                self.store.as_mut().expect("store available"),
+                &mut self.stats,
+                &mut self.pending,
+                event,
+                Some(&mut drive),
+                Some(&mut reuse),
+            );
+            let commit_ok = result.is_ok();
+            // Always acknowledge durable commit result before projection feedback (Astra §7).
+            let _ = reply.send(result);
+            if commit_ok {
+                if let Err(err) = projection_entries_for_paths(
+                    &feedback,
+                    self.store.as_ref().expect("store available"),
+                )
+                .and_then(|entries| self.note_projection_committed(&entries))
+                {
+                    tracing::error!(
+                        error = %err,
+                        "WinFsp projection feedback failed after durable commit"
+                    );
+                }
+            }
+        }
+    }
+
+    fn poll_winfsp_backing_watcher(&mut self, timeout: Duration) -> io::Result<()> {
+        let Backend::WinFsp(state) = &mut self.backend else {
+            return Ok(());
+        };
+        let active_writable = state
+            .handle
+            .as_ref()
+            .map(|h| h.active_writable_keys())
+            .unwrap_or_default();
+        let mut sink = WinFspBypassSink {
+            store: self.store.as_mut().expect("store available"),
+            stats: &mut self.stats,
+            pending: &mut self.pending,
+            opgroups: &mut self.opgroups,
+            reuse: &mut self.reuse,
+            reuse_window_ms: self.reuse_window_ms,
+            active_writable,
+            committed_paths: Vec::new(),
+        };
+        state.backing_watcher.poll(timeout, &mut sink)?;
+        let committed_paths = sink.committed_paths;
+        if !committed_paths.is_empty() {
+            if let Some(handle) = state.handle.as_ref() {
+                handle.notify_backing_changed(&committed_paths);
+            }
+            if let Err(err) = self.seed_projection_tracking() {
+                tracing::warn!(error = %err, "projection refresh after bypass capture failed");
+            }
+        }
+        Ok(())
+    }
+
+    fn barrier_winfsp_backing_watcher(&mut self) -> Result<(), sheaf_protocol::RpcError> {
+        let Backend::WinFsp(state) = &mut self.backend else {
+            return Ok(());
+        };
+        let mut sink = WinFspBypassSink {
+            store: self.store.as_mut().expect("store available"),
+            stats: &mut self.stats,
+            pending: &mut self.pending,
+            opgroups: &mut self.opgroups,
+            reuse: &mut self.reuse,
+            reuse_window_ms: self.reuse_window_ms,
+            active_writable: Default::default(),
+            committed_paths: Vec::new(),
+        };
+        state
+            .backing_watcher
+            .mutation_barrier(&mut sink)
+            .map_err(|err| crate::error::io_error_to_rpc("winfsp backing barrier failed", err))?;
+        let committed_paths = sink.committed_paths;
+        if !committed_paths.is_empty() {
+            if let Some(handle) = state.handle.as_ref() {
+                handle.notify_backing_changed(&committed_paths);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reconcile_winfsp_backing(&mut self) -> Result<u64, sheaf_protocol::RpcError> {
+        let control = match self.winfsp_state() {
+            Some(state) => state.handle.as_ref().map(|h| h.reconcile_control()),
+            None => None,
+        };
+        let Some(control) = control else {
+            return Err(sheaf_protocol::RpcError {
+                code: sheaf_protocol::codes::INTERNAL.to_owned(),
+                message: "WinFsp reconcile handle unavailable".to_owned(),
+                data: None,
+            });
+        };
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(control.drain_and_reconcile_now());
+        });
+        let result = loop {
+            match rx.try_recv() {
+                Ok(res) => break res,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    break Err(io::Error::other("winfsp reconcile thread exited unexpectedly"));
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.drain_winfsp_sink();
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        };
+        result.map_err(|err| crate::error::io_error_to_rpc("winfsp reconcile failed", err))
+    }
+
+    pub(crate) fn reconcile_winfsp_full(&mut self) -> Result<u64, sheaf_protocol::RpcError> {
+        let count = self.reconcile_winfsp_backing()?;
+        self.drain_winfsp_sink();
+        self.barrier_winfsp_backing_watcher()?;
+        Ok(count)
+    }
+
+    pub(crate) fn mount_winfsp(
+        &mut self,
+        requested_mount: Option<PathBuf>,
+        in_place: bool,
+        _force: bool,
+    ) -> Result<WinFspMountReport, DaemonError> {
+        if matches!(self.backend, Backend::WinFsp(_)) {
+            return Err(DaemonError::Backend(
+                "WinFsp mount already active".to_owned(),
+            ));
+        }
+        if in_place && requested_mount.is_some() {
+            return Err(DaemonError::Backend(
+                "--in-place cannot be combined with a separate --mount target".to_owned(),
+            ));
+        }
+        if in_place && !crate::view_mgr::active_views(self.store().records()).is_empty() {
+            return Err(DaemonError::Backend(
+                "cannot mount --in-place while overlay Views are active; drop views first"
+                    .to_owned(),
+            ));
+        }
+
+        // Flush pending watcher edits before swapping topology/backend.
+        self.mutation_barrier()
+            .map_err(|e| DaemonError::Backend(e.message))?;
+
+        let backing_clean = strip_verbatim_prefix(&self.root);
+        let options =
+            CaptureOptions::from_config(&backing_clean.join(".sheaf").join("config.toml"))
+                .map_err(|err| DaemonError::Backend(format!("capture config load failed: {err}")))?;
+
+        if !in_place {
+            let mount_point =
+                validate_separate_mount_point(&backing_clean, requested_mount.as_deref())?;
+            let mount_id = generate_mount_id();
+            let descriptor_json = serde_json::to_vec_pretty(&serde_json::json!({
+                "schema": 1,
+                "topology": "separate",
+                "mount_id": mount_id,
+                "backing_root": backing_clean.display().to_string(),
+                "visible_root": mount_point.display().to_string(),
+            }))
+            .map_err(|e| DaemonError::Io(io::Error::new(io::ErrorKind::InvalidData, e)))?;
+
+            let (tx, rx) = mpsc::channel();
+            let sink: Box<dyn CaptureSink> = Box::new(FuseSinkBridge::new(tx));
+            let config = WinFspMountConfig {
+                backing_root: backing_clean.clone(),
+                mount_point: mount_point.clone(),
+                topology: "separate",
+                mount_id: mount_id.clone(),
+                options,
+                mount_descriptor_json: descriptor_json,
+            };
+            let handle = WinFspVfsBackend::mount(config, sink)
+                .map_err(|err| DaemonError::Backend(format!("WinFsp mount failed: {err}")))?;
+            let actual_mount = handle.mounted_point().to_path_buf();
+
+            let prev = std::mem::replace(&mut self.backend, Backend::Transitioning);
+            let Backend::Watcher(backing_watcher) = prev else {
+                unreachable!("verified watcher mode");
+            };
+            self.backend = Backend::WinFsp(WinFspState {
+                handle: Some(handle),
+                backing_watcher,
+                sink_rx: rx,
+                topology: WinFspTopology::Separate,
+                backing_root: backing_clean.clone(),
+                mount_root: actual_mount.clone(),
+                mount_id: mount_id.clone(),
+            });
+            if let Err(err) = self.seed_projection_tracking() {
+                let _ = self.unmount_winfsp();
+                return Err(err);
+            }
+            return Ok(WinFspMountReport {
+                topology: "separate",
+                backing_root: backing_clean,
+                mount_root: actual_mount,
+                mount_id,
+                watchdog_pid: 0,
+            });
+        }
+
+        // Opt-in same-path `--in-place` move-aside protected by external TopologyLock + ledger.
+        let mut lease = InPlaceLease::prepare(&backing_clean)?;
+        let prev = std::mem::replace(&mut self.backend, Backend::Transitioning);
+        // Drop WatcherBackend BEFORE moving original dir so watched directory handle closes.
+        drop(prev);
+        // Drop open WAL/Store & WriterLock handles under external TopologyLock protection!
+        drop(self.store.take());
+        drop(self.lock.take());
+
+        if let Err(park_err) = lease.park_original() {
+            // Rollback cleanly onto untouched original root.
+            let _ = lease.advance(MountPhase::Restored, None);
+            lease.retire();
+            let orig = self.root.clone();
+            if let Ok(lk) = WriterLock::acquire(&orig.join(".sheaf").join("run")) {
+                self.lock = Some(lk);
+            }
+            if let Ok(st) = Store::open(self.store_fs.clone(), orig.clone()) {
+                self.store = Some(st);
+            }
+            if let Ok(w) = WatcherBackend::new(orig, options) {
+                self.backend = Backend::Watcher(w);
+            }
+            return Err(DaemonError::Backend(format!(
+                "cannot move repository aside for --in-place WinFsp mount (close terminals/processes with cwd inside the repo): {park_err}"
+            )));
+        }
+
+        let parked = lease.parked_root.clone();
+        let original = lease.original_root.clone();
+        let mount_id = lease.ledger.mount_id.clone();
+
+        let reacquire_result: Result<(), DaemonError> = (|| {
+            let lock = WriterLock::acquire(&parked.join(".sheaf").join("run"))?;
+            self.lock = Some(lock);
+            let store = Store::open(self.store_fs.clone(), parked.clone())
+                .map_err(|err| DaemonError::Store(err.to_string()))?;
+            self.store = Some(store);
+            self.git.set_backing_root(Some(parked.clone()));
+            Ok(())
+        })();
+        if let Err(err) = reacquire_result {
+            drop(self.store.take());
+            drop(self.lock.take());
+            let _ = lease.restore_parked();
+            lease.retire();
+            let orig = self.root.clone();
+            if let Ok(lk) = WriterLock::acquire(&orig.join(".sheaf").join("run")) {
+                self.lock = Some(lk);
+            }
+            if let Ok(st) = Store::open(self.store_fs.clone(), orig.clone()) {
+                self.store = Some(st);
+            }
+            self.git.set_backing_root(None);
+            if let Ok(w) = WatcherBackend::new(orig, options) {
+                self.backend = Backend::Watcher(w);
+            }
+            return Err(err);
+        }
+
+        let (my_pid, my_start) = current_process_identity()?;
+        let watchdog = match spawn_windows_watchdog(&original, my_pid, my_start) {
+            Ok(wd) => wd,
+            Err(err) => {
+                drop(self.store.take());
+                drop(self.lock.take());
+                let _ = lease.restore_parked();
+                lease.retire();
+                let orig = self.root.clone();
+                if let Ok(lk) = WriterLock::acquire(&orig.join(".sheaf").join("run")) {
+                    self.lock = Some(lk);
+                }
+                if let Ok(st) = Store::open(self.store_fs.clone(), orig.clone()) {
+                    self.store = Some(st);
+                }
+                self.git.set_backing_root(None);
+                if let Ok(w) = WatcherBackend::new(orig, options) {
+                    self.backend = Backend::Watcher(w);
+                }
+                return Err(DaemonError::Backend(format!("windows watchdog spawn failed: {err}")));
+            }
+        };
+
+        lease.advance(MountPhase::Mounting, None)?;
+        let descriptor_json = serde_json::to_vec_pretty(&serde_json::json!({
+            "schema": 1,
+            "topology": "in_place",
+            "mount_id": mount_id,
+            "backing_root": parked.display().to_string(),
+            "visible_root": original.display().to_string(),
+        }))
+        .map_err(|e| DaemonError::Io(io::Error::new(io::ErrorKind::InvalidData, e)))?;
+
+        let (tx, rx) = mpsc::channel();
+        let sink: Box<dyn CaptureSink> = Box::new(FuseSinkBridge::new(tx));
+        let config = WinFspMountConfig {
+            backing_root: parked.clone(),
+            mount_point: original.clone(),
+            topology: "in_place",
+            mount_id: mount_id.clone(),
+            options: options.clone(),
+            mount_descriptor_json: descriptor_json,
+        };
+        let handle = match WinFspVfsBackend::mount(config, sink) {
+            Ok(h) => h,
+            Err(mount_err) => {
+                if let Some(wd) = watchdog {
+                    stop_win_watchdog(wd);
+                }
+                drop(self.store.take());
+                drop(self.lock.take());
+                let _ = lease.restore_parked();
+                lease.retire();
+                let orig = self.root.clone();
+                if let Ok(lk) = WriterLock::acquire(&orig.join(".sheaf").join("run")) {
+                    self.lock = Some(lk);
+                }
+                if let Ok(st) = Store::open(self.store_fs.clone(), orig.clone()) {
+                    self.store = Some(st);
+                }
+                self.git.set_backing_root(None);
+                if let Ok(w) = WatcherBackend::new(orig, options) {
+                    self.backend = Backend::Watcher(w);
+                }
+                return Err(DaemonError::Backend(format!(
+                    "WinFsp --in-place mount failed: {mount_err}"
+                )));
+            }
+        };
+
+        lease.advance(MountPhase::Mounted, handle.volume_name())?;
+        let backing_watcher = WatcherBackend::new(parked.clone(), options)
+            .map_err(|err| DaemonError::Backend(err.to_string()))?;
+        let watchdog_pid = watchdog.as_ref().map_or(0, |c| c.id());
+        let actual_mount = handle.mounted_point().to_path_buf();
+
+        self.backend = Backend::WinFsp(WinFspState {
+            handle: Some(handle),
+            backing_watcher,
+            sink_rx: rx,
+            topology: WinFspTopology::InPlace { lease, watchdog },
+            backing_root: parked.clone(),
+            mount_root: actual_mount.clone(),
+            mount_id: mount_id.clone(),
+        });
+        self.seed_projection_tracking()?;
+
+        Ok(WinFspMountReport {
+            topology: "in_place",
+            backing_root: parked,
+            mount_root: actual_mount,
+            mount_id,
+            watchdog_pid,
+        })
+    }
+
+    pub(crate) fn unmount_winfsp(&mut self) -> Result<WinFspUnmountReport, DaemonError> {
+        let prev = std::mem::replace(&mut self.backend, Backend::Transitioning);
+        let Backend::WinFsp(mut state) = prev else {
+            self.backend = prev;
+            return Err(DaemonError::Backend("no WinFsp mount is active".to_owned()));
+        };
+
+        let topology_name = state.topology_name();
+        let previous_mount_root = state.mount_root.clone();
+
+        if let WinFspTopology::InPlace {
+            ref mut lease,
+            ref mut watchdog,
+        } = state.topology
+        {
+            if let Some(wd) = watchdog.take() {
+                stop_win_watchdog(wd);
+            }
+            let _ = lease.advance(MountPhase::Draining, None);
+        }
+
+        if let Some(handle) = state.handle.take() {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(handle.unmount());
+            });
+            let unmount_res = loop {
+                match rx.try_recv() {
+                    Ok(res) => break res,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        break Err(io::Error::other("winfsp unmount thread disconnected"));
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        // Pump any in-flight deliveries so WinFsp worker cannot stall.
+                        let mut drained = Vec::new();
+                        while let Ok(del) = state.sink_rx.try_recv() {
+                            drained.push(del);
+                        }
+                        for CaptureDelivery { event, reply } in drained {
+                            let now = now_ms();
+                            let mut drive = OpGroupDrive {
+                                tracker: &mut self.opgroups,
+                                now_ms: now,
+                            };
+                            let mut reuse = ReuseDrive {
+                                table: &mut self.reuse,
+                                window_ms: self.reuse_window_ms,
+                                now_ms: now,
+                            };
+                            let res = process_event(
+                                self.store.as_mut().expect("store available"),
+                                &mut self.stats,
+                                &mut self.pending,
+                                event,
+                                Some(&mut drive),
+                                Some(&mut reuse),
+                            );
+                            let _ = reply.send(res);
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            };
+            unmount_res?;
+        }
+
+        // Flush any remaining deliveries in sink_rx.
+        while let Ok(CaptureDelivery { event, reply }) = state.sink_rx.try_recv() {
+            let now = now_ms();
+            let mut drive = OpGroupDrive {
+                tracker: &mut self.opgroups,
+                now_ms: now,
+            };
+            let mut reuse = ReuseDrive {
+                table: &mut self.reuse,
+                                window_ms: self.reuse_window_ms,
+                now_ms: now,
+            };
+            let res = process_event(
+                self.store.as_mut().expect("store available"),
+                &mut self.stats,
+                &mut self.pending,
+                event,
+                Some(&mut drive),
+                Some(&mut reuse),
+            );
+            let _ = reply.send(res);
+        }
+
+        // Drop backing watcher BEFORE moving parked -> original.
+        drop(state.backing_watcher);
+
+        if let WinFspTopology::InPlace { mut lease, .. } = state.topology {
+            self.flush_opgroups(true);
+            drop(self.store.take());
+            drop(self.lock.take());
+            lease.restore_parked()?;
+            let orig = self.root.clone();
+            self.lock = Some(WriterLock::acquire(&orig.join(".sheaf").join("run"))?);
+            self.store = Some(
+                Store::open(self.store_fs.clone(), orig.clone())
+                    .map_err(|err| DaemonError::Store(err.to_string()))?,
+            );
+            self.git.set_backing_root(None);
+            lease.retire();
+        }
+
+        let options = CaptureOptions::from_config(&self.root.join(".sheaf").join("config.toml"))
+            .map_err(|err| DaemonError::Backend(format!("capture config load failed: {err}")))?;
+        let mut restored_watcher = WatcherBackend::new(self.root.clone(), options)
+            .map_err(|err| DaemonError::Backend(err.to_string()))?;
+        let mut bridge = CaptureBridge::new_tracked(
+            self.store.as_mut().expect("store available"),
+            &mut self.stats,
+            &mut self.pending,
+            &mut self.opgroups,
+            Some(&mut self.reuse),
+            self.reuse_window_ms,
+        );
+        restored_watcher
+            .reconcile(&mut bridge)
+            .map_err(|err| DaemonError::Backend(format!("watcher restore failed: {err}")))?;
+        self.backend = Backend::Watcher(restored_watcher);
+
+        Ok(WinFspUnmountReport {
+            topology: topology_name,
+            previous_mount_root,
+        })
     }
 }
 
@@ -1152,6 +2091,7 @@ fn import_fresh_skeleton(
 /// cache. An empty mask (no effective content) yields `None` (the hook
 /// records "no committed projection"). Errors propagate (fail closed, never
 /// a silent skip on corruption).
+#[cfg(any(target_os = "linux", windows))]
 fn committed_projection(
     store: &Store,
     file: FileId,
@@ -1180,6 +2120,7 @@ fn committed_projection(
 /// projection and are skipped. Paths are repo-relative (the hook keys them
 /// per repo-relative PATH). Errors propagate (fail closed, never a silent
 /// skip on corruption).
+#[cfg(any(target_os = "linux", windows))]
 fn current_projection_entries(
     store: &Store,
 ) -> Result<Vec<(PathBuf, Option<CommittedProjection>, Option<String>)>, DaemonError> {
@@ -1209,6 +2150,7 @@ fn current_projection_entries(
 /// session). Absent paths get no projection (the mount records "no
 /// committed projection" for them). Errors propagate (fail closed, never a
 /// silent skip on corruption).
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) fn projection_entries_for_paths(
     feedback: &[(PathBuf, Option<String>)],
     store: &Store,
@@ -1242,6 +2184,7 @@ pub(crate) fn projection_entries_for_paths(
 /// Extracts §4.6 projection-feedback (path, writer-session) pairs from a
 /// capture event before it moves into processing (a rename reports both
 /// ends).
+#[cfg(any(target_os = "linux", windows))]
 fn event_feedback_paths(event: &CaptureEvent) -> Vec<(PathBuf, Option<String>)> {
     match event {
         CaptureEvent::Upsert { path, meta, .. }
@@ -1276,6 +2219,7 @@ pub fn run(root: PathBuf, backend: BackendChoice) -> Result<(), DaemonError> {
 /// commit result arrives. The runtime event loop drains that channel every
 /// iteration, and FUSE request handlers never wait on delivery, so no
 /// thread ever waits on one that waits on it (loop design, §4.2).
+#[cfg(target_os = "linux")]
 fn mount_fuse_state(root: &Path, force: bool) -> Result<FuseState, DaemonError> {
     // User config loads here too (both startup and runtime `up`): tuning is
     // never silently defaulted; malformed config is an explicit error.
@@ -1374,11 +2318,13 @@ fn mount_fuse_state(root: &Path, force: bool) -> Result<FuseState, DaemonError> 
 /// child is a harmless no-op; `wait` reaps it, so helpers never accumulate
 /// across repeated up/down. A crashing daemon runs no drops: the
 /// independent child survives by design (that is the supervision guarantee).
+#[cfg(target_os = "linux")]
 fn stop_owned_watchdog(mut child: Child) {
     let _ = child.kill();
     let _ = child.wait();
 }
 
+#[cfg(target_os = "linux")]
 fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
     payload
         .downcast_ref::<&str>()
@@ -1394,17 +2340,45 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
 
 static SIGNAL_SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
+#[cfg(unix)]
 extern "C" fn handle_signal(signal: libc::c_int) {
     if signal == libc::SIGINT || signal == libc::SIGTERM {
         SIGNAL_SHUTDOWN.store(true, Ordering::SeqCst);
     }
 }
 
+#[cfg(unix)]
 fn install_signal_handlers() {
     unsafe {
         let handler = handle_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
         libc::signal(libc::SIGINT, handler);
         libc::signal(libc::SIGTERM, handler);
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn handle_console_ctrl(ctrl_type: u32) -> i32 {
+    use windows_sys::Win32::System::Console::{
+        CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT,
+    };
+    if matches!(
+        ctrl_type,
+        CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT
+    ) {
+        SIGNAL_SHUTDOWN.store(true, Ordering::SeqCst);
+        1
+    } else {
+        0
+    }
+}
+
+#[cfg(windows)]
+fn install_signal_handlers() {
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+    // SAFETY: `handle_console_ctrl` is a process-lifetime `extern "system"` callback
+    // that only stores into an `AtomicBool`.
+    unsafe {
+        let _ = SetConsoleCtrlHandler(Some(handle_console_ctrl), 1);
     }
 }
 

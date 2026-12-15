@@ -22,6 +22,7 @@ pub mod dag;
 pub mod detect;
 pub mod diff;
 pub mod metadata;
+pub mod path_policy;
 pub mod pathmap;
 pub mod retention;
 pub mod timeline;

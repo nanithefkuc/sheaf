@@ -5,6 +5,8 @@
 //! binary or its staged siblings. Daemon-dependent tests require a staged
 //! `sheafd`.
 
+#![cfg(target_os = "linux")]
+
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -213,6 +215,10 @@ fn tools_list_is_versioned_and_read_only() {
         "sheaf_v2_recover",
         "sheaf_v2_grep",
         "sheaf_v2_drafts",
+        "sheaf_v2_session_summary",
+        "sheaf_v2_usage",
+        "sheaf_v2_discover",
+        "sheaf_v2_report_issue",
     ];
     expected.sort();
     let mut got = names.clone();
@@ -765,3 +771,1098 @@ fn dynamic_mode_resolves_v2_subdirectories_and_refuses_v1() {
 
     drop(daemon);
 }
+
+#[test]
+fn mcp_view_defaults_to_stub_boundary_and_retains_cli_and_opt_in_worktree() {
+    let repo = tempfile::tempdir().expect("temp dir");
+    std::fs::write(repo.path().join("alpha.txt"), "base\n").unwrap();
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.name", "Sheaf Test"][..],
+        &["config", "user.email", "sheaf@example.test"][..],
+        &["add", "alpha.txt"][..],
+        &["commit", "-m", "initial"][..],
+    ] {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(args)
+            .output()
+            .expect("git init");
+        assert!(out.status.success(), "git {:?} failed", args);
+    }
+    let init_out = Command::new(sheaf_bin())
+        .args(["-C", &repo.path().display().to_string(), "init"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("sheaf init");
+    assert!(init_out.status.success());
+
+    let mut daemon_cmd = Command::new(sheafd_bin());
+    let daemon = DaemonGuard(
+        daemon_cmd
+            .args([
+                "run",
+                "--root",
+                &repo.path().display().to_string(),
+                "--backend",
+                "watcher",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sheafd"),
+    );
+
+    let mut server = spawn_server_with_env(
+        repo.path(),
+        &[
+            ("SHEAF_MCP_ALLOW_WRITE", "1"),
+            ("SHEAF_ACTOR", "agent/claude"),
+            ("SHEAF_SESSION", "agent/claude-view-test"),
+        ],
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        send(
+            &mut server,
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                     "params": { "name": "sheaf_v2_status", "arguments": {} } }),
+        );
+        let resp = recv(&server);
+        if resp["result"]["isError"] == json!(false) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "daemon never ready: {resp}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    let wt_list = || {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(["worktree", "list", "--porcelain"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let wt_before = wt_list();
+
+    // 1. Omitted no_git_worktree in MCP defaults to stub_boundary (no git worktree registration).
+    send(
+        &mut server,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                 "params": { "name": "sheaf_v2_view",
+                             "arguments": { "action": "spawn", "name": "mcp-default" } } }),
+    );
+    let sp_default = recv(&server);
+    assert_eq!(sp_default["result"]["isError"], json!(false), "{sp_default}");
+    let sc_default = &sp_default["result"]["structuredContent"]["view"];
+    assert_eq!(sc_default["git_mode"], json!("stub_boundary"));
+    assert_eq!(sc_default["git_worktree_requested"], json!(false));
+    assert_eq!(wt_list(), wt_before);
+
+    let v_default_root = PathBuf::from(sc_default["root"].as_str().unwrap());
+    let git_status_inside = Command::new("git")
+        .arg("-C")
+        .arg(&v_default_root)
+        .arg("status")
+        .output()
+        .unwrap();
+    assert!(!git_status_inside.status.success());
+
+    std::fs::write(v_default_root.join("alpha.txt"), "base\nmcp default edit\n").unwrap();
+    send(
+        &mut server,
+        &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                 "params": { "name": "sheaf_v2_view",
+                             "arguments": { "action": "apply", "name": "mcp-default" } } }),
+    );
+    assert_eq!(recv(&server)["result"]["isError"], json!(false));
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("alpha.txt")).unwrap(),
+        "base\nmcp default edit\n"
+    );
+    send(
+        &mut server,
+        &json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                 "params": { "name": "sheaf_v2_view",
+                             "arguments": { "action": "drop", "name": "mcp-default" } } }),
+    );
+    assert_eq!(recv(&server)["result"]["isError"], json!(false));
+    assert_eq!(wt_list(), wt_before);
+
+    // 2. Explicit no_git_worktree: false in MCP opts into a real linked Git worktree.
+    send(
+        &mut server,
+        &json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                 "params": { "name": "sheaf_v2_view",
+                             "arguments": { "action": "spawn", "name": "mcp-wt", "no_git_worktree": false } } }),
+    );
+    let sp_wt = recv(&server);
+    assert_eq!(sp_wt["result"]["isError"], json!(false), "{sp_wt}");
+    let sc_wt = &sp_wt["result"]["structuredContent"]["view"];
+    assert_eq!(sc_wt["git_mode"], json!("linked_worktree"));
+    assert_eq!(sc_wt["git_worktree_requested"], json!(true));
+    assert_ne!(wt_list(), wt_before);
+    let v_wt_root = PathBuf::from(sc_wt["root"].as_str().unwrap());
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&v_wt_root)
+            .arg("status")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    send(
+        &mut server,
+        &json!({ "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                 "params": { "name": "sheaf_v2_view",
+                             "arguments": { "action": "drop", "name": "mcp-wt" } } }),
+    );
+    assert_eq!(recv(&server)["result"]["isError"], json!(false));
+    assert_eq!(wt_list(), wt_before);
+
+    // 3. Interactive CLI default remains linked_worktree when --no-git-worktree is omitted.
+    let cli_sp = Command::new(sheaf_bin())
+        .args(["-C", &repo.path().display().to_string(), "--json", "view", "spawn", "cli-wt"])
+        .output()
+        .expect("sheaf view spawn");
+    assert!(cli_sp.status.success(), "{}", String::from_utf8_lossy(&cli_sp.stderr));
+    let cli_val: Value = serde_json::from_slice(&cli_sp.stdout).unwrap();
+    assert_eq!(cli_val["view"]["git_mode"], json!("linked_worktree"));
+    let cli_dr = Command::new(sheaf_bin())
+        .args(["-C", &repo.path().display().to_string(), "--json", "view", "drop", "cli-wt"])
+        .output()
+        .unwrap();
+    assert!(cli_dr.status.success());
+    assert_eq!(wt_list(), wt_before);
+
+    drop(daemon);
+}
+
+#[test]
+fn mcp_temporary_view_ownership_summary_finish_and_orphan_recovery() {
+    let repo = initialized_repo();
+    let mut daemon_cmd = Command::new(sheafd_bin());
+    let daemon = DaemonGuard(
+        daemon_cmd
+            .args([
+                "run",
+                "--root",
+                &repo.path().display().to_string(),
+                "--backend",
+                "watcher",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sheafd"),
+    );
+
+    let mut parent = spawn_server_with_env(
+        repo.path(),
+        &[
+            ("SHEAF_MCP_ALLOW_WRITE", "1"),
+            ("SHEAF_ACTOR", "agent/claude"),
+            ("SHEAF_SESSION", "agent/parent-session"),
+        ],
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        send(
+            &mut parent,
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                     "params": { "name": "sheaf_v2_status", "arguments": {} } }),
+        );
+        let resp = recv(&parent);
+        if resp["result"]["isError"] == json!(false) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "daemon never ready: {resp}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    // Spawn a temporary View via MCP (defaults to temporary + owner_pid = parent MCP PID).
+    send(
+        &mut parent,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                 "params": { "name": "sheaf_v2_view",
+                             "arguments": { "action": "spawn", "name": "crash-exp", "purpose": "test crash" } } }),
+    );
+    let sp = recv(&parent);
+    assert_eq!(sp["result"]["isError"], json!(false), "{sp}");
+    let v = &sp["result"]["structuredContent"]["view"];
+    assert_eq!(v["policy"], json!("temporary"));
+    assert_eq!(v["owner_session"], json!("agent/parent-session"));
+    let v_root = PathBuf::from(v["root"].as_str().unwrap());
+
+    // Edit a file without syncing, then inspect read-only session summary.
+    std::fs::write(v_root.join("alpha.txt"), "base\nMCP_UNOBSERVED_CRASH_EDIT\n").unwrap();
+    send(
+        &mut parent,
+        &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                 "params": { "name": "sheaf_v2_session_summary", "arguments": {} } }),
+    );
+    let sum = recv(&parent);
+    assert_eq!(sum["result"]["isError"], json!(false), "{sum}");
+    let sc = &sum["result"]["structuredContent"];
+    assert_eq!(sc["owned_count"], json!(1));
+    assert_eq!(sc["owned_views"][0]["has_pending_capture"], json!(true));
+
+    // Simulate parent crash/exit (Server::drop kills & reaps parent MCP process).
+    drop(parent);
+
+    // Fresh recovery MCP session detects crashed parent's View as orphan candidate & cleans up safely.
+    let mut recovery = spawn_server_with_env(
+        repo.path(),
+        &[
+            ("SHEAF_MCP_ALLOW_WRITE", "1"),
+            ("SHEAF_ACTOR", "agent/claude"),
+            ("SHEAF_SESSION", "agent/recovery-session"),
+        ],
+    );
+    send(
+        &mut recovery,
+        &json!({ "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                 "params": { "name": "sheaf_v2_view",
+                             "arguments": { "action": "orphans" } } }),
+    );
+    let orph = recv(&recovery);
+    assert_eq!(orph["result"]["isError"], json!(false), "{orph}");
+    assert_eq!(
+        orph["result"]["structuredContent"]["candidates"].as_array().unwrap().len(),
+        1
+    );
+
+    send(
+        &mut recovery,
+        &json!({ "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                 "params": { "name": "sheaf_v2_view",
+                             "arguments": { "action": "cleanup" } } }),
+    );
+    let cl = recv(&recovery);
+    assert_eq!(cl["result"]["isError"], json!(false), "{cl}");
+    assert_eq!(cl["result"]["structuredContent"]["cleaned"].as_array().unwrap().len(), 1);
+    assert!(!v_root.exists());
+
+    // Unobserved edit from before crash was captured before directory removal and stays searchable.
+    send(
+        &mut recovery,
+        &json!({ "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                 "params": { "name": "sheaf_v2_grep",
+                             "arguments": { "pattern": "MCP_UNOBSERVED_CRASH_EDIT", "history": true } } }),
+    );
+    let gr = recv(&recovery);
+    assert_eq!(gr["result"]["isError"], json!(false), "{gr}");
+    assert_eq!(gr["result"]["structuredContent"]["count"], json!(1), "{gr}");
+
+    drop(daemon);
+}
+
+#[test]
+fn mcp_view_selective_cherry_pick_requires_plan_token_and_preserves_edits() {
+    let repo = initialized_repo();
+    let mut base = String::new();
+    for i in 0..16 {
+        base.push_str(&format!("row_{i}\n"));
+    }
+    std::fs::write(repo.path().join("notes.txt"), &base).unwrap();
+
+    let mut daemon_cmd = Command::new(sheafd_bin());
+    let daemon = DaemonGuard(
+        daemon_cmd
+            .args([
+                "run",
+                "--root",
+                &repo.path().display().to_string(),
+                "--backend",
+                "watcher",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sheafd"),
+    );
+
+    let mut client = spawn_server_with_env(
+        repo.path(),
+        &[
+            ("SHEAF_MCP_ALLOW_WRITE", "1"),
+            ("SHEAF_ACTOR", "agent/cherry"),
+            ("SHEAF_SESSION", "agent/cherry-1"),
+        ],
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        send(
+            &mut client,
+            &json!({ "jsonrpc": "2.0", "id": 900, "method": "tools/call",
+                     "params": { "name": "sheaf_v2_grep", "arguments": { "pattern": "row_8" } } }),
+        );
+        let resp = recv(&client);
+        if resp["result"]["isError"] == json!(false)
+            && resp["result"]["structuredContent"]["count"].as_u64().unwrap_or(0) >= 1
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "notes.txt never captured: {resp}");
+        std::thread::sleep(Duration::from_millis(150));
+    }
+
+    send(
+        &mut client,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                 "params": { "name": "sheaf_v2_view",
+                             "arguments": { "action": "spawn", "name": "cp-v" } } }),
+    );
+    let sp = recv(&client);
+    assert_eq!(sp["result"]["isError"], json!(false), "{sp}");
+    let v_root = PathBuf::from(sp["result"]["structuredContent"]["view"]["root"].as_str().unwrap());
+
+    // Edit two distant hunks in the View and concurrently edit main in the middle.
+    let mut main_lines: Vec<String> = base.lines().map(|l| format!("{l}\n")).collect();
+    main_lines[8] = "row_8_MAIN_EDIT\n".to_owned();
+    std::fs::write(repo.path().join("notes.txt"), main_lines.concat()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        send(
+            &mut client,
+            &json!({ "jsonrpc": "2.0", "id": 901, "method": "tools/call",
+                     "params": { "name": "sheaf_v2_grep", "arguments": { "pattern": "row_8_MAIN_EDIT" } } }),
+        );
+        let gr = recv(&client);
+        if gr["result"]["structuredContent"]["count"].as_u64().unwrap_or(0) >= 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let mut view_lines: Vec<String> = base.lines().map(|l| format!("{l}\n")).collect();
+    view_lines[0] = "row_0_VIEW_A\n".to_owned();
+    view_lines[15] = "row_15_VIEW_B\n".to_owned();
+    std::fs::write(v_root.join("notes.txt"), view_lines.concat()).unwrap();
+
+    send(
+        &mut client,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                 "params": { "name": "sheaf_v2_view",
+                             "arguments": { "action": "diff", "name": "cp-v" } } }),
+    );
+    let diff = recv(&client);
+    assert_eq!(diff["result"]["isError"], json!(false), "{diff}");
+    let hunks = diff["result"]["structuredContent"]["files"][0]["hunks"]
+        .as_array()
+        .unwrap();
+    assert_eq!(hunks.len(), 2, "{diff}");
+    let h0 = hunks[0]["id"].as_str().unwrap().to_owned();
+    let h1 = hunks[1]["id"].as_str().unwrap().to_owned();
+
+    // Sub-path apply without plan_token fails.
+    send(
+        &mut client,
+        &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                 "params": { "name": "sheaf_v2_view",
+                             "arguments": { "action": "apply", "name": "cp-v", "hunks": [h0] } } }),
+    );
+    let missing_tok = recv(&client);
+    assert_eq!(missing_tok["result"]["isError"], json!(true), "{missing_tok}");
+
+    // Dry-run preview returns plan_token, resulting_diff, excluded_edits.
+    send(
+        &mut client,
+        &json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                 "params": { "name": "sheaf_v2_view",
+                             "arguments": { "action": "apply", "name": "cp-v", "hunks": [h0], "dry_run": true } } }),
+    );
+    let dry = recv(&client);
+    assert_eq!(dry["result"]["isError"], json!(false), "{dry}");
+    let sc = &dry["result"]["structuredContent"];
+    let tok = sc["plan_token"].as_str().unwrap().to_owned();
+    assert!(!sc["resulting_diff"].as_array().unwrap().is_empty(), "{dry}");
+    assert!(!sc["excluded_edits"].as_array().unwrap().is_empty(), "{dry}");
+
+    // Apply with plan_token merges h0 into main while preserving row_8_MAIN_EDIT and leaving h1.
+    send(
+        &mut client,
+        &json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                 "params": { "name": "sheaf_v2_view",
+                             "arguments": { "action": "apply", "name": "cp-v", "hunks": [h0], "plan_token": tok } } }),
+    );
+    let app = recv(&client);
+    assert_eq!(app["result"]["isError"], json!(false), "{app}");
+    let final_notes = std::fs::read_to_string(repo.path().join("notes.txt")).unwrap();
+    assert!(final_notes.contains("row_0_VIEW_A\n"), "{final_notes}");
+    assert!(final_notes.contains("row_8_MAIN_EDIT\n"), "{final_notes}");
+    assert!(!final_notes.contains("row_15_VIEW_B\n"), "{final_notes}");
+
+    // Diff now shows only h1 unapplied.
+    send(
+        &mut client,
+        &json!({ "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                 "params": { "name": "sheaf_v2_view",
+                             "arguments": { "action": "diff", "name": "cp-v" } } }),
+    );
+    let diff2 = recv(&client);
+    let rem = diff2["result"]["structuredContent"]["files"][0]["hunks"]
+        .as_array()
+        .unwrap();
+    assert_eq!(rem.len(), 1, "{diff2}");
+    assert_eq!(rem[0]["id"], json!(h1));
+
+    drop(daemon);
+}
+
+#[test]
+fn mcp_usage_reports_views_history_and_readonly() {
+    let repo = initialized_repo();
+    std::fs::write(repo.path().join("big_main_only.bin"), vec![b'M'; 128 * 1024]).unwrap();
+
+    let mut daemon_cmd = Command::new(sheafd_bin());
+    let daemon = DaemonGuard(
+        daemon_cmd
+            .args([
+                "run",
+                "--root",
+                &repo.path().display().to_string(),
+                "--backend",
+                "watcher",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sheafd"),
+    );
+
+    let mut client = spawn_server_with_env(
+        repo.path(),
+        &[("SHEAF_MCP_ALLOW_WRITE", "1"), ("SHEAF_ACTOR", "agent/u")],
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        send(
+            &mut client,
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                     "params": { "name": "sheaf_v2_diff", "arguments": {} } }),
+        );
+        let d = recv(&client);
+        if d["result"]["isError"] == json!(false)
+            && d["result"]["structuredContent"]["files"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|f| f["path"] == "big_main_only.bin"))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "big_main_only.bin never captured: {d}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // Read-only server exposes sheaf_v2_usage even when writes are disabled.
+    let mut ro = spawn_server(repo.path());
+    send(
+        &mut client,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                 "params": { "name": "sheaf_v2_view",
+                             "arguments": { "action": "spawn", "name": "u-view" } } }),
+    );
+    let sp = recv(&client);
+    let v_root = PathBuf::from(sp["result"]["structuredContent"]["view"]["root"].as_str().unwrap());
+    std::fs::write(v_root.join("extra_view.txt"), vec![b'V'; 16 * 1024]).unwrap();
+
+    let lsn_before = {
+        send(&mut ro, &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "sheaf_v2_status", "arguments": {} } }));
+        recv(&ro)["result"]["structuredContent"]["last_lsn"].as_u64().unwrap()
+    };
+
+    send(
+        &mut ro,
+        &json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                 "params": { "name": "sheaf_v2_usage", "arguments": {} } }),
+    );
+    let u = recv(&ro);
+    assert_eq!(u["result"]["isError"], json!(false), "{u}");
+    let sc = &u["result"]["structuredContent"];
+    assert_eq!(sc["read_only"], json!(true));
+    assert_eq!(sc["views"]["active"].as_array().unwrap().len(), 1);
+    assert!(sc["history"]["blobs"].is_object());
+    assert!(sc["history"]["wal_segments"].is_object());
+
+    let lsn_after = {
+        send(&mut ro, &json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": { "name": "sheaf_v2_status", "arguments": {} } }));
+        recv(&ro)["result"]["structuredContent"]["last_lsn"].as_u64().unwrap()
+    };
+    assert_eq!(lsn_before, lsn_after, "usage must never advance LSN");
+
+    drop(daemon);
+}
+
+#[test]
+fn mcp_discover_multi_repo_readiness_view_exclusion_and_pinned_isolation() {
+    let ws = tempfile::tempdir().unwrap();
+    let ws_root = ws.path().canonicalize().unwrap();
+
+    // Two v2 repos + one unenrolled git repo + one out-of-store View.
+    let repo1 = ws_root.join("svc_one");
+    let repo2 = ws_root.join("svc_two");
+    let git_only = ws_root.join("plain_git");
+    let ext_view = ws_root.join("views_ext").join("v1");
+    std::fs::create_dir_all(&repo1).unwrap();
+    std::fs::create_dir_all(&repo2).unwrap();
+    std::fs::create_dir_all(git_only.join(".git")).unwrap();
+    std::fs::write(repo1.join("one.txt"), b"one\n").unwrap();
+    std::fs::write(repo2.join("two.txt"), b"two\n").unwrap();
+
+    let init1 = Command::new(sheaf_bin())
+        .args(["-C", repo1.to_str().unwrap(), "init"])
+        .output()
+        .unwrap();
+    assert!(init1.status.success());
+    std::fs::write(
+        repo1.join(".sheaf/config.toml"),
+        format!("[views]\nroot = \"{}\"\n", ws_root.join("views_ext/{view}").display()),
+    )
+    .unwrap();
+    let init2 = Command::new(sheaf_bin())
+        .args(["-C", repo2.to_str().unwrap(), "init"])
+        .output()
+        .unwrap();
+    assert!(init2.status.success());
+
+    // Start daemon on repo1, leave repo2 offline.
+    let mut daemon_cmd = Command::new(sheafd_bin());
+    let daemon1 = DaemonGuard(
+        daemon_cmd
+            .args(["run", "--root", repo1.to_str().unwrap(), "--backend", "watcher"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sheafd"),
+    );
+
+    let mut dyn_srv = {
+        let mut child = Command::new(mcp_bin())
+            .args(["--dynamic"])
+            .current_dir(&ws_root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut br = std::io::BufReader::new(stdout);
+            loop {
+                let mut l = String::new();
+                match br.read_line(&mut l) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let trimmed = l.trim();
+                        if !trimmed.is_empty() {
+                            let _ = tx.send(trimmed.to_owned());
+                        }
+                    }
+                }
+            }
+        });
+        Server { child, stdin, received: rx, reader: Some(reader) }
+    };
+
+    // Wait for daemon1 ready & spawn out-of-store View on repo1.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        send(&mut dyn_srv, &json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "sheaf_v2_status", "arguments": { "root": repo1.to_str().unwrap(), "compact": true } }
+        }));
+        let st = recv(&dyn_srv);
+        if st["result"]["isError"] == json!(false) {
+            let sc = &st["result"]["structuredContent"];
+            assert_eq!(sc["compact"], json!(true));
+            assert_eq!(sc["doctor_checked"], json!(false));
+            assert_eq!(sc["integrity"], json!("unchecked"));
+            break;
+        }
+        assert!(Instant::now() < deadline, "repo1 not ready: {st}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // Also create the out-of-store View via CLI so read-only MCP discovers it.
+    let v_sp = Command::new(sheaf_bin())
+        .args(["-C", repo1.to_str().unwrap(), "view", "spawn", "v1", "--no-git-worktree", "--json"])
+        .output()
+        .unwrap();
+    assert!(v_sp.status.success(), "{}", String::from_utf8_lossy(&v_sp.stderr));
+    assert!(ext_view.is_dir());
+
+    // Dynamic server called from unenrolled `ws_root` without `root` guides to sheaf_v2_discover.
+    send(&mut dyn_srv, &json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": { "name": "sheaf_v2_status", "arguments": {} }
+    }));
+    let no_store = recv(&dyn_srv);
+    assert_eq!(no_store["result"]["isError"], json!(true));
+    assert!(no_store["result"]["content"][0]["text"].as_str().unwrap().contains("sheaf_v2_discover"));
+
+    // sheaf_v2_discover finds repo1 (healthy), repo2 (offline), git_only (not_enrolled), excludes ext_view.
+    send(&mut dyn_srv, &json!({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": { "name": "sheaf_v2_discover", "arguments": { "run_doctor": true } }
+    }));
+    let disc = recv(&dyn_srv);
+    assert_eq!(disc["result"]["isError"], json!(false), "{disc}");
+    let sc = &disc["result"]["structuredContent"];
+    let repos = sc["repos"].as_array().unwrap();
+    let r1 = repos.iter().find(|r| r["root"] == repo1.to_str().unwrap()).unwrap();
+    assert_eq!(r1["readiness"], json!("healthy"), "{r1}");
+    assert_eq!(r1["doctor_checked"], json!(true));
+    assert_eq!(r1["integrity"], json!("clean"));
+    let r2 = repos.iter().find(|r| r["root"] == repo2.to_str().unwrap()).unwrap();
+    assert_eq!(r2["readiness"], json!("offline"), "{r2}");
+    assert_eq!(r2["doctor_checked"], json!(true));
+    assert!(repos.iter().any(|r| r["root"] == git_only.to_str().unwrap() && r["kind"] == "unenrolled_git"));
+    assert!(!repos.iter().any(|r| r["root"] == ext_view.to_str().unwrap()));
+
+    // Targeting ext_view directly resolves both store_root and view_root/view_name.
+    send(&mut dyn_srv, &json!({
+        "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+        "params": { "name": "sheaf_v2_discover", "arguments": { "targets": [ext_view.to_str().unwrap()] } }
+    }));
+    let vt = recv(&dyn_srv);
+    assert_eq!(vt["result"]["isError"], json!(false), "{vt}");
+    let mvs = vt["result"]["structuredContent"]["managed_views_targeted"].as_array().unwrap();
+    assert_eq!(mvs.len(), 1, "{vt}");
+    assert_eq!(mvs[0]["view_name"], json!("v1"));
+    assert_eq!(mvs[0]["store_root"], json!(repo1.to_str().unwrap()));
+
+    // Pinned-server isolation refuses workspace outside pinned root.
+    let mut pinned = spawn_server(&repo1);
+    send(&mut pinned, &json!({
+        "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+        "params": { "name": "sheaf_v2_discover", "arguments": { "workspace": ws_root.to_str().unwrap() } }
+    }));
+    let p_err = recv(&pinned);
+    assert_eq!(p_err["result"]["isError"], json!(true), "{p_err}");
+
+    drop(daemon1);
+}
+
+fn spawn_dynamic_in(dir: &Path, extra_env: &[(&str, &str)]) -> Server {
+    let mut cmd = Command::new(mcp_bin());
+    cmd.args(["--dynamic"])
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().unwrap();
+    let stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut br = std::io::BufReader::new(stdout);
+        loop {
+            let mut l = String::new();
+            match br.read_line(&mut l) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let trimmed = l.trim();
+                    if !trimmed.is_empty() {
+                        let _ = tx.send(trimmed.to_owned());
+                    }
+                }
+            }
+        }
+    });
+    Server {
+        child,
+        stdin,
+        received: rx,
+        reader: Some(reader),
+    }
+}
+
+#[test]
+fn mcp_report_issue_privacy_gates_publish_isolation_duplicates_and_ambiguous_fallback() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::os::unix::fs::PermissionsExt;
+
+    let empty_dir = tempfile::tempdir().unwrap();
+    let draft_dir = tempfile::tempdir().unwrap();
+    let proj_dir = tempfile::tempdir().unwrap();
+    let secret_repo = proj_dir.path().join("acme-secret-client-proj");
+    std::fs::create_dir_all(&secret_repo).unwrap();
+    std::fs::write(secret_repo.join("x.txt"), b"x\n").unwrap();
+    let init = Command::new(sheaf_bin())
+        .args(["-C", secret_repo.to_str().unwrap(), "init"])
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+
+    // Start local mock HTTP tracker: handles (1) clean GET -> POST 201,
+    // (2) duplicate GET -> [{"number":99}], (3) ambiguous POST -> abrupt close!
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let tracker_url = format!("http://{addr}/issues");
+
+    let post_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let post_count_srv = std::sync::Arc::clone(&post_count);
+    let mode = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)); // 0=normal, 1=dup, 2=ambig
+    let mode_srv = std::sync::Arc::clone(&mode);
+
+    let srv_thread = std::thread::spawn(move || {
+        for stream_res in listener.incoming() {
+            let Ok(mut stream) = stream_res else { break };
+            let mut buf = [0u8; 8192];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let cur_mode = mode_srv.load(std::sync::atomic::Ordering::SeqCst);
+            if req.starts_with("STOP ") {
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+                break;
+            }
+            if req.starts_with("GET ") {
+                if cur_mode == 1 {
+                    let body = r#"[{"number":99,"url":"http://tracker.local/issues/99"}]"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]",
+                    );
+                }
+            } else if req.starts_with("POST ") {
+                post_count_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if cur_mode == 2 {
+                    // Drop TCP stream immediately without a complete HTTP response -> ambiguous!
+                    drop(stream);
+                    continue;
+                }
+                let body = r#"{"number":100,"url":"http://tracker.local/issues/100"}"#;
+                let resp = format!(
+                    "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        }
+    });
+
+    // 1. Offline & outside any store works for preview (even with SHEAF_MCP_ALLOW_WRITE unset!).
+    // Note: intentionally set SHEAF_MCP_ALLOW_WRITE=1 WITHOUT SHEAF_ISSUE_TRACKER_ALLOW_PUBLISH=1
+    // to prove write-mode alone does NOT authorize submitting!
+    let mut write_no_pub = spawn_dynamic_in(
+        empty_dir.path(),
+        &[
+            ("SHEAF_MCP_ALLOW_WRITE", "1"),
+            ("SHEAF_ISSUE_TRACKER_URL", &tracker_url),
+            ("SHEAF_ISSUE_DRAFT_DIR", &draft_dir.path().display().to_string()),
+        ],
+    );
+    send(&mut write_no_pub, &json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {
+            "name": "sheaf_v2_report_issue",
+            "arguments": {
+                "title": "Watcher defers rename burst cleanly",
+                "description": "Under rapid rename bursts daemon logs warning without losing data."
+            }
+        }
+    }));
+    let pv = recv(&write_no_pub);
+    assert_eq!(pv["result"]["isError"], json!(false), "{pv}");
+    let sc = &pv["result"]["structuredContent"];
+    assert_eq!(sc["status"], json!("preview"));
+    assert_eq!(sc["publish_enabled"], json!(false));
+    let tok = sc["approval_token"].as_str().unwrap().to_owned();
+
+    // Privacy gate blocks repo basename, secret token, local path without echoing sensitive data.
+    send(&mut write_no_pub, &json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {
+            "name": "sheaf_v2_report_issue",
+            "arguments": {
+                "root": secret_repo.to_str().unwrap(),
+                "title": "Crash in acme-secret-client-proj",
+                "description": "Key sk-LiveSecretKey999999999 leaked near /home/bob/work"
+            }
+        }
+    }));
+    let blocked = recv(&write_no_pub);
+    assert_eq!(blocked["result"]["isError"], json!(false), "{blocked}");
+    let bsc = &blocked["result"]["structuredContent"];
+    assert_eq!(bsc["blocked"], json!(true), "{blocked}");
+    let b_str = blocked.to_string();
+    assert!(!b_str.contains("sk-LiveSecretKey999999999"));
+    assert!(!b_str.contains("/home/bob/work"));
+
+    // Submit refused when only SHEAF_MCP_ALLOW_WRITE=1 is set (SHEAF_ISSUE_TRACKER_ALLOW_PUBLISH != 1).
+    send(&mut write_no_pub, &json!({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {
+            "name": "sheaf_v2_report_issue",
+            "arguments": {
+                "action": "submit",
+                "title": "Watcher defers rename burst cleanly",
+                "description": "Under rapid rename bursts daemon logs warning without losing data.",
+                "approval_token": tok
+            }
+        }
+    }));
+    let no_pub = recv(&write_no_pub);
+    assert_eq!(no_pub["result"]["isError"], json!(true), "{no_pub}");
+    drop(write_no_pub);
+
+    // 2. Read-only MCP (SHEAF_MCP_ALLOW_WRITE unset!) WITH SHEAF_ISSUE_TRACKER_ALLOW_PUBLISH=1:
+    // proves the two gates are completely independent!
+    let mut pub_srv = spawn_dynamic_in(
+        &secret_repo,
+        &[
+            ("SHEAF_ISSUE_TRACKER_ALLOW_PUBLISH", "1"),
+            ("SHEAF_ISSUE_TRACKER_URL", &tracker_url),
+            ("SHEAF_ISSUE_DRAFT_DIR", &draft_dir.path().display().to_string()),
+        ],
+    );
+
+    // Works even with dead/offline daemon: store_format present, daemon_status offline, zero leak of repo path.
+    send(&mut pub_srv, &json!({
+        "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+        "params": {
+            "name": "sheaf_v2_report_issue",
+            "arguments": {
+                "title": "Daemon offline diagnostic check",
+                "description": "Status command handles unreachable socket."
+            }
+        }
+    }));
+    let pv2 = recv(&pub_srv);
+    let pv2_sc = &pv2["result"]["structuredContent"];
+    assert_eq!(pv2_sc["facts"]["daemon_status"], json!("offline"), "{pv2}");
+    assert!(!pv2.to_string().contains("acme-secret-client-proj"), "{pv2}");
+    let tok2 = pv2_sc["approval_token"].as_str().unwrap().to_owned();
+
+    // Tampered token refused cleanly before network I/O.
+    send(&mut pub_srv, &json!({
+        "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+        "params": {
+            "name": "sheaf_v2_report_issue",
+            "arguments": {
+                "action": "submit",
+                "title": "Daemon offline diagnostic check",
+                "description": "Status command handles unreachable socket.",
+                "approval_token": "sheaf-issue-00000000000000000000000000000000"
+            }
+        }
+    }));
+    let bad_tok = recv(&pub_srv);
+    assert_eq!(bad_tok["result"]["isError"], json!(true), "{bad_tok}");
+    assert_eq!(post_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // Valid token submits cleanly.
+    send(&mut pub_srv, &json!({
+        "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+        "params": {
+            "name": "sheaf_v2_report_issue",
+            "arguments": {
+                "action": "submit",
+                "title": "Daemon offline diagnostic check",
+                "description": "Status command handles unreachable socket.",
+                "approval_token": tok2
+            }
+        }
+    }));
+    let sub_ok = recv(&pub_srv);
+    assert_eq!(sub_ok["result"]["isError"], json!(false), "{sub_ok}");
+    assert_eq!(sub_ok["result"]["structuredContent"]["status"], json!("submitted"));
+    assert_eq!(post_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Re-submitting the already-submitted payload hits the private local idempotency ledger (NO second POST).
+    send(&mut pub_srv, &json!({
+        "jsonrpc": "2.0", "id": 13, "method": "tools/call",
+        "params": {
+            "name": "sheaf_v2_report_issue",
+            "arguments": {
+                "action": "submit",
+                "title": "Daemon offline diagnostic check",
+                "description": "Status command handles unreachable socket.",
+                "approval_token": tok2
+            }
+        }
+    }));
+    let local_dup = recv(&pub_srv);
+    assert_eq!(local_dup["result"]["structuredContent"]["status"], json!("duplicate_found"), "{local_dup}");
+    assert_eq!(post_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Remote duplicate detected on a new payload -> GET finds remote match, NO second POST.
+    mode.store(1, std::sync::atomic::Ordering::SeqCst);
+    send(&mut pub_srv, &json!({
+        "jsonrpc": "2.0", "id": 14, "method": "tools/call",
+        "params": {
+            "name": "sheaf_v2_report_issue",
+            "arguments": {
+                "title": "Remote duplicate check payload",
+                "description": "Separate report tested against remote duplicate search."
+            }
+        }
+    }));
+    let tok_rem = recv(&pub_srv)["result"]["structuredContent"]["approval_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    send(&mut pub_srv, &json!({
+        "jsonrpc": "2.0", "id": 15, "method": "tools/call",
+        "params": {
+            "name": "sheaf_v2_report_issue",
+            "arguments": {
+                "action": "submit",
+                "title": "Remote duplicate check payload",
+                "description": "Separate report tested against remote duplicate search.",
+                "approval_token": tok_rem
+            }
+        }
+    }));
+    let dup = recv(&pub_srv);
+    assert_eq!(dup["result"]["structuredContent"]["status"], json!("duplicate_found"), "{dup}");
+    assert_eq!(post_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Ambiguous network failure -> ambiguous status + 0600 private draft outside repo!
+    mode.store(2, std::sync::atomic::Ordering::SeqCst);
+    send(&mut pub_srv, &json!({
+        "jsonrpc": "2.0", "id": 16, "method": "tools/call",
+        "params": {
+            "name": "sheaf_v2_report_issue",
+            "arguments": {
+                "title": "Ambiguous POST fallback payload",
+                "description": "Separate report tested against abrupt connection reset on POST."
+            }
+        }
+    }));
+    let tok_ambig = recv(&pub_srv)["result"]["structuredContent"]["approval_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    send(&mut pub_srv, &json!({
+        "jsonrpc": "2.0", "id": 17, "method": "tools/call",
+        "params": {
+            "name": "sheaf_v2_report_issue",
+            "arguments": {
+                "action": "submit",
+                "title": "Ambiguous POST fallback payload",
+                "description": "Separate report tested against abrupt connection reset on POST.",
+                "approval_token": tok_ambig
+            }
+        }
+    }));
+    let ambig = recv(&pub_srv);
+    let asc = &ambig["result"]["structuredContent"];
+    assert_eq!(asc["status"], json!("ambiguous_network_failure"), "{ambig}");
+    let draft_path = PathBuf::from(asc["draft_path"].as_str().unwrap());
+    assert!(draft_path.exists());
+    assert!(draft_path.starts_with(draft_dir.path()));
+    assert!(!draft_path.starts_with(&secret_repo));
+    let perm_mode = std::fs::metadata(&draft_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(perm_mode, 0o600);
+
+    // Cleanly stop mock HTTP listener.
+    if let Ok(mut s) = std::net::TcpStream::connect(addr) {
+        let _ = s.write_all(b"STOP / HTTP/1.1\r\nConnection: close\r\n\r\n");
+    }
+    let _ = srv_thread.join();
+}
+
+#[test]
+fn mcp_report_issue_annotations_reflect_publish_and_write_gates() {
+    let repo = initialized_repo();
+
+    // 1. Strictly read-only default: readOnlyHint=true, openWorldHint=false, save_draft refused.
+    let mut ro = spawn_server(repo.path());
+    send(
+        &mut ro,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+    );
+    let ro_list = recv(&ro);
+    let ro_tool = ro_list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "sheaf_v2_report_issue")
+        .unwrap();
+    assert_eq!(ro_tool["annotations"]["readOnlyHint"], json!(true));
+    assert_eq!(ro_tool["annotations"]["openWorldHint"], json!(false));
+
+    send(
+        &mut ro,
+        &json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {
+                "name": "sheaf_v2_report_issue",
+                "arguments": {
+                    "action": "save_draft",
+                    "title": "Blocked read-only draft",
+                    "description": "Strictly read-only MCP must refuse writing local drafts."
+                }
+            }
+        }),
+    );
+    assert_eq!(recv(&ro)["result"]["isError"], json!(true));
+    drop(ro);
+
+    // 2. SHEAF_MCP_ALLOW_WRITE=1 without publish: readOnlyHint=false, openWorldHint=false.
+    let mut rw = spawn_server_with_env(repo.path(), &[("SHEAF_MCP_ALLOW_WRITE", "1")]);
+    send(
+        &mut rw,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+    );
+    let rw_list = recv(&rw);
+    let rw_tool = rw_list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "sheaf_v2_report_issue")
+        .unwrap();
+    assert_eq!(rw_tool["annotations"]["readOnlyHint"], json!(false));
+    assert_eq!(rw_tool["annotations"]["openWorldHint"], json!(false));
+    drop(rw);
+
+    // 3. SHEAF_ISSUE_TRACKER_ALLOW_PUBLISH=1: readOnlyHint=false, openWorldHint=true.
+    let mut pub_srv = spawn_server_with_env(
+        repo.path(),
+        &[("SHEAF_ISSUE_TRACKER_ALLOW_PUBLISH", "1")],
+    );
+    send(
+        &mut pub_srv,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+    );
+    let pub_list = recv(&pub_srv);
+    let pub_tool = pub_list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "sheaf_v2_report_issue")
+        .unwrap();
+    assert_eq!(pub_tool["annotations"]["readOnlyHint"], json!(false));
+    assert_eq!(pub_tool["annotations"]["openWorldHint"], json!(true));
+}
+

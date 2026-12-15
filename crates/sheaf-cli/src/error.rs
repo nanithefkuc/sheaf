@@ -60,6 +60,8 @@ impl From<FormatError> for CliError {
             FormatError::InvalidFormat { .. } => "invalid_format",
             FormatError::NotLegacy { .. } => "not_legacy",
             FormatError::ArchiveTargetExists(_) => "archive_target_exists",
+            FormatError::InvalidProfile { .. } => "invalid_profile",
+            FormatError::IncompatiblePlatform { .. } => "incompatible_platform",
             FormatError::StoreMissing { .. } => "no_store",
             FormatError::Io(_) => "io",
         };

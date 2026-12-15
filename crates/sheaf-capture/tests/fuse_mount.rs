@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 //! Real FUSE integration tests for the Tier F backend.
 //!
 //! Isolated temp mountpoints, RAII cleanup (lazy unmount + holder kill on
@@ -25,11 +27,7 @@ use sheaf_capture::{CaptureEvent, CaptureOptions, CaptureSink};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-// Linux errno values (tests avoid a libc dev-dependency).
-const EPERM: i32 = 1;
-const EACCES: i32 = 13;
-const ENODEV: i32 = 19;
-const ENOSYS: i32 = 38;
+use libc::{EACCES, ENODEV, ENOSYS, EPERM};
 
 /// Probe the FUSE environment; `Err(reason)` means "unavailable, skip".
 fn fuse_env() -> Result<(), String> {

@@ -1229,12 +1229,12 @@ fn swapping_tracked_paths_rewinds_without_preflight_drift() {
     assert_eq!(world.bytes("b.txt"), Some(b"a\n".to_vec()));
 
     // The worktree holds the swapped images.
-    let disk = |path: &RelPath| -> Option<ObservedFile> {
-        match path.as_str() {
+    let disk = |path: &RelPath| -> Result<Option<ObservedFile>, sheaf_core::timeline::ObserveError> {
+        Ok(match path.as_str() {
             "a.txt" => Some(ObservedFile::file(b"b\n".to_vec())),
             "b.txt" => Some(ObservedFile::file(b"a\n".to_vec())),
             _ => None,
-        }
+        })
     };
     let ctx = world.ctx().with_observer(&disk);
     let planned = world
@@ -1616,3 +1616,189 @@ fn partial_history_rewrite_expires_a_confirmed_group() {
     assert_eq!(world.tl.op_group_of(s3), Some(100));
     assert_eq!(world.tl.op_group_members(101), vec![s1]);
 }
+
+#[test]
+fn plan_apply_selective_synthesized_hunk_preserves_concurrent_main_edits() {
+    use sheaf_core::timeline::ViewApplyFileSpec;
+    use std::collections::BTreeMap;
+
+    let mut world = World::new();
+    let base = b"L0\nL1\nL2\nL3\nL4\nL5\nL6\nL7\nL8\n";
+    world.capture("f.txt", base);
+    let file = world.file_of("f.txt");
+    let spawn_lsn = world.tl.last_lsn();
+    world
+        .tl
+        .apply_view_spawn(1, 0, spawn_lsn)
+        .expect("spawn view");
+
+    // Concurrent human edit in main on L4.
+    world.capture("f.txt", b"L0\nL1\nL2\nL3\nL4_human\nL5\nL6\nL7\nL8\n");
+
+    // Agent edits L0 and L8 inside View 1.
+    let c1 = world
+        .tl
+        .plan_capture(
+            1,
+            &RelPath::new("f.txt").unwrap(),
+            b"L0_agent\nL1\nL2\nL3\nL4\nL5\nL6\nL7\nL8_agent\n",
+            false,
+            0o644,
+            2,
+            None,
+            None,
+            &world.ctx(),
+        )
+        .expect("view capture");
+    world.commit(c1);
+
+    let base_mask = world.tl.mask(1, file).unwrap().intersection(&world.tl.mask(0, file).unwrap());
+    let mut specs = BTreeMap::new();
+    specs.insert(
+        file,
+        ViewApplyFileSpec::SynthesizedTextSheet {
+            base_mask,
+            text: "L0_agent\nL1\nL2\nL3\nL4\nL5\nL6\nL7\nL8\n".to_owned(),
+            actor: 2,
+            include_create_link: false,
+        },
+    );
+    let apply = world
+        .tl
+        .plan_apply_selective(1, 0, &specs, &[], &world.ctx())
+        .expect("selective hunk apply");
+    world.commit(apply);
+
+    // Main now has BOTH L0_agent and L4_human, and still does NOT have L8_agent.
+    assert_eq!(
+        world.bytes("f.txt"),
+        Some(b"L0_agent\nL1\nL2\nL3\nL4_human\nL5\nL6\nL7\nL8\n".to_vec())
+    );
+}
+
+#[test]
+fn plan_apply_selective_refuses_missing_parent_sheet_dependency_and_supports_dirops() {
+    use sheaf_core::timeline::ViewApplyFileSpec;
+    use std::collections::BTreeMap;
+
+    let mut world = World::new();
+    world.capture("a.txt", b"base\n");
+    world.capture("del.txt", b"bye\n");
+    let f_a = world.file_of("a.txt");
+    let f_del = world.file_of("del.txt");
+    let spawn_lsn = world.tl.last_lsn();
+    world
+        .tl
+        .apply_view_spawn(1, 0, spawn_lsn)
+        .expect("spawn view");
+
+    // Two sequential view captures on a.txt -> S2 depends on S1.
+    let s1_plan = world
+        .tl
+        .plan_capture(
+            1,
+            &RelPath::new("a.txt").unwrap(),
+            b"step1\n",
+            false,
+            0o644,
+            2,
+            None,
+            None,
+            &world.ctx(),
+        )
+        .expect("step1");
+    let s1 = s1_plan.sheets[0].id;
+    world.commit(s1_plan);
+
+    let s2_plan = world
+        .tl
+        .plan_capture(
+            1,
+            &RelPath::new("a.txt").unwrap(),
+            b"step1\nstep2\n",
+            false,
+            0o644,
+            2,
+            None,
+            None,
+            &world.ctx(),
+        )
+        .expect("step2");
+    let s2 = s2_plan.sheets[0].id;
+    world.commit(s2_plan);
+
+    // Rename a.txt -> b.txt inside View 1, and unlink del.txt inside View 1.
+    let mv = world
+        .tl
+        .plan_move(
+            1,
+            &RelPath::new("a.txt").unwrap(),
+            &RelPath::new("b.txt").unwrap(),
+            &world.ctx(),
+        )
+        .expect("rename");
+    world.commit(mv);
+    let ul = world
+        .tl
+        .plan_unlink(1, &RelPath::new("del.txt").unwrap(), &world.ctx())
+        .expect("unlink");
+    world.commit(ul);
+
+    // 1. Selecting S2 without parent S1 refuses explicitly (no silent expansion).
+    let mut bad_specs = BTreeMap::new();
+    bad_specs.insert(
+        f_a,
+        ViewApplyFileSpec::Sheets {
+            sheets: vec![s2],
+            include_dirops: false,
+        },
+    );
+    let err = world
+        .tl
+        .plan_apply_selective(1, 0, &bad_specs, &[], &world.ctx())
+        .expect_err("missing parent dep");
+    match err {
+        PlanError::Timeline(TimelineError::MissingApplyDependencies { file, missing, .. }) => {
+            assert_eq!(file, f_a);
+            assert_eq!(missing, vec![s1]);
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    // 2. Applying [s1, s2] with include_dirops: false applies content onto main's `a.txt` WITHOUT renaming.
+    let mut no_mv_specs = BTreeMap::new();
+    no_mv_specs.insert(
+        f_a,
+        ViewApplyFileSpec::Sheets {
+            sheets: vec![s1, s2],
+            include_dirops: false,
+        },
+    );
+    let apply_content_only = world
+        .tl
+        .plan_apply_selective(1, 0, &no_mv_specs, &[], &world.ctx())
+        .expect("apply sheets without rename");
+    world.commit(apply_content_only);
+    assert_eq!(world.bytes("a.txt"), Some(b"step1\nstep2\n".to_vec()));
+    assert_eq!(world.bytes("b.txt"), None);
+    assert_eq!(world.bytes("del.txt"), Some(b"bye\n".to_vec()));
+
+    // 3. Applying rename DirOp + unlink via selective apply catches up main's paths.
+    let mut mv_specs = BTreeMap::new();
+    mv_specs.insert(
+        f_a,
+        ViewApplyFileSpec::Sheets {
+            sheets: vec![],
+            include_dirops: true,
+        },
+    );
+    let apply_paths = world
+        .tl
+        .plan_apply_selective(1, 0, &mv_specs, &[f_del], &world.ctx())
+        .expect("apply rename + unlink");
+    world.commit(apply_paths);
+    assert_eq!(world.bytes("a.txt"), None);
+    assert_eq!(world.bytes("b.txt"), Some(b"step1\nstep2\n".to_vec()));
+    assert_eq!(world.bytes("del.txt"), None);
+}
+

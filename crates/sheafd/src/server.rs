@@ -15,6 +15,15 @@
 //! [`PROTOCOL_VERSION`] — a mismatch gets an explicit error, never a
 //! fallback.
 
+#[cfg(windows)]
+#[path = "server_windows.rs"]
+mod server_windows;
+
+#[cfg(windows)]
+pub use server_windows::ControlServer;
+
+#[cfg(unix)]
+mod unix_impl {
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -88,6 +97,16 @@ impl ControlServer {
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(None),
             Err(err) => Err(err),
         }
+    }
+
+    /// Serves all currently pending control connections on the caller's thread.
+    pub fn serve_pending(&self, dispatch: &mut dyn FnMut(&Request) -> Response) -> io::Result<usize> {
+        let mut served = 0usize;
+        while let Some(stream) = self.try_accept()? {
+            serve_connection(stream, dispatch);
+            served += 1;
+        }
+        Ok(served)
     }
 
     /// Removes the public link (only while it still names this listener),
@@ -244,3 +263,7 @@ fn cleanup_stale_socket(sock: &Path) -> Result<(), DaemonError> {
         }
     }
 }
+}
+
+#[cfg(unix)]
+pub use unix_impl::{ControlServer, serve_connection};

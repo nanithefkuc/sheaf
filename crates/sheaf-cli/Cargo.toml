@@ -18,6 +18,7 @@ sheaf-store.workspace = true
 sheafd = { path = "../sheafd" }
 sheaf-protocol = { path = "../sheaf-protocol" }
 sheaf-capture = { path = "../sheaf-capture" }
+sheaf-mcp = { path = "../sheaf-mcp" }
 clap = { version = "4", features = ["derive"] }
 serde_json = "1"
 tracing = "0.1"

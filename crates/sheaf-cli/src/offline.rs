@@ -44,13 +44,14 @@ pub fn serve(root: &Path, method: &str, params: &Value) -> Result<Value, CliErro
         CliError::new("store", format!("read-only store open failed: {err}"))
     })?;
     match method {
-        "status" => status(&store, root),
+        "status" => status(&store, root, params),
         "log" => log(&store, root, params),
         "diff" => diff(&store, root, params),
         "doctor" => Ok(doctor(&store, root)),
         "recover" => recover(&store, root, params),
         "branch" => branch_list(&store, root, params),
         "grep" => grep(&store, root, params),
+        "usage" => usage(&store, params),
         other => Err(CliError::new(
             "internal",
             format!("offline serving does not handle `{other}`"),
@@ -81,6 +82,44 @@ pub fn repair(root: &Path) -> Result<Value, CliError> {
         "records_replayed": report.records_replayed,
         "blobs_copied": report.blobs_copied,
     }))
+}
+
+/// Offline `sheaf recover --mount`: recovers an interrupted Windows `--in-place`
+/// WinFsp mount back to its backing repository using the external topology ledger.
+#[cfg(windows)]
+pub fn recover_mount(target_root: &Path) -> Result<Value, CliError> {
+    let report = sheafd::mount_windows::recover_in_place_mount(target_root).map_err(|err| match err {
+        sheafd::error::DaemonError::AlreadyRunning { path } => CliError::new(
+            "already_running",
+            format!("cannot recover mount while daemon or topology lock is active for {}", path.display()),
+        ),
+        other => CliError::new("mount_recovery", other.to_string()),
+    })?;
+    serde_json::to_value(report)
+        .map_err(|err| CliError::new("internal", format!("serialize mount report: {err}")))
+}
+
+#[cfg(not(windows))]
+pub fn recover_mount(_target_root: &Path) -> Result<Value, CliError> {
+    Err(CliError::new(
+        "unsupported",
+        "offline mount recovery (`recover --mount`) is only used for Windows WinFsp in-place mounts",
+    ))
+}
+
+/// `sheaf doctor --mount`: inspects Windows WinFsp driver availability,
+/// active mount descriptor, and external in-place ledger health.
+#[cfg(windows)]
+pub fn doctor_mount(target_root: &Path) -> Result<Value, CliError> {
+    Ok(sheafd::mount_windows::inspect_mount_health(target_root))
+}
+
+#[cfg(not(windows))]
+pub fn doctor_mount(_target_root: &Path) -> Result<Value, CliError> {
+    Err(CliError::new(
+        "unsupported",
+        "mount health inspection (`doctor --mount`) is only used for Windows WinFsp mounts",
+    ))
 }
 
 fn branch_list(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, CliError> {
@@ -164,7 +203,7 @@ fn grep(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, Cli
 // status
 // ---------------------------------------------------------------------------
 
-fn status(store: &ReadOnlyStore, root: &Path) -> Result<Value, CliError> {
+fn status(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, CliError> {
     let timeline = store.timeline();
     // A read-only path-state failure is reported, never faked as empty.
     let watching = timeline
@@ -176,6 +215,35 @@ fn status(store: &ReadOnlyStore, root: &Path) -> Result<Value, CliError> {
         .open_conflicts(0)
         .map_err(|err| CliError::new("store", format!("open conflicts unavailable: {err}")))?
         .len();
+    if params.get("compact").and_then(Value::as_bool).unwrap_or(false) {
+        let mut active_views = std::collections::BTreeSet::new();
+        for entry in store.records() {
+            match &entry.record {
+                sheaf_store::record::Record::ViewSpawn { view, .. } => {
+                    active_views.insert(*view);
+                }
+                sheaf_store::record::Record::ViewDrop { view, .. } => {
+                    active_views.remove(view);
+                }
+                _ => {}
+            }
+        }
+        return Ok(json!({
+            "root": sheafd::error::root_json(root),
+            "compact": true,
+            "enrolled": true,
+            "backend": "offline",
+            "daemon_running": false,
+            "watching": watching,
+            "last_lsn": timeline.last_lsn(),
+            "open_conflicts": conflicts,
+            "dirty_buffers_count": 0,
+            "active_views_count": active_views.len(),
+            "commit_uncertain": false,
+            "doctor_checked": false,
+            "integrity": "unchecked",
+        }));
+    }
     Ok(json!({
         "root": sheafd::error::root_json(root),
         "backend": "offline",
@@ -558,4 +626,23 @@ fn recover_txn(store: &ReadOnlyStore, root: &Path, txn: u64) -> Result<Value, Cl
         "source": "orphan_archive",
         "archives": found,
     }))
+}
+
+fn usage(store: &ReadOnlyStore, params: &Value) -> Result<Value, CliError> {
+    let opts = sheafd::usage::UsageOptions {
+        include_views: params
+            .get("include_views")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        include_history: params
+            .get("include_history")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        view: params
+            .get("view")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+    };
+    sheafd::usage::compute_usage_read_only(store, &opts)
+        .map_err(|msg| CliError::new("usage", msg))
 }

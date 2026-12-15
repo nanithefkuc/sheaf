@@ -40,7 +40,41 @@ pub enum Command {
     },
 
     /// Daemon and store status (read-only).
-    Status {},
+    Status {
+        /// Return a compact bounded readiness summary (`doctor_checked: false`, `integrity: "unchecked"`).
+        #[arg(long)]
+        compact: bool,
+    },
+
+    /// Read-only bounded discovery of Sheaf-enrolled and Git repositories with per-repo readiness.
+    Discover {
+        /// Workspace root directory to scan (defaults to current working directory).
+        workspace: Option<std::path::PathBuf>,
+
+        /// Explicit target directories (including View roots to resolve back to their store).
+        #[arg(long = "target", value_name = "PATH")]
+        targets: Vec<std::path::PathBuf>,
+
+        /// Maximum traversal depth (default 4, max 16).
+        #[arg(long = "max-depth", value_name = "N")]
+        max_depth: Option<usize>,
+
+        /// Maximum directories scanned (default 2000, max 20000).
+        #[arg(long = "max-entries", value_name = "N")]
+        max_entries: Option<usize>,
+
+        /// Maximum repositories returned (default 64, max 512).
+        #[arg(long = "max-repos", value_name = "N")]
+        max_repos: Option<usize>,
+
+        /// Run read-only integrity verification (`doctor`) on each discovered v2 repository.
+        #[arg(long)]
+        doctor: bool,
+
+        /// Include plain non-Git unenrolled directories in results.
+        #[arg(long = "include-unenrolled")]
+        include_unenrolled: bool,
+    },
 
     /// Recorded history, newest first (read-only).
     Log {
@@ -207,6 +241,11 @@ pub enum Command {
         /// Export the artifacts preserved by this transaction id.
         #[arg(long, value_name = "ID")]
         txn: Option<u64>,
+
+        /// Recover an interrupted in-place WinFsp mount back to its backing
+        /// directory using the external topology ledger (offline; Windows).
+        #[arg(long)]
+        mount: bool,
     },
 
     /// Integrity sweep (read-only), or `--repair` to recover a latched store.
@@ -215,6 +254,11 @@ pub enum Command {
         /// generation (offline; refuses while a daemon is running).
         #[arg(long)]
         repair: bool,
+
+        /// Inspect Windows WinFsp installation, active mount descriptor, and
+        /// in-place topology ledger health without requiring a live store.
+        #[arg(long)]
+        mount: bool,
     },
 
     /// Compact (squash) historical Sheets in a range.
@@ -317,6 +361,22 @@ pub enum Command {
         command: ViewCommand,
     },
 
+    /// Show read-only disk usage by View and store history category without double-counting shared data.
+    #[command(visible_alias = "du")]
+    Usage {
+        /// Restrict report to View usage.
+        #[arg(long)]
+        views: bool,
+
+        /// Restrict report to history/store usage.
+        #[arg(long)]
+        history: bool,
+
+        /// Inspect a single View by name.
+        #[arg(long, value_name = "NAME")]
+        view: Option<String>,
+    },
+
     /// Run the configured `[verify]` hook (live advisory or `--scratch` frozen View).
     Verify {
         /// Override `[verify].command` for this run.
@@ -377,8 +437,62 @@ pub enum Command {
         delete_undecodable_quarantine: bool,
     },
 
-    /// Mount the FUSE view (tier F). Opt-in; requires the daemon.
+    /// Prepare or submit a privacy-safe Sheaf bug report (works offline or outside any store).
+    #[command(name = "report-issue")]
+    ReportIssue {
+        /// Action: `preview` (default offline), `save-draft`, or `submit` (requires SHEAF_ISSUE_TRACKER_ALLOW_PUBLISH=1).
+        #[arg(long, default_value = "preview")]
+        action: String,
+
+        /// Issue title (sanitized; no secrets, paths, usernames, hostnames, or diffs).
+        #[arg(long)]
+        title: String,
+
+        /// Issue description (sanitized).
+        #[arg(long)]
+        description: String,
+
+        /// Optional reproduction steps.
+        #[arg(long)]
+        steps: Option<String>,
+
+        /// Optional expected behavior.
+        #[arg(long)]
+        expected: Option<String>,
+
+        /// Optional actual behavior.
+        #[arg(long)]
+        actual: Option<String>,
+
+        /// Optional additional context notes.
+        #[arg(long)]
+        notes: Option<String>,
+
+        /// Optional issue labels (repeatable or comma-separated).
+        #[arg(long = "label", value_delimiter = ',')]
+        labels: Vec<String>,
+
+        /// Review-binding approval token from `preview` (required for `submit`).
+        #[arg(long = "approval-token", value_name = "TOKEN")]
+        approval_token: Option<String>,
+    },
+
+    /// Mount the Tier F view (FUSE on Linux; opt-in WinFsp on Windows).
+    /// Requires the daemon.
+    #[command(
+        after_long_help = "Optional Windows Tier F uses WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos (https://github.com/winfsp/winfsp)."
+    )]
     Up {
+        /// Mountpoint path or Windows drive letter (Windows Tier F separate mountpoint,
+        /// e.g. `X:` or `../repo.sheaf-mount`).
+        #[arg(long, value_name = "PATH")]
+        mount: Option<PathBuf>,
+
+        /// Opt in to replacing the workspace directory in place via an external
+        /// same-volume move-aside and recovery ledger (Windows only).
+        #[arg(long = "in-place")]
+        in_place: bool,
+
         /// Authorize cascade replacement of untracked occupants only;
         /// never bypasses authorization.
         #[arg(long)]
@@ -465,6 +579,18 @@ pub enum ViewCommand {
         /// Write a stub `.git` boundary instead of creating a linked Git worktree.
         #[arg(long = "no-git-worktree")]
         no_git_worktree: bool,
+
+        /// Retention policy: `persistent` (CLI default) or `temporary`.
+        #[arg(long, value_name = "POLICY")]
+        policy: Option<String>,
+
+        /// Short purpose note recorded on the View.
+        #[arg(long, value_name = "TEXT")]
+        purpose: Option<String>,
+
+        /// Optional owning process PID for crash/orphan detection.
+        #[arg(long = "owner-pid", value_name = "PID")]
+        owner_pid: Option<u32>,
     },
 
     /// Diff a View against the main workspace.
@@ -499,6 +625,22 @@ pub enum ViewCommand {
         /// Optional subset of paths to apply (defaults to all changed paths).
         paths: Vec<String>,
 
+        /// Cherry-pick specific View-only Sheet IDs.
+        #[arg(long = "sheets", value_delimiter = ',')]
+        sheets: Vec<u64>,
+
+        /// Cherry-pick confirmed multi-file OpGroup IDs.
+        #[arg(long = "op-groups", value_delimiter = ',')]
+        op_groups: Vec<u64>,
+
+        /// Cherry-pick specific diff hunk IDs (from `view diff --json`).
+        #[arg(long = "hunks")]
+        hunks: Vec<String>,
+
+        /// Review-binding plan token from a `view apply --dry-run` preview.
+        #[arg(long = "plan-token", value_name = "TOKEN")]
+        plan_token: Option<String>,
+
         /// Preview the Apply transaction plan without modifying disk.
         #[arg(long = "dry-run")]
         dry_run: bool,
@@ -516,5 +658,127 @@ pub enum ViewCommand {
     Drop {
         /// View name.
         name: String,
+
+        /// Override dirty-buffer hazards only (never bypasses ownership or active writers).
+        #[arg(long)]
+        force: bool,
+
+        /// Explicitly override session ownership checks on another owner's View.
+        #[arg(long = "allow-foreign-owner")]
+        allow_foreign_owner: bool,
+    },
+
+    /// Read-only summary of owned Views, unintegrated work, workers, and verification state.
+    Summary {
+        /// Filter owned Views to this session key (defaults to `SHEAF_SESSION`).
+        #[arg(long, value_name = "SESSION")]
+        session: Option<String>,
+
+        /// Include Views owned by other sessions as well (default true).
+        #[arg(long = "owned-only")]
+        owned_only: bool,
+
+        /// Optional inactivity threshold in seconds.
+        #[arg(long = "stale-after", value_name = "SECONDS")]
+        stale_after: Option<u64>,
+    },
+
+    /// Attach or detach a delegated worker on a View (distinct from owner).
+    Worker {
+        /// View name.
+        name: String,
+
+        /// Delegated worker id.
+        #[arg(long = "worker-id", value_name = "ID")]
+        worker_id: String,
+
+        /// Detach the worker instead of attaching/updating it.
+        #[arg(long)]
+        detach: bool,
+
+        /// Worker session key.
+        #[arg(long = "worker-session", value_name = "SESSION")]
+        worker_session: Option<String>,
+
+        /// Worker actor name.
+        #[arg(long = "worker-actor", value_name = "ACTOR")]
+        worker_actor: Option<String>,
+
+        /// Worker OS PID for liveness detection.
+        #[arg(long = "worker-pid", value_name = "PID")]
+        worker_pid: Option<u32>,
+
+        /// Worker role description.
+        #[arg(long, value_name = "ROLE")]
+        role: Option<String>,
+
+        /// Explicitly override session ownership checks on another owner's View.
+        #[arg(long = "allow-foreign-owner")]
+        allow_foreign_owner: bool,
+    },
+
+    /// Safely finish a View only once all edits are captured and integrated into main.
+    Finish {
+        /// View name.
+        name: String,
+
+        /// Preview finish checks without dropping the View.
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+
+        /// Override dirty-buffer hazards only (never bypasses ownership or unintegrated work).
+        #[arg(long)]
+        force: bool,
+
+        /// Allow finalizing a View owned by another session.
+        #[arg(long = "allow-foreign-owner")]
+        allow_foreign_owner: bool,
+    },
+
+    /// Capture unobserved edits durably and abandon a View materialization while retaining history.
+    Abandon {
+        /// View name.
+        name: String,
+
+        /// Preview abandon checks without mutating.
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+
+        /// Override dirty-buffer hazards only.
+        #[arg(long)]
+        force: bool,
+
+        /// Allow abandoning a View owned by another session.
+        #[arg(long = "allow-foreign-owner")]
+        allow_foreign_owner: bool,
+
+        /// Optional abandonment reason.
+        #[arg(long, value_name = "TEXT")]
+        reason: Option<String>,
+    },
+
+    /// List orphan temporary Views (safe candidates vs blocked vs protected).
+    Orphans {
+        /// Optional inactivity threshold in seconds.
+        #[arg(long = "stale-after", value_name = "SECONDS")]
+        stale_after: Option<u64>,
+    },
+
+    /// Clean up safely verified orphan temporary Views (retains WAL history; protects persistent/legacy).
+    Cleanup {
+        /// Preview orphan cleanup without mutating.
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+
+        /// Optional inactivity threshold in seconds.
+        #[arg(long = "stale-after", value_name = "SECONDS")]
+        stale_after: Option<u64>,
+
+        /// Skip orphan Views that still have unintegrated changes.
+        #[arg(long = "skip-unintegrated")]
+        skip_unintegrated: bool,
+
+        /// Optional specific View names to clean up.
+        names: Vec<String>,
     },
 }

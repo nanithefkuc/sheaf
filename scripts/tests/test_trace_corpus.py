@@ -21,6 +21,7 @@ via ``--budgets``.
 
 from __future__ import annotations
 
+import inspect
 import json
 import subprocess
 import sys
@@ -61,6 +62,25 @@ def test_recorded_fixtures_are_not_mislabeled_as_synthetic() -> None:
     for meta in recorded.glob("*.json"):
         data = json.loads(meta.read_text())
         assert data.get("synthetic") is not True, f"{meta} is a recording but labeled synthetic"
+
+
+def test_strace_default_trace_expr_is_arm64_safe() -> None:
+    trace_expr = inspect.signature(H.StraceRecorder.record).parameters["trace_expr"].default
+    tokens = [tok.strip() for tok in trace_expr.split(",") if tok.strip()]
+    for legacy in ("open", "rename", "renameat", "unlink", "mkdir", "link", "symlink", "chmod"):
+        assert legacy not in tokens, f"bare legacy syscall {legacy!r} breaks strace on aarch64"
+        assert f"?{legacy}" in tokens, f"optional legacy syscall ?{legacy!r} missing from trace_expr"
+    for modern in (
+        "openat",
+        "renameat2",
+        "unlinkat",
+        "mkdirat",
+        "linkat",
+        "symlinkat",
+        "fchmod",
+        "fchmodat",
+    ):
+        assert modern in tokens, f"modern syscall {modern!r} missing from trace_expr"
 
 
 # --------------------------------------------------------------------------

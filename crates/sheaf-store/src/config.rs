@@ -157,6 +157,10 @@ pub struct SecretsConfig {
 pub struct ViewsConfig {
     pub root: String,
     pub shared_readonly: Vec<String>,
+    /// Opt-in automatic reaping of abandoned temporary views (default false).
+    pub auto_reap: bool,
+    /// Inactivity window in seconds before a temporary view becomes an orphan candidate.
+    pub stale_after_s: u64,
 }
 
 impl Default for ViewsConfig {
@@ -164,6 +168,8 @@ impl Default for ViewsConfig {
         ViewsConfig {
             root: ".sheaf/views/{view}".to_owned(),
             shared_readonly: vec!["node_modules/".to_owned()],
+            auto_reap: false,
+            stale_after_s: 86_400,
         }
     }
 }
@@ -485,7 +491,25 @@ impl StoreConfig {
                 config.views.shared_readonly =
                     string_array_value(&path, "views", "shared_readonly", val)?;
             }
-            reject_unknown_keys(&path, "views", section, &["root", "shared_readonly"])?;
+            if let Some(val) = section.get("auto_reap") {
+                config.views.auto_reap = val
+                    .as_bool()
+                    .ok_or_else(|| invalid(&path, "views", "auto_reap", "expected a boolean"))?;
+            }
+            config.views.stale_after_s = unsigned_field(
+                &path,
+                "views",
+                "stale_after_s",
+                section,
+                config.views.stale_after_s,
+                u64::MAX,
+            )?;
+            reject_unknown_keys(
+                &path,
+                "views",
+                section,
+                &["root", "shared_readonly", "auto_reap", "stale_after_s"],
+            )?;
         }
         Ok(config)
     }

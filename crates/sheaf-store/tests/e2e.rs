@@ -13,7 +13,9 @@ use sheaf_core::sheet::ContentKind;
 use sheaf_core::timeline::{DEFAULT_FILE_MODE, PlanCtx, Planned, Target, Timeline};
 use sheaf_core::txn::{FileImage, TxnKind};
 use sheaf_store::exec::ExecError;
-use sheaf_store::fs::{CrashMode, Fault, FaultFs, Fs, RealFs};
+use sheaf_store::fs::{
+    CrashMode, Fault, FaultFs, Fs, PublishMode, RealFs, ensure_dir_durable, publish_file,
+};
 use sheaf_store::store::{Store, StoreError};
 use sheaf_store::worktree::{Worktree, matches};
 
@@ -30,33 +32,32 @@ fn ctx(store: &Store) -> PlanCtx<'_> {
 fn write_disk(fs: &dyn Fs, root: &Path, path: &str, bytes: &[u8], is_symlink: bool, mode: u32) {
     let abs = root.join(path);
     let parent = abs.parent().expect("a root-relative path has a parent");
-    fs.create_dir_all(parent).expect("mkdir");
-    let _ = fs.remove_file(&abs);
+    ensure_dir_durable(fs, parent).expect("mkdir");
+    let name = abs.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
+    let tmp = parent.join(format!(".tmp-write-disk-{name}"));
+    let _ = fs.remove_file(&tmp);
     if is_symlink {
         let target = std::str::from_utf8(bytes).expect("symlink targets are UTF-8 in tests");
-        fs.symlink(Path::new(target), &abs).expect("symlink");
+        fs.symlink(Path::new(target), &tmp).expect("symlink");
     } else {
-        fs.write(&abs, bytes).expect("write");
-        fs.set_mode(&abs, mode).expect("mode");
-        fs.sync_file(&abs).expect("sync file");
+        fs.write(&tmp, bytes).expect("write");
+        fs.set_mode(&tmp, mode).expect("mode");
+        fs.sync_file(&tmp).expect("sync file");
     }
-    fs.sync_dir(parent).expect("sync dir");
+    publish_file(fs, &tmp, &abs, PublishMode::ReplaceOwned).expect("publish");
 }
 
 fn move_disk(fs: &dyn Fs, root: &Path, from: &str, to: &str) {
     let from = root.join(from);
     let to = root.join(to);
     let parent = to.parent().expect("a root-relative path has a parent");
-    fs.create_dir_all(parent).expect("mkdir");
-    fs.rename(&from, &to).expect("rename");
-    fs.sync_dir(parent).expect("sync dir");
+    ensure_dir_durable(fs, parent).expect("mkdir");
+    publish_file(fs, &from, &to, PublishMode::ReplaceOwned).expect("publish rename");
 }
 
 fn unlink_disk(fs: &dyn Fs, root: &Path, path: &str) {
     let abs = root.join(path);
-    fs.remove_file(&abs).expect("remove");
-    fs.sync_dir(abs.parent().expect("a parent"))
-        .expect("sync dir");
+    fs.remove_file_durable(&abs).expect("remove");
 }
 
 fn capture(
@@ -256,6 +257,7 @@ fn real_fs_round_trip_replays_to_the_same_timeline() {
         false,
         0o644,
     );
+    #[cfg(unix)]
     capture(
         &mut store,
         &*fs,
@@ -345,14 +347,17 @@ fn real_fs_round_trip_replays_to_the_same_timeline() {
     assert_bytes(&store, "bin.dat", b"\0\x01\x02binary");
     assert_bytes(&store, "log.txt", b"log line\n");
     assert_bytes(&store, "sub/dir/file.txt", b"nested\n");
-    let link_file = file_at(&store, 0, "link");
-    let link = store
-        .timeline()
-        .project(0, link_file, store.blobs())
-        .expect("projection")
-        .expect("the symlink is live");
-    assert_eq!(link.kind, ContentKind::Symlink);
-    assert_eq!(link.bytes, b"notes.txt");
+    #[cfg(unix)]
+    {
+        let link_file = file_at(&store, 0, "link");
+        let link = store
+            .timeline()
+            .project(0, link_file, store.blobs())
+            .expect("projection")
+            .expect("the symlink is live");
+        assert_eq!(link.kind, ContentKind::Symlink);
+        assert_eq!(link.bytes, b"notes.txt");
+    }
 
     assert_i1(&store);
     let live = snapshot(store.timeline(), store.blobs());
@@ -675,11 +680,12 @@ fn observer_reports_the_worktree() {
     );
     let observer = store.observer();
     let observed = sheaf_core::timeline::WorktreeObserver::observe(&observer, &p("a.txt"))
+        .expect("observe succeeds")
         .expect("the file exists");
     assert_eq!(observed.bytes, b"one\n");
     assert!(!observed.is_symlink);
     assert_eq!(
-        sheaf_core::timeline::WorktreeObserver::observe(&observer, &p("missing")),
+        sheaf_core::timeline::WorktreeObserver::observe(&observer, &p("missing")).unwrap(),
         None
     );
     let _: &Worktree = store.worktree();
@@ -724,11 +730,17 @@ fn open_reports_a_missing_or_unrecognized_store() {
 
     let tmp = tempfile::tempdir().expect("tempdir");
     std::fs::create_dir_all(tmp.path().join(".sheaf")).unwrap();
-    std::fs::write(tmp.path().join(".sheaf/FORMAT"), b"garbage\n").unwrap();
     let err = Store::open(Arc::new(RealFs::new()), tmp.path()).expect_err("unrecognized");
     assert!(matches!(
         err,
         StoreError::Format(sheaf_store::format::FormatError::Unrecognized { .. })
+    ));
+
+    std::fs::write(tmp.path().join(".sheaf/FORMAT"), b"garbage\n").unwrap();
+    let err = Store::open(Arc::new(RealFs::new()), tmp.path()).expect_err("invalid format");
+    assert!(matches!(
+        err,
+        StoreError::Format(sheaf_store::format::FormatError::InvalidFormat { .. })
     ));
 }
 
@@ -782,8 +794,9 @@ fn reconciliation_handles_deleted_directories_and_symlinks() {
     assert_eq!(link.0, ContentKind::Symlink);
     assert_eq!(link.1, b"target");
     let observer = store.observer();
-    let observed =
-        sheaf_core::timeline::WorktreeObserver::observe(&observer, &p("link.txt")).expect("live");
+    let observed = sheaf_core::timeline::WorktreeObserver::observe(&observer, &p("link.txt"))
+        .expect("observe succeeds")
+        .expect("live");
     assert!(observed.is_symlink);
     assert_eq!(observed.bytes, b"target");
     assert_i1(&store);

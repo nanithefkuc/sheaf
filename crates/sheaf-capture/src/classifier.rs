@@ -230,8 +230,8 @@ impl RuleState {
             };
             self.dir_gitignores.insert(dir, gi);
         }
-        self.repo_exclude = build_matcher(root, &root.join(".git/info/exclude"));
-        self.sheaf_ignore = build_matcher(root, &root.join(".sheaf/ignore"));
+        self.repo_exclude = build_matcher(root, &root.join(".git").join("info").join("exclude"));
+        self.sheaf_ignore = build_matcher(root, &root.join(".sheaf").join("ignore"));
         match self.global_path.clone() {
             Some(p) => self.global = build_matcher(root, &p),
             None => self.global = Gitignore::empty(),
@@ -284,14 +284,14 @@ impl Classifier {
         let mut state = RuleState {
             global: Gitignore::empty(),
             global_path: None,
-            repo_exclude: build_matcher(&root, &root.join(".git/info/exclude")),
-            sheaf_ignore: build_matcher(&root, &root.join(".sheaf/ignore")),
+            repo_exclude: build_matcher(&root, &root.join(".git").join("info").join("exclude")),
+            sheaf_ignore: build_matcher(&root, &root.join(".sheaf").join("ignore")),
             dir_gitignores: HashMap::new(),
             rule_files: Vec::new(),
             known_dirs: Vec::new(),
         };
-        state.register_rule_file(root.join(".git/info/exclude"));
-        state.register_rule_file(root.join(".sheaf/ignore"));
+        state.register_rule_file(root.join(".git").join("info").join("exclude"));
+        state.register_rule_file(root.join(".sheaf").join("ignore"));
         Self {
             root,
             options: options.clone(),
@@ -548,8 +548,8 @@ impl Classifier {
 
     fn root_rule_candidates(&self) -> Vec<PathBuf> {
         let mut candidates = vec![
-            self.root.join(".git/info/exclude"),
-            self.root.join(".sheaf/ignore"),
+            self.root.join(".git").join("info").join("exclude"),
+            self.root.join(".sheaf").join("ignore"),
             self.root.join(".gitignore"),
         ];
         let st = self.state.borrow();

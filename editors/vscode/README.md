@@ -1,6 +1,6 @@
 # Sheaf for VS Code / Code OSS
 
-VS Code integration for **Sheaf v2**. Talks directly to `sheafd` over `.sheaf/run/control-v2.sock` using the v2 NDJSON control protocol — zero runtime dependencies, no CLI subprocess spawning on read/mutation hot paths.
+VS Code integration for **Sheaf v2**. Talks directly to `sheafd` over `.sheaf/run/control-v2.sock` (Unix) or `.sheaf/run/control-v2.endpoint` (Windows local named pipe) using the v2 NDJSON control protocol — zero runtime dependencies, no CLI subprocess spawning on read/mutation hot paths.
 
 ## Features
 
@@ -41,3 +41,6 @@ ln -s /path/to/sheaf/editors/vscode ~/.vscode-oss/extensions/sheaf.sheaf-vscode-
 ```
 
 If `sheaf` (v2) is not yet on your `PATH`, set `"sheaf.binaryPath"` in your user or workspace `.vscode/settings.json`.
+
+Optional Windows Tier F (`sheaf up`) dynamically uses [WinFsp](https://github.com/winfsp/winfsp):
+`WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos`.
