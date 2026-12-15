@@ -441,8 +441,11 @@ mod tests {
         let handle = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept");
             let _frame = read_frame(&mut stream).expect("read request frame");
-            stream.write_all(&response_frame).expect("write scripted response");
-            stream.write_all(b"\n").expect("terminate scripted frame");
+            let mut wire = response_frame;
+            if !wire.ends_with(b"\n") {
+                wire.push(b'\n');
+            }
+            stream.write_all(&wire).expect("write scripted response");
         });
         let result = call(&root, &Request::new(1, "status", serde_json::json!({})));
         handle.join().expect("scripted peer thread");

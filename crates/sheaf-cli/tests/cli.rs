@@ -1565,6 +1565,8 @@ fn report_issue_blocks_draft_dir_inside_unenrolled_git_repo_and_agent_summary_wo
     std::fs::write(repo.path().join("f.txt"), "hi\n").unwrap();
     assert!(run_sheaf(&["-C", repo.path().to_str().unwrap(), "init"]).status.success());
     let _daemon = spawn_daemon(repo.path());
+    let root_arg = format!("--root={}", repo.path().display());
+    wait_for_daemon(&root_arg, Instant::now() + Duration::from_secs(15));
     let summary = Command::new(sheaf_bin())
         .env("SHEAF_SESSION", "agent/test-sess")
         .args([
