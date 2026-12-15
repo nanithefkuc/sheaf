@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use sheaf_core::blob::{BlobSource, hash_bytes, hash_hex};
 use sheaf_core::content::Resolved;
 use sheaf_core::dirop::{EntryKind, RelPath};
-use sheaf_core::ids::{FileId, Lsn, OpGroupId, SheetId, ViewId};
+use sheaf_core::ids::{ActorId, FileId, Lsn, OpGroupId, SheetId, ViewId};
 use sheaf_core::mask::Mask;
 use sheaf_core::sheet::ContentKind;
 use sheaf_core::timeline::{Planned, Timeline, ViewApplyFileSpec};
@@ -3128,6 +3128,48 @@ fn parse_plan_token(tok: &str) -> Option<(&str, &str, &str)> {
     Some((src, dst, sel))
 }
 
+fn spec_for_whole_entry(
+    e: &ViewDiffFileEntry,
+    actor_id: ActorId,
+    source_sheet_set: &mut BTreeSet<SheetId>,
+) -> Result<Option<ViewApplyFileSpec>, RpcError> {
+    if e.hunk_splittable && e.unapplied_hunks.len() < e.all_hunks.len() {
+        source_sheet_set.extend(e.view_only_sheets.iter().copied());
+        let mode_change = match (
+            e.before.as_ref().and_then(|r| r.mode),
+            e.after.as_ref().and_then(|r| r.mode),
+        ) {
+            (b, Some(a)) if b != Some(a) => Some(a),
+            _ => None,
+        };
+        if !e.unapplied_hunks.is_empty() {
+            let rem_indices: Vec<usize> = e.unapplied_hunks.iter().map(|h| h.index).collect();
+            let base_text = e.base_text.as_deref().unwrap_or("");
+            let synthesized = views::apply_selected_hunks(base_text, &e.all_hunks, &rem_indices)
+                .map_err(|err| rpc_invalid(format!("hunk synthesis failed: {err}"), None))?;
+            Ok(Some(ViewApplyFileSpec::SynthesizedTextSheet {
+                base_mask: e.base_mask.clone(),
+                text: synthesized,
+                actor: actor_id,
+                include_dirops: true,
+                mode: mode_change,
+            }))
+        } else if !e.view_only_dirops.is_empty() || mode_change.is_some() {
+            Ok(Some(ViewApplyFileSpec::SynthesizedTextSheet {
+                base_mask: e.base_mask.clone(),
+                text: e.base_text.clone().unwrap_or_default(),
+                actor: actor_id,
+                include_dirops: !e.view_only_dirops.is_empty(),
+                mode: mode_change,
+            }))
+        } else {
+            Ok(None)
+        }
+    } else {
+        Ok(Some(ViewApplyFileSpec::WholePath))
+    }
+}
+
 /// Validates selective selectors (or whole-View fallback), checks source/destination
 /// `plan_token` drift BEFORE mutations, plans the transaction, and builds preview data.
 pub fn prepare_view_apply(
@@ -3222,23 +3264,49 @@ pub fn prepare_view_apply(
         unlinks,
         affected_paths_by_file,
     ) = if !is_selective {
-            let planned = tl
-                .plan_apply(meta.id, 0, &[], &ctx)
-                .map_err(|err| plan_error_to_rpc_with_timeline(err, tl))?;
-            let selected_ids: BTreeSet<FileId> = entries.iter().map(|e| e.file_id).collect();
+            let has_partially_integrated_hunks = entries
+                .iter()
+                .any(|e| e.hunk_splittable && e.unapplied_hunks.len() < e.all_hunks.len());
+            let mut whole_ids = BTreeSet::new();
+            let mut unlink_vec = Vec::new();
+            let mut source_sheet_set = BTreeSet::new();
+            let mut selected_ids = BTreeSet::new();
             let mut affected_paths: BTreeMap<FileId, (Option<RelPath>, Option<RelPath>)> =
                 BTreeMap::new();
             for e in &entries {
+                selected_ids.insert(e.file_id);
                 affected_paths.insert(e.file_id, (e.main_path.clone(), e.view_path.clone()));
+                if e.change_kind == "deleted" {
+                    unlink_vec.push(e.file_id);
+                } else {
+                    whole_ids.insert(e.file_id);
+                }
             }
+            let planned = if has_partially_integrated_hunks {
+                let mut specs = BTreeMap::new();
+                for e in &entries {
+                    if e.change_kind != "deleted" {
+                        if let Some(spec) =
+                            spec_for_whole_entry(e, actor_id, &mut source_sheet_set)?
+                        {
+                            specs.insert(e.file_id, spec);
+                        }
+                    }
+                }
+                tl.plan_apply_selective(meta.id, 0, &specs, &unlink_vec, &ctx)
+                    .map_err(|err| plan_error_to_rpc_with_timeline(err, tl))?
+            } else {
+                tl.plan_apply(meta.id, 0, &[], &ctx)
+                    .map_err(|err| plan_error_to_rpc_with_timeline(err, tl))?
+            };
             (
                 planned,
-                selected_ids.clone(),
                 selected_ids,
+                whole_ids,
                 BTreeMap::<FileId, BTreeSet<SheetId>>::new(),
                 BTreeMap::<FileId, Vec<String>>::new(),
-                Vec::<SheetId>::new(),
-                Vec::<FileId>::new(),
+                source_sheet_set.into_iter().collect::<Vec<SheetId>>(),
+                unlink_vec,
                 affected_paths,
             )
         } else {
@@ -3488,9 +3556,18 @@ pub fn prepare_view_apply(
                 }
             }
 
+            let mut source_sheet_set: BTreeSet<SheetId> = BTreeSet::new();
             let mut specs: BTreeMap<FileId, ViewApplyFileSpec> = BTreeMap::new();
             for &fid in &whole_files {
-                specs.insert(fid, ViewApplyFileSpec::WholePath);
+                if let Some(e) = by_file.get(&fid) {
+                    if let Some(spec) =
+                        spec_for_whole_entry(e, actor_id, &mut source_sheet_set)?
+                    {
+                        specs.insert(fid, spec);
+                    }
+                } else {
+                    specs.insert(fid, ViewApplyFileSpec::WholePath);
+                }
             }
             for (fid, sids) in &sheet_selections {
                 let main_absent = affected_paths
@@ -3505,7 +3582,6 @@ pub fn prepare_view_apply(
                     },
                 );
             }
-            let mut source_sheet_set: BTreeSet<SheetId> = BTreeSet::new();
             for (fid, indices) in &hunk_index_selections {
                 let e = by_file.get(fid).ok_or_else(|| {
                     rpc_invalid(format!("file {fid} not diverged in view"), None)
@@ -3521,7 +3597,8 @@ pub fn prepare_view_apply(
                         base_mask: e.base_mask.clone(),
                         text: synthesized,
                         actor: actor_id,
-                        include_create_link: e.main_path.is_none(),
+                        include_dirops: e.main_path.is_none(),
+                        mode: None,
                     },
                 );
             }

@@ -3192,7 +3192,8 @@ impl Timeline {
                     base_mask,
                     text,
                     actor,
-                    include_create_link,
+                    include_dirops,
+                    mode,
                 } => {
                     let Some(sp) = src_path else {
                         return Err(TimelineError::InvalidApplySelection(format!(
@@ -3230,6 +3231,7 @@ impl Timeline {
                     let prev_pair = base_resolved
                         .as_ref()
                         .map(|r| (r.kind, r.bytes.as_slice()));
+                    let mut sheet_parents = base_mask.clone();
                     if let Some(payload) = crate::diff::payload_for_capture(
                         prev_pair,
                         ContentKind::Text,
@@ -3241,7 +3243,7 @@ impl Timeline {
                         let sheet = Sheet {
                             id: sid,
                             file_id: file,
-                            parents: base_mask.clone(),
+                            parents: sheet_parents.clone(),
                             actor: *actor,
                             op_group: None,
                             flags: SheetFlags::NONE,
@@ -3252,24 +3254,52 @@ impl Timeline {
                         let entry = draft.touch(file, &dst_mask);
                         entry.new.insert(sid);
                         entry.new_sheets.push(sheet);
+                        sheet_parents.insert(sid);
                     }
-                    if dst_path.is_none() {
-                        if *include_create_link {
-                            self.apply_path_catchup(
-                                file,
-                                &sp,
-                                src_state,
-                                None,
-                                dst_state,
-                                &mut draft,
-                                &mut next_id,
-                            )?;
+                    if let Some(target_mode) = *mode {
+                        let dst_resolved = if dst_mask.is_empty() {
+                            None
                         } else {
-                            return Err(TimelineError::InvalidApplySelection(format!(
-                                "cannot synthesize text sheet for unlinked file {file} without create link"
-                            ))
-                            .into());
+                            self.resolve_mask(file, &dst_mask, ctx.blobs).ok()
+                        };
+                        let dst_mode = dst_resolved
+                            .as_ref()
+                            .and_then(|r| r.mode)
+                            .unwrap_or(DEFAULT_FILE_MODE);
+                        if dst_mode != target_mode {
+                            let sid = next_id;
+                            next_id += 1;
+                            let sheet = Sheet {
+                                id: sid,
+                                file_id: file,
+                                parents: sheet_parents,
+                                actor: *actor,
+                                op_group: None,
+                                flags: SheetFlags::NONE,
+                                stale_base: None,
+                                timestamp_ns: ctx.timestamp_ns,
+                                payload: SheetPayload::Meta { mode: target_mode },
+                            };
+                            let entry = draft.touch(file, &dst_mask);
+                            entry.new.insert(sid);
+                            entry.new_sheets.push(sheet);
                         }
+                    }
+                    if *include_dirops {
+                        self.apply_path_catchup(
+                            file,
+                            &sp,
+                            src_state,
+                            dst_path.as_ref(),
+                            dst_state,
+                            &mut draft,
+                            &mut next_id,
+                        )?;
+                    } else if dst_path.is_none() {
+                        return Err(TimelineError::InvalidApplySelection(format!(
+                            "cannot synthesize text sheet for unlinked file {file} without create link"
+                        ))
+                        .into());
                     }
                 }
             }
@@ -3820,7 +3850,8 @@ pub enum ViewApplyFileSpec {
         base_mask: Mask,
         text: String,
         actor: ActorId,
-        include_create_link: bool,
+        include_dirops: bool,
+        mode: Option<u32>,
     },
 }
 

@@ -538,7 +538,12 @@ pub fn scan_privacy_and_secrets(
         if text.is_empty() {
             continue;
         }
-        if secret_res.iter().any(|re| re.is_match(text)) || contains_high_entropy_token(text) {
+        if secret_res.iter().any(|re| re.is_match(text))
+            || contains_high_entropy_token(text)
+            || url_re
+                .find_iter(text)
+                .any(|m| url_contains_sensitive_material(m.as_str()))
+        {
             push(
                 field,
                 "secret_token",
@@ -598,13 +603,135 @@ pub fn scan_privacy_and_secrets(
     findings
 }
 
+fn url_contains_sensitive_material(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .or_else(|| {
+            let lower = url.get(..8).map(|s| s.to_ascii_lowercase());
+            if lower.as_deref() == Some("https://") {
+                Some(&url[8..])
+            } else if url
+                .get(..7)
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref()
+                == Some("http://")
+            {
+                Some(&url[7..])
+            } else {
+                None
+            }
+        });
+    let Some(rest) = rest else {
+        return false;
+    };
+
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    if authority.contains('@') {
+        return true;
+    }
+
+    let after_auth = &rest[auth_end..];
+    let qf_start = after_auth.find(['?', '#']).unwrap_or(after_auth.len());
+    let path_part = &after_auth[..qf_start];
+    let query_and_frag = &after_auth[qf_start..];
+
+    let segments: Vec<&str> = path_part.split('/').filter(|s| !s.is_empty()).collect();
+    for win in segments.windows(2) {
+        let label = win[0].to_ascii_lowercase();
+        let val = win[1].trim_end_matches(|c: char| ",.;:()[]{}\"'`".contains(c));
+        if matches!(
+            label.as_str(),
+            "token" | "tokens" | "secret" | "secrets" | "hooks" | "webhook"
+        ) && val.len() >= 8
+        {
+            return true;
+        }
+    }
+
+    for param in query_and_frag.split(['?', '&', ';', '#']) {
+        if param.is_empty() {
+            continue;
+        }
+        let (key_opt, val_raw) = match param.split_once('=') {
+            Some((k, v)) => (Some(k), v),
+            None => (None, param),
+        };
+        let val = val_raw.trim_end_matches(|c: char| ",.;:()[]{}\"'`".contains(c));
+        if let Some(raw_k) = key_opt {
+            let k = raw_k.trim().to_ascii_lowercase();
+            let sensitive_key = matches!(
+                k.as_str(),
+                "token"
+                    | "secret"
+                    | "sig"
+                    | "signature"
+                    | "key"
+                    | "apikey"
+                    | "api-key"
+                    | "api_key"
+                    | "auth"
+                    | "jwt"
+                    | "session"
+                    | "session_id"
+                    | "session-id"
+                    | "sid"
+                    | "password"
+                    | "passwd"
+                    | "credential"
+                    | "cred"
+                    | "oauth"
+                    | "bearer"
+                    | "sas"
+                    | "nonce"
+                    | "code"
+                    | "x-amz-signature"
+                    | "x-amz-security-token"
+                    | "x-amz-credential"
+                    | "x-goog-signature"
+                    | "access_token"
+                    | "auth_token"
+                    | "refresh_token"
+                    | "client_secret"
+                    | "secret_key"
+                    | "private_key"
+            ) || k.ends_with("_token")
+                || k.ends_with("-token")
+                || k.ends_with("_secret")
+                || k.ends_with("-secret")
+                || k.ends_with("_key")
+                || k.ends_with("-key")
+                || k.ends_with("_sig")
+                || k.ends_with("-sig");
+            if sensitive_key && val.len() >= 3 {
+                return true;
+            }
+        }
+        if val.len() >= 16 {
+            let has_alpha = val.chars().any(|c| c.is_ascii_alphabetic());
+            let has_digit = val.chars().any(|c| c.is_ascii_digit());
+            if has_alpha && has_digit && shannon_entropy(val.as_bytes()) >= 3.6 {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
 fn contains_high_entropy_token(text: &str) -> bool {
-    for tok in text.split(|c: char| c.is_whitespace() || c == '=' || c == ':') {
+    for tok in text.split(|c: char| {
+        c.is_whitespace() || matches!(c, '=' | ':' | '?' | '&' | '#' | ';')
+    }) {
         let cleaned = tok.trim_matches(|c: char| ",.;:()[]{}\"'`".contains(c));
         if cleaned.len() < 24 {
             continue;
         }
-        if cleaned.starts_with("sheaf-fp-") || cleaned.starts_with("sheaf-issue-") {
+        if cleaned.starts_with("sheaf-fp-")
+            || cleaned.starts_with("sheaf-issue-")
+            || cleaned.starts_with("vplan-")
+        {
             continue;
         }
         if cleaned.contains('/') || cleaned.contains('\\') {
@@ -1574,6 +1701,42 @@ mod tests {
             public_url.is_empty(),
             "public docs URL should not trigger path leak: {public_url:?}"
         );
+    }
+
+    #[test]
+    fn privacy_gate_blocks_token_bearing_and_userinfo_urls_while_allowing_safe_urls() {
+        let blocked_urls = [
+            "https://example.com/callback?token=test1234",
+            "https://example.com/v1/items?foo=1&api_key=abc12345",
+            "https://bucket.s3.amazonaws.com/obj?X-Amz-Signature=deadbeef1234",
+            "https://example.com/auth#access_token=opaque9999",
+            "https://example.com/dl?sig=9a8b7c6d5e4f",
+            "https://example.com/search?q=a9K2mP7qR4sT8vW1zX3cB5nM",
+            "https://user:s3cret@example.com/repo.git",
+            "https://ghp_tokenval@example.com/repo.git",
+            "https://example.com/api/token/secretval123/status",
+        ];
+        for url in blocked_urls {
+            let findings = scan_privacy_and_secrets(&[("description", url)], None);
+            assert!(
+                findings.iter().any(|f| f.category == "secret_token"),
+                "expected URL {url:?} to be blocked as secret_token, got {findings:?}"
+            );
+        }
+
+        let allowed_urls = [
+            "https://github.com/nanithefkuc/sheaf/issues/26",
+            "https://github.com/nanithefkuc/sheaf/pull/29",
+            "https://example.com/docs?page=2&lang=en",
+            "Plan token vplan-0123456789abcdef-fedcba9876543210-1234567890abcdef failed check.",
+        ];
+        for text in allowed_urls {
+            let findings = scan_privacy_and_secrets(&[("description", text)], None);
+            assert!(
+                findings.is_empty(),
+                "expected clean text {text:?} to pass privacy gate, got {findings:?}"
+            );
+        }
     }
 
     #[test]

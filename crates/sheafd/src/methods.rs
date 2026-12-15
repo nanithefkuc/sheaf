@@ -2623,7 +2623,7 @@ impl Runtime {
             "backend": "watcher",
             "events": self.stats().events_processed - before_events,
             "commits": self.stats().commits - before_commits,
-            "pending_events": self.pending.len(),
+            "pending_events": self.pending.len() + self.watcher_pending_count(),
         }))
     }
 

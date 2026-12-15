@@ -301,6 +301,11 @@ impl WatcherBackend {
         self.watches.len()
     }
 
+    /// Number of unsettled watcher items and in-flight rename pairs.
+    pub fn pending_count(&self) -> usize {
+        self.pending.values().map(Vec::len).sum::<usize>() + self.pending_moves.len()
+    }
+
     /// Whether the initial import has been emitted.
     pub fn is_imported(&self) -> bool {
         self.imported
@@ -316,6 +321,7 @@ impl WatcherBackend {
     pub fn mutation_barrier(&mut self, sink: &mut dyn CaptureSink) -> io::Result<()> {
         self.classifier.refresh_root_rules();
         self.drain_events()?;
+        self.note_rule_changes();
         if !self.imported {
             self.emit_import(sink)?;
             self.imported = true;
@@ -1347,6 +1353,9 @@ impl WatcherBackend {
                     PathClass::Tracked => {
                         if meta.is_dir() {
                             seen_dirs.insert(child.clone());
+                            if !self.watches.contains_key(&child) {
+                                self.install_watch(&child)?;
+                            }
                             if !self.pending.contains_key(&child) {
                                 let mode = meta.st_mode();
                                 let unchanged =
