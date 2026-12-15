@@ -33,11 +33,36 @@ pub fn check_plan_authorization(
     may_undo_actors: &[String],
     enforce: bool,
 ) -> Result<AuthSummary, RpcError> {
+    check_plan_authorization_with_extra_sheets(
+        timeline,
+        planned,
+        &[],
+        caller_actor,
+        may_undo_actors,
+        enforce,
+    )
+}
+
+/// Checks whether `caller_actor` is permitted by `may_undo_actors` to execute
+/// `planned` together with any `extra_sheets` (e.g. original View-only source
+/// Sheets from which hunk edits were synthesized).
+pub fn check_plan_authorization_with_extra_sheets(
+    timeline: &Timeline,
+    planned: &Planned,
+    extra_sheets: &[SheetId],
+    caller_actor: Option<&str>,
+    may_undo_actors: &[String],
+    enforce: bool,
+) -> Result<AuthSummary, RpcError> {
     let actors = timeline.actors();
     let mut involved: BTreeSet<String> = BTreeSet::new();
     let mut sheet_actors: Vec<(SheetId, String)> = Vec::new();
+    let mut seen_sheets: BTreeSet<SheetId> = BTreeSet::new();
 
     let mut inspect_sheet = |sheet_id: SheetId| {
+        if !seen_sheets.insert(sheet_id) {
+            return;
+        }
         if let Some(file) = timeline.sheet_file(sheet_id) {
             if let Some(dag) = timeline.file_dag(file) {
                 if let Some(sheet) = dag.get(sheet_id) {
@@ -64,6 +89,9 @@ pub fn check_plan_authorization(
         for sid in compact.members.iter() {
             inspect_sheet(sid);
         }
+    }
+    for &sid in extra_sheets {
+        inspect_sheet(sid);
     }
 
     let actors_involved: Vec<String> = involved.iter().cloned().collect();

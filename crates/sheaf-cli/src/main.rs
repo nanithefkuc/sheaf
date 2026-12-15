@@ -38,10 +38,56 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             let root = root::resolve_init_root(cli.root.as_deref())?;
             init::run(&root, *archive_legacy, cli.json)
         }
-        Command::Status {} => {
+        Command::Status { compact } => {
             let root = root::resolve_store_root(cli.root.as_deref())?;
-            let result = protocol::call_read_only(&root, "status", json!({}))?;
+            let mut params = serde_json::Map::new();
+            if *compact {
+                params.insert("compact".to_owned(), json!(true));
+            }
+            let result = protocol::call_read_only(&root, "status", Value::Object(params))?;
             report::print_result("status", &result, cli.json)
+        }
+        Command::Discover {
+            workspace,
+            targets,
+            max_depth,
+            max_entries,
+            max_repos,
+            doctor,
+            include_unenrolled,
+        } => {
+            let mut args = serde_json::Map::new();
+            let effective_ws = workspace.clone().or_else(|| cli.root.clone());
+            if let Some(ws) = effective_ws {
+                args.insert("workspace".to_owned(), json!(ws.display().to_string()));
+            }
+            if !targets.is_empty() {
+                args.insert(
+                    "targets".to_owned(),
+                    json!(targets
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()),
+                );
+            }
+            if let Some(d) = max_depth {
+                args.insert("max_depth".to_owned(), json!(d));
+            }
+            if let Some(e) = max_entries {
+                args.insert("max_entries".to_owned(), json!(e));
+            }
+            if let Some(r) = max_repos {
+                args.insert("max_repos".to_owned(), json!(r));
+            }
+            if *doctor {
+                args.insert("run_doctor".to_owned(), json!(true));
+            }
+            if *include_unenrolled {
+                args.insert("include_unenrolled".to_owned(), json!(true));
+            }
+            let res = sheaf_mcp::server::discover_with_readiness(&Value::Object(args), None)
+                .map_err(|msg| CliError::new("discover", msg))?;
+            report::print_result("discover", &res, cli.json)
         }
         Command::Log {
             path,
@@ -368,6 +414,9 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             ViewCommand::Spawn {
                 name,
                 no_git_worktree,
+                policy,
+                purpose,
+                owner_pid,
             } => {
                 let mut params = serde_json::Map::new();
                 params.insert("action".to_owned(), json!("spawn"));
@@ -375,6 +424,20 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 if *no_git_worktree {
                     params.insert("no_git_worktree".to_owned(), json!(true));
                 }
+                if let Some(p) = policy {
+                    params.insert("policy".to_owned(), json!(p));
+                }
+                if let Some(purp) = purpose {
+                    params.insert("purpose".to_owned(), json!(purp));
+                }
+                if let Some(pid) = owner_pid.or_else(|| {
+                    std::env::var("SHEAF_OWNER_PID")
+                        .ok()
+                        .and_then(|s| s.parse::<u32>().ok())
+                }) {
+                    params.insert("owner_pid".to_owned(), json!(pid));
+                }
+                attach_caller_env(&mut params);
                 let result = client(cli.root.as_deref())?.call("view", Value::Object(params))?;
                 report::print_result("view", &result, cli.json)
             }
@@ -408,6 +471,10 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             ViewCommand::Apply {
                 name,
                 paths,
+                sheets,
+                op_groups,
+                hunks,
+                plan_token,
                 dry_run,
                 force,
                 verify,
@@ -417,6 +484,18 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 params.insert("name".to_owned(), json!(name));
                 if !paths.is_empty() {
                     params.insert("paths".to_owned(), json!(paths));
+                }
+                if !sheets.is_empty() {
+                    params.insert("sheets".to_owned(), json!(sheets));
+                }
+                if !op_groups.is_empty() {
+                    params.insert("op_groups".to_owned(), json!(op_groups));
+                }
+                if !hunks.is_empty() {
+                    params.insert("hunks".to_owned(), json!(hunks));
+                }
+                if let Some(tok) = plan_token {
+                    params.insert("plan_token".to_owned(), json!(tok));
                 }
                 if *dry_run {
                     params.insert("dry_run".to_owned(), json!(true));
@@ -429,14 +508,184 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 }
                 attach_caller_env(&mut params);
                 let result = client(cli.root.as_deref())?.call("view", Value::Object(params))?;
-                report::print_result("undo", &result, cli.json)
+                report::print_result("view_apply", &result, cli.json)
             }
-            ViewCommand::Drop { name } => {
-                let result = client(cli.root.as_deref())?
-                    .call("view", json!({ "action": "drop", "name": name }))?;
+            ViewCommand::Drop {
+                name,
+                force,
+                allow_foreign_owner,
+            } => {
+                let mut params = serde_json::Map::new();
+                params.insert("action".to_owned(), json!("drop"));
+                params.insert("name".to_owned(), json!(name));
+                if *force {
+                    params.insert("force".to_owned(), json!(true));
+                }
+                if *allow_foreign_owner {
+                    params.insert("allow_foreign_owner".to_owned(), json!(true));
+                }
+                attach_caller_env(&mut params);
+                let result = client(cli.root.as_deref())?.call("view", Value::Object(params))?;
+                report::print_result("view", &result, cli.json)
+            }
+            ViewCommand::Summary {
+                session,
+                owned_only,
+                stale_after,
+            } => {
+                let mut params = serde_json::Map::new();
+                attach_caller_env(&mut params);
+                if let Some(s) = session {
+                    params.insert("session".to_owned(), json!(s));
+                }
+                if *owned_only {
+                    params.insert("include_all_views".to_owned(), json!(false));
+                }
+                if let Some(st) = stale_after {
+                    params.insert("stale_after_s".to_owned(), json!(st));
+                }
+                let result =
+                    client(cli.root.as_deref())?.call("session_summary", Value::Object(params))?;
+                report::print_result("session_summary", &result, cli.json)
+            }
+            ViewCommand::Worker {
+                name,
+                worker_id,
+                detach,
+                worker_session,
+                worker_actor,
+                worker_pid,
+                role,
+                allow_foreign_owner,
+            } => {
+                let mut params = serde_json::Map::new();
+                params.insert(
+                    "action".to_owned(),
+                    json!(if *detach { "detach_worker" } else { "attach_worker" }),
+                );
+                params.insert("name".to_owned(), json!(name));
+                params.insert("worker_id".to_owned(), json!(worker_id));
+                if let Some(s) = worker_session {
+                    params.insert("worker_session".to_owned(), json!(s));
+                }
+                if let Some(a) = worker_actor {
+                    params.insert("worker_actor".to_owned(), json!(a));
+                }
+                if let Some(p) = worker_pid {
+                    params.insert("worker_pid".to_owned(), json!(p));
+                }
+                if let Some(r) = role {
+                    params.insert("role".to_owned(), json!(r));
+                }
+                if *allow_foreign_owner {
+                    params.insert("allow_foreign_owner".to_owned(), json!(true));
+                }
+                attach_caller_env(&mut params);
+                let result = client(cli.root.as_deref())?.call("view", Value::Object(params))?;
+                report::print_result("view", &result, cli.json)
+            }
+            ViewCommand::Finish {
+                name,
+                dry_run,
+                force,
+                allow_foreign_owner,
+            } => {
+                let mut params = serde_json::Map::new();
+                params.insert("action".to_owned(), json!("finish"));
+                params.insert("name".to_owned(), json!(name));
+                if *dry_run {
+                    params.insert("dry_run".to_owned(), json!(true));
+                }
+                if *force {
+                    params.insert("force".to_owned(), json!(true));
+                }
+                if *allow_foreign_owner {
+                    params.insert("allow_foreign_owner".to_owned(), json!(true));
+                }
+                attach_caller_env(&mut params);
+                let result = client(cli.root.as_deref())?.call("view", Value::Object(params))?;
+                report::print_result("view", &result, cli.json)
+            }
+            ViewCommand::Abandon {
+                name,
+                dry_run,
+                force,
+                allow_foreign_owner,
+                reason,
+            } => {
+                let mut params = serde_json::Map::new();
+                params.insert("action".to_owned(), json!("abandon"));
+                params.insert("name".to_owned(), json!(name));
+                if *dry_run {
+                    params.insert("dry_run".to_owned(), json!(true));
+                }
+                if *force {
+                    params.insert("force".to_owned(), json!(true));
+                }
+                if *allow_foreign_owner {
+                    params.insert("allow_foreign_owner".to_owned(), json!(true));
+                }
+                if let Some(r) = reason {
+                    params.insert("reason".to_owned(), json!(r));
+                }
+                attach_caller_env(&mut params);
+                let result = client(cli.root.as_deref())?.call("view", Value::Object(params))?;
+                report::print_result("view", &result, cli.json)
+            }
+            ViewCommand::Orphans { stale_after } => {
+                let mut params = serde_json::Map::new();
+                params.insert("action".to_owned(), json!("orphans"));
+                if let Some(st) = stale_after {
+                    params.insert("stale_after_s".to_owned(), json!(st));
+                }
+                let result = client(cli.root.as_deref())?.call("view", Value::Object(params))?;
+                report::print_result("view", &result, cli.json)
+            }
+            ViewCommand::Cleanup {
+                dry_run,
+                stale_after,
+                skip_unintegrated,
+                names,
+            } => {
+                let mut params = serde_json::Map::new();
+                params.insert("action".to_owned(), json!("cleanup"));
+                if *dry_run {
+                    params.insert("dry_run".to_owned(), json!(true));
+                }
+                if let Some(st) = stale_after {
+                    params.insert("stale_after_s".to_owned(), json!(st));
+                }
+                if *skip_unintegrated {
+                    params.insert("skip_unintegrated".to_owned(), json!(true));
+                }
+                if !names.is_empty() {
+                    params.insert("names".to_owned(), json!(names));
+                }
+                attach_caller_env(&mut params);
+                let result = client(cli.root.as_deref())?.call("view", Value::Object(params))?;
                 report::print_result("view", &result, cli.json)
             }
         },
+        Command::Usage {
+            views,
+            history,
+            view,
+        } => {
+            let (include_views, include_history) = if *views || *history {
+                (*views, *history)
+            } else {
+                (true, true)
+            };
+            let mut params = serde_json::Map::new();
+            params.insert("include_views".to_owned(), json!(include_views));
+            params.insert("include_history".to_owned(), json!(include_history));
+            if let Some(v) = view {
+                params.insert("view".to_owned(), json!(v));
+            }
+            let root = root::resolve_store_root(cli.root.as_deref())?;
+            let result = protocol::call_read_only(&root, "usage", Value::Object(params))?;
+            report::print_result("usage", &result, cli.json)
+        }
         Command::Verify {
             command,
             timeout,
@@ -512,6 +761,55 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             }
             let result = client(cli.root.as_deref())?.call("purge", Value::Object(params))?;
             report::print_result("purge", &result, cli.json)
+        }
+        Command::ReportIssue {
+            action,
+            title,
+            description,
+            steps,
+            expected,
+            actual,
+            notes,
+            labels,
+            approval_token,
+        } => {
+            let mapped_action = match action.as_str() {
+                "save-draft" => "save_draft",
+                other => other,
+            };
+            let mut args = serde_json::Map::new();
+            args.insert("action".to_owned(), json!(mapped_action));
+            args.insert("title".to_owned(), json!(title));
+            args.insert("description".to_owned(), json!(description));
+            if let Some(s) = steps {
+                args.insert("steps_to_reproduce".to_owned(), json!(s));
+            }
+            if let Some(e) = expected {
+                args.insert("expected".to_owned(), json!(e));
+            }
+            if let Some(a) = actual {
+                args.insert("actual".to_owned(), json!(a));
+            }
+            if let Some(n) = notes {
+                args.insert("additional_notes".to_owned(), json!(n));
+            }
+            if !labels.is_empty() {
+                args.insert("labels".to_owned(), json!(labels));
+            }
+            if let Some(tok) = approval_token {
+                args.insert("approval_token".to_owned(), json!(tok));
+            }
+            let repo_hint = cli
+                .root
+                .clone()
+                .or_else(|| root::resolve_store_root(None).ok())
+                .or_else(find_git_ancestor_from_cwd);
+            let res = sheaf_mcp::issue_report::handle_report_issue(
+                &Value::Object(args),
+                repo_hint.as_deref(),
+            )
+            .map_err(|msg| CliError::new("report_issue", msg))?;
+            report::print_result("report_issue", &res, cli.json)
         }
         Command::Up {
             mount,
@@ -654,6 +952,18 @@ fn validate_target(
         ));
     }
     Ok(())
+}
+
+fn find_git_ancestor_from_cwd() -> Option<std::path::PathBuf> {
+    let mut cur = std::env::current_dir().ok()?;
+    loop {
+        if std::fs::symlink_metadata(cur.join(".git")).is_ok() {
+            return Some(cur);
+        }
+        if !cur.pop() {
+            return None;
+        }
+    }
 }
 
 /// stderr subscriber, initialized once per binary process. RUST_LOG controls

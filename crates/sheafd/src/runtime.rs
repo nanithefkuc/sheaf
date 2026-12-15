@@ -784,6 +784,22 @@ impl Runtime {
             // freed glibc heap pages to the OS.
             if self.last_mem_trim.elapsed() >= MEM_TRIM_INTERVAL {
                 self.last_mem_trim = Instant::now();
+                let (auto_reap, stale_after_s) = {
+                    let vcfg = &self.store.as_ref().expect("store available").config().views;
+                    (vcfg.auto_reap, vcfg.stale_after_s)
+                };
+                if auto_reap && !self.stats.commit_uncertain {
+                    let store = self.store.as_mut().expect("store available");
+                    let _ = crate::view_mgr::cleanup_orphan_views(
+                        store,
+                        &self.dirty_buffers,
+                        "sheaf/auto-reap",
+                        false,
+                        Some(stale_after_s),
+                        None,
+                        false,
+                    );
+                }
                 let evicted = self
                     .store
                     .as_mut()

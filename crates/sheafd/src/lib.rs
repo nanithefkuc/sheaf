@@ -37,6 +37,7 @@ pub mod runtime;
 pub mod server;
 #[cfg(target_os = "linux")]
 pub mod unmount;
+pub mod usage;
 pub mod view_mgr;
 #[cfg(target_os = "linux")]
 pub mod watchdog;

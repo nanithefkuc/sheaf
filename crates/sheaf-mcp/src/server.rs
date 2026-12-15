@@ -25,11 +25,18 @@
 use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
-use sheaf_protocol::{PROTOCOL_VERSION, Request, call, endpoint_display};
+use sheaf_protocol::{PROTOCOL_VERSION, Request, Response, call, endpoint_display};
+use sheaf_store::discover::{
+    DEFAULT_DISCOVER_DEPTH, DEFAULT_DISCOVER_ENTRIES, DEFAULT_DISCOVER_REPOS, DiscoverOptions,
+    RepoKind, discover_repos,
+};
 use sheaf_store::format::{StoreProbe, probe};
+use sheaf_store::fs::RealFs;
+use sheaf_store::store::Store;
 
 /// MCP protocol version this server speaks.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
@@ -117,6 +124,7 @@ struct ToolAnnotations {
     read_only: bool,
     destructive: bool,
     idempotent: bool,
+    open_world: bool,
 }
 
 impl ToolAnnotations {
@@ -124,16 +132,31 @@ impl ToolAnnotations {
         read_only: true,
         destructive: false,
         idempotent: true,
+        open_world: false,
+    };
+    const ISSUE_LOCAL_DRAFT: Self = Self {
+        read_only: false,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+    };
+    const ISSUE_PUBLISH: Self = Self {
+        read_only: false,
+        destructive: false,
+        idempotent: true,
+        open_world: true,
     };
     const WRITE_SAFE: Self = Self {
         read_only: false,
         destructive: false,
         idempotent: false,
+        open_world: false,
     };
     const WRITE_DESTRUCTIVE: Self = Self {
         read_only: false,
         destructive: true,
         idempotent: false,
+        open_world: false,
     };
 
     fn to_json(self) -> Value {
@@ -141,7 +164,7 @@ impl ToolAnnotations {
             "readOnlyHint": self.read_only,
             "destructiveHint": self.destructive,
             "idempotentHint": self.idempotent,
-            "openWorldHint": false,
+            "openWorldHint": self.open_world,
         })
     }
 }
@@ -162,7 +185,12 @@ fn read_only_tools() -> Vec<Tool> {
             name: "sheaf_v2_status",
             method: "status",
             description: "Inspect store and daemon status: active backend (watcher/fuse), last LSN, watched file count, chapters, branches, open conflicts, guarded dirty editor buffers, and pending capture queue.",
-            args: vec![],
+            args: vec![ArgSpec {
+                name: "compact",
+                kind: ArgType::Boolean,
+                required: false,
+                description: "When true, return a compact bounded readiness summary with `doctor_checked: false` and `integrity: \"unchecked\"`.",
+            }],
             enforce_policy: false,
             annotations: ToolAnnotations::READ_ONLY,
         },
@@ -370,6 +398,174 @@ fn read_only_tools() -> Vec<Tool> {
                     kind: ArgType::Integer,
                     required: false,
                     description: "Snapshot index for `get` (0 = newest, 1 = previous, ...).",
+                },
+            ],
+            enforce_policy: false,
+            annotations: ToolAnnotations::READ_ONLY,
+        },
+        Tool {
+            name: "sheaf_v2_session_summary",
+            method: "session_summary",
+            description: "Read-only session summary showing owned Views, unintegrated work, delegated workers, OS holders, pending capture, open conflicts, and verification outcomes without mutating state.",
+            args: vec![
+                ArgSpec {
+                    name: "session",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Optional session key to treat as the owner (defaults to the current MCP session).",
+                },
+                ArgSpec {
+                    name: "include_all_views",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "Include non-owned active Views in addition to owned Views (default true).",
+                },
+                ArgSpec {
+                    name: "stale_after_s",
+                    kind: ArgType::Integer,
+                    required: false,
+                    description: "Optional inactivity threshold in seconds to flag expired Views.",
+                },
+            ],
+            enforce_policy: false,
+            annotations: ToolAnnotations::READ_ONLY,
+        },
+        Tool {
+            name: "sheaf_v2_usage",
+            method: "usage",
+            description: "Read-only disk usage breakdown by active/untracked/dropped View (including out-of-store [views].root) and store history categories without double-counting shared/reflinked data or main worktree files.",
+            args: vec![
+                ArgSpec {
+                    name: "include_views",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "Include active, untracked, and dropped historical Views (default true).",
+                },
+                ArgSpec {
+                    name: "include_history",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "Include .sheaf/ history and staging categories (default true).",
+                },
+                ArgSpec {
+                    name: "view",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Restrict report to one View by name.",
+                },
+            ],
+            enforce_policy: false,
+            annotations: ToolAnnotations::READ_ONLY,
+        },
+        Tool {
+            name: "sheaf_v2_discover",
+            method: "discover",
+            description: "Read-only bounded discovery of enrolled Sheaf v2, legacy v1, and unenrolled Git repositories in a workspace (excluding managed Views), with compact per-repo readiness probing. Works from an unenrolled workspace root in `--dynamic` mode.",
+            args: vec![
+                ArgSpec {
+                    name: "workspace",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Workspace root directory to scan (defaults to current working directory, or pinned root).",
+                },
+                ArgSpec {
+                    name: "targets",
+                    kind: ArgType::StringArray,
+                    required: false,
+                    description: "Optional explicit candidate directories (including managed View paths to resolve to their owning store).",
+                },
+                ArgSpec {
+                    name: "max_depth",
+                    kind: ArgType::Integer,
+                    required: false,
+                    description: "Maximum directory traversal depth (default 4, max 16).",
+                },
+                ArgSpec {
+                    name: "max_entries",
+                    kind: ArgType::Integer,
+                    required: false,
+                    description: "Maximum directories scanned (default 2000, max 20000).",
+                },
+                ArgSpec {
+                    name: "max_repos",
+                    kind: ArgType::Integer,
+                    required: false,
+                    description: "Maximum repositories returned (default 64, max 512).",
+                },
+                ArgSpec {
+                    name: "run_doctor",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "When true, also verify read-only store integrity on discovered v2 repos (sets `doctor_checked: true`).",
+                },
+                ArgSpec {
+                    name: "include_unenrolled",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "Include plain non-Git unenrolled directories in results (Git repos without Sheaf are always included).",
+                },
+            ],
+            enforce_policy: false,
+            annotations: ToolAnnotations::READ_ONLY,
+        },
+        Tool {
+            name: "sheaf_v2_report_issue",
+            method: "report_issue",
+            description: "Prepare or submit a privacy-safe Sheaf bug report (works offline, outside any store, or with an unhealthy daemon). Always runs an offline privacy/secret gate first; defaults to `action: \"preview\"` returning allowlisted environment facts, sanitized markdown, fingerprint, and `approval_token`. Submitting requires `SHEAF_ISSUE_TRACKER_ALLOW_PUBLISH=1` and matching `approval_token`.",
+            args: vec![
+                ArgSpec {
+                    name: "action",
+                    kind: ArgType::Enum(&["preview", "save_draft", "submit"]),
+                    required: false,
+                    description: "Workflow action (`preview` default, `save_draft` to private local state dir, `submit` gated by SHEAF_ISSUE_TRACKER_ALLOW_PUBLISH=1).",
+                },
+                ArgSpec {
+                    name: "title",
+                    kind: ArgType::String,
+                    required: true,
+                    description: "Short descriptive title of the Sheaf bug (free of paths, usernames, hostnames, or secrets).",
+                },
+                ArgSpec {
+                    name: "description",
+                    kind: ArgType::String,
+                    required: true,
+                    description: "Sanitized summary of the Sheaf defect.",
+                },
+                ArgSpec {
+                    name: "steps_to_reproduce",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Sanitized reproduction steps.",
+                },
+                ArgSpec {
+                    name: "expected",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Expected Sheaf behavior.",
+                },
+                ArgSpec {
+                    name: "actual",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Observed Sheaf behavior (no raw diffs, secrets, or local paths).",
+                },
+                ArgSpec {
+                    name: "additional_notes",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Optional additional sanitized context.",
+                },
+                ArgSpec {
+                    name: "labels",
+                    kind: ArgType::StringArray,
+                    required: false,
+                    description: "Optional issue labels.",
+                },
+                ArgSpec {
+                    name: "approval_token",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Required for `submit`: exact `approval_token` produced by `action: \"preview\"`.",
                 },
             ],
             enforce_policy: false,
@@ -668,7 +864,21 @@ fn write_tools() -> Vec<Tool> {
             args: vec![
                 ArgSpec {
                     name: "action",
-                    kind: ArgType::Enum(&["list", "spawn", "diff", "exec", "apply", "drop"]),
+                    kind: ArgType::Enum(&[
+                        "list",
+                        "spawn",
+                        "diff",
+                        "exec",
+                        "apply",
+                        "drop",
+                        "session_summary",
+                        "attach_worker",
+                        "detach_worker",
+                        "finish",
+                        "abandon",
+                        "orphans",
+                        "cleanup",
+                    ]),
                     required: true,
                     description: "View lifecycle action.",
                 },
@@ -676,13 +886,61 @@ fn write_tools() -> Vec<Tool> {
                     name: "name",
                     kind: ArgType::String,
                     required: false,
-                    description: "View name (required for spawn, diff, exec, apply, drop).",
+                    description: "View name (required for spawn, diff, exec, apply, drop, attach_worker, detach_worker, finish, abandon).",
                 },
                 ArgSpec {
                     name: "no_git_worktree",
                     kind: ArgType::Boolean,
                     required: false,
-                    description: "For `spawn`: skip stub gitfile setup.",
+                    description: "For `spawn`: when true (default in MCP), creates an isolated directory with a stub `.git` boundary instead of registering a linked Git worktree. Pass false only when tools inside the View need a real Git checkout.",
+                },
+                ArgSpec {
+                    name: "policy",
+                    kind: ArgType::Enum(&["temporary", "persistent"]),
+                    required: false,
+                    description: "For `spawn`: View retention policy (defaults to \"temporary\" in MCP; \"persistent\" protects from orphan cleanup).",
+                },
+                ArgSpec {
+                    name: "purpose",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "For `spawn`: short description of the View's purpose.",
+                },
+                ArgSpec {
+                    name: "owner_pid",
+                    kind: ArgType::Integer,
+                    required: false,
+                    description: "For `spawn`: optional owning process PID for crash/orphan detection (defaults to the MCP server PID).",
+                },
+                ArgSpec {
+                    name: "worker_id",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "For `attach_worker` / `detach_worker`: stable delegated worker identifier.",
+                },
+                ArgSpec {
+                    name: "worker_session",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "For `attach_worker`: delegated worker session key (distinct from owner).",
+                },
+                ArgSpec {
+                    name: "worker_actor",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "For `attach_worker`: delegated worker actor identity.",
+                },
+                ArgSpec {
+                    name: "worker_pid",
+                    kind: ArgType::Integer,
+                    required: false,
+                    description: "For `attach_worker`: optional delegated worker OS PID for liveness tracking.",
+                },
+                ArgSpec {
+                    name: "role",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "For `attach_worker`: worker role description.",
                 },
                 ArgSpec {
                     name: "path",
@@ -695,6 +953,30 @@ fn write_tools() -> Vec<Tool> {
                     kind: ArgType::StringArray,
                     required: false,
                     description: "For `apply`: specific repo-relative paths to apply (defaults to all diverged paths).",
+                },
+                ArgSpec {
+                    name: "sheets",
+                    kind: ArgType::IntegerArray,
+                    required: false,
+                    description: "For `apply`: cherry-pick explicit View-only Sheet IDs (refuses missing parent dependencies cleanly; combines with `op_groups`).",
+                },
+                ArgSpec {
+                    name: "op_groups",
+                    kind: ArgType::IntegerArray,
+                    required: false,
+                    description: "For `apply`: cherry-pick confirmed multi-file OpGroup IDs from `view diff`.",
+                },
+                ArgSpec {
+                    name: "hunks",
+                    kind: ArgType::StringArray,
+                    required: false,
+                    description: "For `apply`: cherry-pick specific diff hunk IDs (from `view diff` `hunks[].id`) while preserving concurrent edits on `main`.",
+                },
+                ArgSpec {
+                    name: "plan_token",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "For `apply`: `plan_token` returned by `dry_run: true` preview (required for `sheets`, `op_groups`, or `hunks` on non-dry-run apply; rejects source or destination drift).",
                 },
                 ArgSpec {
                     name: "command",
@@ -712,19 +994,61 @@ fn write_tools() -> Vec<Tool> {
                     name: "dry_run",
                     kind: ArgType::Boolean,
                     required: false,
-                    description: "For `apply`: preview apply plan and verify hook without modifying main.",
+                    description: "For `apply`, `finish`, `abandon`, `cleanup`: preview without modifying main or dropping the View.",
                 },
                 ArgSpec {
                     name: "force",
                     kind: ArgType::Boolean,
                     required: false,
-                    description: "For `apply`: override cascade hazards (never bypasses actor authorization).",
+                    description: "For `apply`, `finish`, `abandon`: override dirty-buffer/cascade hazards (never bypasses actor or owner authorization).",
                 },
                 ArgSpec {
                     name: "verify",
                     kind: ArgType::Boolean,
                     required: false,
-                    description: "For `apply`: override whether to run the `[verify]` hook inside the View before applying.",
+                    description: "For `apply`: override whether to run the `[verify]` hook before applying.",
+                },
+                ArgSpec {
+                    name: "allow_foreign_owner",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "For `finish` / `abandon`: explicitly allow finalizing a View owned by another session.",
+                },
+                ArgSpec {
+                    name: "reason",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "For `abandon`: optional reason recorded on the View metadata.",
+                },
+                ArgSpec {
+                    name: "stale_after_s",
+                    kind: ArgType::Integer,
+                    required: false,
+                    description: "For `orphans` / `cleanup` / `session_summary`: inactivity threshold in seconds.",
+                },
+                ArgSpec {
+                    name: "names",
+                    kind: ArgType::StringArray,
+                    required: false,
+                    description: "For `cleanup`: restrict orphan cleanup to these View names.",
+                },
+                ArgSpec {
+                    name: "skip_unintegrated",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "For `cleanup`: skip Views that still have unintegrated changes instead of capturing and abandoning them.",
+                },
+                ArgSpec {
+                    name: "include_all_views",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "For `session_summary`: include non-owned Views (default true).",
+                },
+                ArgSpec {
+                    name: "session",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "For `session_summary`: optional session key filter.",
                 },
             ],
             enforce_policy: true,
@@ -855,14 +1179,29 @@ fn tool_definitions(config: &ServerConfig) -> Vec<Tool> {
     if config.allow_write {
         tools.extend(write_tools());
     }
+    let publish_enabled =
+        std::env::var(crate::issue_report::ALLOW_PUBLISH_ENV).as_deref() == Ok("1");
+    for tool in &mut tools {
+        if tool.name == "sheaf_v2_report_issue" {
+            tool.annotations = if publish_enabled {
+                ToolAnnotations::ISSUE_PUBLISH
+            } else if config.allow_write {
+                ToolAnnotations::ISSUE_LOCAL_DRAFT
+            } else {
+                ToolAnnotations::READ_ONLY
+            };
+        }
+    }
     if config.dynamic_root {
         for tool in &mut tools {
-            tool.args.push(ArgSpec {
-                name: "root",
-                kind: ArgType::String,
-                required: false,
-                description: "Path to or inside a Sheaf v2 repository (defaults to the server's current working directory).",
-            });
+            if !tool.args.iter().any(|a| a.name == "root") {
+                tool.args.push(ArgSpec {
+                    name: "root",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Path to or inside a Sheaf v2 repository (defaults to the server's current working directory; use `sheaf_v2_discover` first in multi-repo workspaces).",
+                });
+            }
         }
     }
     tools
@@ -956,13 +1295,13 @@ pub fn find_v2_root(start: &Path) -> Result<PathBuf, String> {
             Ok(StoreProbe::Absent) => {
                 let Some(parent) = cur.parent() else {
                     return Err(format!(
-                        "no Sheaf v2 store found at or above {}; run `sheaf init` first",
+                        "no Sheaf v2 store found at or above {}; run `sheaf_v2_discover` to locate enrolled repositories or run `sheaf init` first",
                         start.display()
                     ));
                 };
                 if parent == cur {
                     return Err(format!(
-                        "no Sheaf v2 store found at or above {}; run `sheaf init` first",
+                        "no Sheaf v2 store found at or above {}; run `sheaf_v2_discover` to locate enrolled repositories or run `sheaf init` first",
                         start.display()
                     ));
                 }
@@ -1323,6 +1662,41 @@ fn tools_call(
         Err(message) => return send_error(stdout, id, -32602, &message, None),
     };
 
+    if tool.name == "sheaf_v2_discover" {
+        return match handle_discover(&validated, pinned_root) {
+            Ok(val) => send_tool_result(stdout, id, &val),
+            Err(msg) => send_tool_error(stdout, id, &msg),
+        };
+    }
+    if tool.name == "sheaf_v2_report_issue" {
+        let publish_enabled =
+            std::env::var(crate::issue_report::ALLOW_PUBLISH_ENV).as_deref() == Ok("1");
+        if validated.get("action").and_then(Value::as_str) == Some("save_draft")
+            && !config.allow_write
+            && !publish_enabled
+        {
+            return send_tool_error(
+                stdout,
+                id,
+                "action=\"save_draft\" creates local files and is disabled in strictly read-only MCP mode unless SHEAF_MCP_ALLOW_WRITE=1 or SHEAF_ISSUE_TRACKER_ALLOW_PUBLISH=1 is set; use action=\"preview\" instead",
+            );
+        }
+        let hint = if let Some(root) = pinned_root {
+            Some(root.to_path_buf())
+        } else {
+            let req = validated
+                .as_object_mut()
+                .and_then(|map| map.remove("root"))
+                .and_then(|val| val.as_str().map(PathBuf::from));
+            let candidate = req.or_else(|| std::env::current_dir().ok());
+            candidate.map(|p| find_v2_root(&p).unwrap_or(p))
+        };
+        return match crate::issue_report::handle_report_issue(&validated, hint.as_deref()) {
+            Ok(val) => send_tool_result(stdout, id, &val),
+            Err(msg) => send_tool_error(stdout, id, &msg),
+        };
+    }
+
     // Resolve the target v2 repository root (pinned or dynamic).
     let resolved_root: PathBuf = if let Some(root) = pinned_root {
         root.to_path_buf()
@@ -1356,8 +1730,39 @@ fn tools_call(
     if tool.enforce_policy {
         if let Some(map) = validated.as_object_mut() {
             map.insert("caller_actor".to_owned(), json!(config.actor));
-            map.insert("session".to_owned(), json!(config.session));
+            let allow_session_override = tool.method == "view"
+                && map.get("action").and_then(Value::as_str) == Some("session_summary")
+                && map.contains_key("session");
+            if !allow_session_override {
+                map.insert("session".to_owned(), json!(config.session));
+            }
             map.insert("enforce_agent_policy".to_owned(), json!(true));
+        }
+    }
+    if tool.method == "session_summary" {
+        if let Some(map) = validated.as_object_mut() {
+            if !map.contains_key("session") {
+                map.insert("session".to_owned(), json!(config.session));
+            }
+        }
+    }
+    if tool.method == "view" {
+        if let Some(map) = validated.as_object_mut() {
+            if map.get("action").and_then(Value::as_str) == Some("spawn") {
+                if !map.contains_key("no_git_worktree") {
+                    map.insert("no_git_worktree".to_owned(), json!(true));
+                }
+                if !map.contains_key("policy") {
+                    map.insert("policy".to_owned(), json!("temporary"));
+                }
+                if !map.contains_key("owner_pid") {
+                    let owner_pid = std::env::var("SHEAF_OWNER_PID")
+                        .ok()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or_else(std::process::id);
+                    map.insert("owner_pid".to_owned(), json!(owner_pid));
+                }
+            }
         }
     }
 
@@ -1560,6 +1965,292 @@ fn connection_diagnosis(root: &Path, err: &io::Error) -> String {
 
 fn send_result(stdout: &mut impl Write, id: &Value, result: &Value) -> io::Result<()> {
     write_message(stdout, &json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+}
+
+fn handle_discover(args: &Value, pinned_root: Option<&Path>) -> Result<Value, String> {
+    discover_with_readiness(args, pinned_root)
+}
+
+/// Read-only bounded repository discovery with per-repo readiness probing (Issue #27).
+/// Enforces pinned-server isolation when `pinned_root` is `Some`.
+pub fn discover_with_readiness(
+    args: &Value,
+    pinned_root: Option<&Path>,
+) -> Result<Value, String> {
+    let run_doctor = args
+        .get("run_doctor")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let include_unenrolled = args
+        .get("include_unenrolled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let max_depth = args
+        .get("max_depth")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(DEFAULT_DISCOVER_DEPTH);
+    let max_entries = args
+        .get("max_entries")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(DEFAULT_DISCOVER_ENTRIES);
+    let max_repos = args
+        .get("max_repos")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(DEFAULT_DISCOVER_REPOS);
+
+    let mut workspace = args
+        .get("workspace")
+        .or_else(|| args.get("root"))
+        .and_then(Value::as_str)
+        .map(PathBuf::from);
+    let mut targets: Vec<PathBuf> = args
+        .get("targets")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let pinned_canon_opt = pinned_root.map(|p| {
+        p.canonicalize()
+            .unwrap_or_else(|_| p.to_path_buf())
+    });
+
+    if let Some(ref pinned_canon) = pinned_canon_opt {
+        if let Some(ref ws) = workspace {
+            let ws_canon = ws.canonicalize().unwrap_or_else(|_| ws.clone());
+            if !ws_canon.starts_with(pinned_canon) {
+                return Err(format!(
+                    "discovery outside pinned repository root {} is refused (--root isolation)",
+                    pinned_canon.display()
+                ));
+            }
+        } else {
+            workspace = Some(pinned_canon.clone());
+        }
+        for t in &targets {
+            let t_canon = t.canonicalize().unwrap_or_else(|_| t.clone());
+            if !t_canon.starts_with(pinned_canon) {
+                return Err(format!(
+                    "target {} is outside pinned repository root {} (--root isolation)",
+                    t.display(),
+                    pinned_canon.display()
+                ));
+            }
+        }
+        if targets.is_empty() && workspace.as_ref() == Some(pinned_canon) {
+            targets.push(pinned_canon.clone());
+        }
+    }
+
+    let report = discover_repos(&DiscoverOptions {
+        workspace,
+        scope_root: pinned_canon_opt.clone(),
+        targets,
+        max_depth,
+        max_entries,
+        max_repos,
+        include_unenrolled,
+    })?;
+
+    let mut repos_json = Vec::with_capacity(report.repos.len());
+    for repo in &report.repos {
+        if let Some(ref pinned_canon) = pinned_canon_opt {
+            let rc = repo
+                .root
+                .canonicalize()
+                .unwrap_or_else(|_| repo.root.clone());
+            if !rc.starts_with(pinned_canon) {
+                continue;
+            }
+        }
+        let mut obj = serde_json::to_value(repo).map_err(|err| err.to_string())?;
+        if repo.kind == RepoKind::V2 {
+            let readiness = probe_v2_repo_readiness(&repo.root, run_doctor);
+            if let (Some(map), Some(rmap)) = (obj.as_object_mut(), readiness.as_object()) {
+                for (k, v) in rmap {
+                    map.insert(k.clone(), v.clone());
+                }
+            }
+        } else {
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("readiness".to_owned(), json!("not_enrolled"));
+                map.insert("daemon_running".to_owned(), json!(false));
+                map.insert("doctor_checked".to_owned(), json!(false));
+                map.insert("integrity".to_owned(), json!("unchecked"));
+            }
+        }
+        repos_json.push(obj);
+    }
+
+    let managed_views_targeted: Vec<_> = report
+        .managed_views_targeted
+        .into_iter()
+        .filter(|mv| {
+            pinned_canon_opt.as_ref().is_none_or(|pinned_canon| {
+                let sc = mv
+                    .store_root
+                    .canonicalize()
+                    .unwrap_or_else(|_| mv.store_root.clone());
+                sc.starts_with(pinned_canon)
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "read_only": true,
+        "workspace": report.workspace.display().to_string(),
+        "max_depth": report.max_depth,
+        "max_entries": report.max_entries,
+        "max_repos": report.max_repos,
+        "entries_scanned": report.entries_scanned,
+        "truncated": report.truncated,
+        "repos": repos_json,
+        "managed_views_targeted": managed_views_targeted,
+        "inaccessible_paths": report.inaccessible_paths,
+    }))
+}
+
+fn probe_v2_repo_readiness(root: &Path, run_doctor: bool) -> Value {
+    match call(root, &Request::new(1, "status", json!({ "compact": true }))) {
+        Ok(Response {
+            error: None,
+            result: Some(st),
+            ..
+        }) => {
+            let open_conflicts = st
+                .get("open_conflicts")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let commit_uncertain = st
+                .get("commit_uncertain")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let (doctor_checked, integrity, doctor_error) = if run_doctor {
+                match call(root, &Request::new(2, "doctor", json!({}))) {
+                    Ok(Response {
+                        error: None,
+                        result: Some(doc),
+                        ..
+                    }) => {
+                        let clean = doc
+                            .get("clean")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        (true, if clean { "clean" } else { "issues" }, Value::Null)
+                    }
+                    Ok(Response {
+                        error: Some(err), ..
+                    }) => (true, "error", json!(err.message)),
+                    Ok(Response {
+                        result: None,
+                        error: None,
+                        ..
+                    }) => (true, "error", json!("empty doctor response")),
+                    Err(err) => (true, "error", json!(err.to_string())),
+                }
+            } else {
+                (false, "unchecked", Value::Null)
+            };
+            let readiness = if integrity == "error" {
+                "error"
+            } else if open_conflicts > 0 || commit_uncertain || integrity == "issues" {
+                "degraded"
+            } else {
+                "healthy"
+            };
+            let mut out = json!({
+                "readiness": readiness,
+                "daemon_running": true,
+                "backend": st.get("backend").cloned().unwrap_or(json!("unknown")),
+                "last_lsn": st.get("last_lsn").cloned().unwrap_or(json!(0)),
+                "open_conflicts": open_conflicts,
+                "dirty_buffers_count": st.get("dirty_buffers_count").cloned().unwrap_or(json!(0)),
+                "commit_uncertain": commit_uncertain,
+                "doctor_checked": doctor_checked,
+                "integrity": integrity,
+            });
+            if !doctor_error.is_null() {
+                out["doctor_error"] = doctor_error;
+            }
+            out
+        }
+        Ok(Response {
+            error: Some(err), ..
+        }) => json!({
+            "readiness": "error",
+            "daemon_running": true,
+            "error": err.message,
+            "doctor_checked": false,
+            "integrity": "unknown",
+        }),
+        Ok(Response {
+            result: None,
+            error: None,
+            ..
+        }) => json!({
+            "readiness": "error",
+            "daemon_running": true,
+            "error": "empty status response",
+            "doctor_checked": false,
+            "integrity": "unknown",
+        }),
+        Err(_) => match Store::open_read_only(Arc::new(RealFs), root.to_path_buf()) {
+            Ok(ro) => {
+                let open_conflicts = ro
+                    .timeline()
+                    .open_conflicts(0)
+                    .map(|v| v.len() as u64)
+                    .unwrap_or(0);
+                let last_lsn = ro.timeline().last_lsn();
+                let (doctor_checked, integrity, problem_count) = if run_doctor {
+                    let rep = ro.doctor();
+                    let clean = rep.is_clean() && rep.pending_transactions.is_empty();
+                    (
+                        true,
+                        if clean { "clean" } else { "issues" },
+                        Some(rep.problems.len() + rep.pending_transactions.len()),
+                    )
+                } else {
+                    (false, "unchecked", None)
+                };
+                let readiness = if integrity == "error" {
+                    "error"
+                } else if integrity == "issues" || open_conflicts > 0 {
+                    "degraded"
+                } else {
+                    "offline"
+                };
+                let mut out = json!({
+                    "readiness": readiness,
+                    "daemon_running": false,
+                    "backend": "offline",
+                    "last_lsn": last_lsn,
+                    "open_conflicts": open_conflicts,
+                    "commit_uncertain": false,
+                    "doctor_checked": doctor_checked,
+                    "integrity": integrity,
+                });
+                if let Some(cnt) = problem_count {
+                    out["doctor_problems"] = json!(cnt);
+                }
+                out
+            }
+            Err(err) => json!({
+                "readiness": "error",
+                "daemon_running": false,
+                "error": err.to_string(),
+                "doctor_checked": false,
+                "integrity": "unknown",
+            }),
+        },
+    }
 }
 
 fn send_error(

@@ -255,15 +255,36 @@ fn timeline_error_to_rpc(err: TimelineError) -> RpcError {
             data: None,
         };
     }
+    if let TimelineError::MissingApplyDependencies {
+        file,
+        missing,
+        requested,
+    } = err
+    {
+        return RpcError {
+            code: codes::REJECTED.to_owned(),
+            message: format!(
+                "selective apply refused on file {file}: missing parent dependency sheet(s) {missing:?}"
+            ),
+            data: Some(json!({
+                "file": file,
+                "missing_dependencies": missing,
+                "requested": requested,
+            })),
+        };
+    }
     let caller_error = match &err {
         TimelineError::UnknownSheet(_)
+        | TimelineError::SheetWrongFile { .. }
         | TimelineError::UnknownDirOp(_)
         | TimelineError::UnknownChapter(_)
         | TimelineError::UnknownChapterLabel { .. }
         | TimelineError::UnknownOpGroup(_)
+        | TimelineError::ExpiredOpGroup { .. }
         | TimelineError::UnknownFile(_)
         | TimelineError::PathNotTracked { .. }
         | TimelineError::PathIsDirectory(_)
+        | TimelineError::InvalidApplySelection(_)
         | TimelineError::RewindToFuture { .. }
         | TimelineError::BeforeViewSpawn { .. } => true,
         _ => false,

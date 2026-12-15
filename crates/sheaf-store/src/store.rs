@@ -712,7 +712,7 @@ impl Store {
                 self.timeline.apply_branch_delete(&name);
             }
             Record::Chapter(chapter) => self.timeline.apply_chapter(chapter)?,
-            Record::CommitFrame { .. } | Record::Purge { .. } => {}
+            Record::CommitFrame { .. } | Record::Purge { .. } | Record::ViewMeta(_) => {}
             _ => {}
         }
         Ok(lsn)
@@ -1931,7 +1931,8 @@ fn replay(
             Record::Repair { .. }
             | Record::Import { .. }
             | Record::CommitFrame { .. }
-            | Record::Purge { .. } => {}
+            | Record::Purge { .. }
+            | Record::ViewMeta(_) => {}
         }
     }
     Ok(())

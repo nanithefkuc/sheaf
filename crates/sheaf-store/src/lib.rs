@@ -32,6 +32,7 @@
 pub mod actors;
 pub mod blobs;
 pub mod config;
+pub mod discover;
 pub mod exec;
 pub mod format;
 pub mod fs;
@@ -65,7 +66,10 @@ pub use import::ImportEntry;
 pub use materialize::{MaterializeError, Materializer, StepOutcome};
 pub use observations::{Observation, ObservationLog};
 pub use purge::{PurgeOptions, PurgeReport, RedactionRule, RedactionRuleSet, purge_store};
-pub use record::{ConsumeBy, DriftImage, Record, RecordCodec, RecordKind, TreeManifest};
+pub use record::{
+    ConsumeBy, DriftImage, Record, RecordCodec, RecordKind, TreeManifest, ViewGitMode,
+    ViewLifecycleState, ViewMetaRecord, ViewPolicy, ViewVerificationRecord, ViewWorkerRecord,
+};
 pub use receipts::{IngressReceipt, ReceiptLog};
 pub use recover::{RecoveredTxn, RecoveryError, RecoveryReport, recover};
 pub use store::{GcRoots, ReadOnlyStore, RepairReport, Store, StoreError};

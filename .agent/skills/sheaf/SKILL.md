@@ -26,6 +26,20 @@ register your actor/session automatically, and accept an optional `root` path in
 (`SHEAF_MCP_ALLOW_WRITE` unset), treat the session as read-only for Sheaf
 mutations rather than bypassing it with mutating CLI commands unless asked.
 
+## Multi-repo discovery & routing
+
+- When starting from an unenrolled workspace root or working across multiple
+  repositories, call `sheaf_v2_discover` (or CLI fallback `sheaf discover --json`)
+  first to find enrolled Sheaf v2 stores, legacy v1 stores, and unenrolled Git repos,
+  along with per-repo readiness (`healthy`, `degraded`, `offline`, `error`).
+- Always pass the discovered `store_root` explicitly via `root` in `--dynamic`
+  MCP calls (`--root` / `-C` on CLI). Never guess which repo a write should target,
+  and never confuse a View directory (`view_root`) with a standalone repository
+  (managed Views are excluded from repo enumeration and resolve back to `store_root`).
+- Use `sheaf_v2_status` with `compact: true` (or `sheaf status --compact`) for a
+  fast bounded readiness summary, and pass `run_doctor: true` (`sheaf discover --doctor`)
+  whenever integrity verification is needed.
+
 ## Start a unit of work
 
 1. Run `sheaf_v2_status` and `sheaf_v2_doctor` (or `sheaf status --json` and
@@ -132,8 +146,9 @@ subagent in its own Sheaf View so the main worktree stays clean, you can
 cherry-pick only clean paths, and you can present the accepted state back to
 subagents to steer the next round.
 
-1. **Avoid double-isolation (harness routing):**
-   - **Antigravity:** spawn a View (`sheaf view spawn <name>`) to get
+1. **Avoid double-isolation (harness routing) & Git boundary policy:**
+   - **MCP vs CLI default:** `sheaf_v2_view` (`action: "spawn"`) defaults to `no_git_worktree: true` (`git_mode: "stub_boundary"`): it places a stub `.git` boundary file inside `<view.root>` so `git` commands run inside the View cannot climb up and alter the parent repository, without adding entries to `git worktree list`. Pass `no_git_worktree: false` only when tools running inside the View explicitly require a real Git checkout (e.g. `git diff`, `git grep`, or build scripts reading Git metadata). Interactive `sheaf view spawn` on the CLI keeps its own default (linked worktree unless `--no-git-worktree` is passed).
+   - **Antigravity:** spawn a View (`sheaf_v2_view` `action: "spawn"`, or `sheaf view spawn <name> --no-git-worktree`) to get
      `<view.root>` (under `.sheaf/views/<name>`), then launch the subagent with
      `Workspace: "inherit"` — **not** `"branch"` or `"share"`, which clone
      outside `.sheaf/` where `sheafd` cannot see the View. Instruct the
@@ -150,11 +165,19 @@ subagents to steer the next round.
      and returns unified diffs against `main`.
    - Optionally validate the View before merging with `sheaf verify --view <name>`
      or `sheaf view exec <name> -- <cmd...>`.
-   - Preview and apply only the clean paths:
+   - Preview and apply clean paths, or cherry-pick selectively by hunk ID / Sheet / OpGroup:
      ```sh
      sheaf view apply <name> --dry-run src/parser.rs src/lexer.rs --json
      sheaf view apply <name> src/parser.rs src/lexer.rs --json
+
+     # Cherry-pick individual diff hunks (requires plan_token from dry-run preview)
+     sheaf view diff <name> --json
+     sheaf view apply <name> --dry-run --hunks "src/lib.rs#h0:abcd1234" --json
+     sheaf view apply <name> --hunks "src/lib.rs#h0:abcd1234" --plan-token "vplan-..." --json
      ```
+   - Sub-path apply verifies `[verify].command` against the **proposed integrated result**
+     (never the unfiltered View) and rejects stale `plan_token` values on either View
+     or `main` drift with zero partial writes.
 3. **Steer the next round from the accepted state:**
    - After accepting clean paths into `main`, drop the old View
      (`sheaf view drop <name>`) and spawn a fresh one (`sheaf view spawn <name>-r2`)
@@ -172,6 +195,21 @@ subagents to steer the next round.
   `sheaf view drop <name>` removes the overlay directory from disk while
   retaining its recorded Sheets in the WAL as `[OFF]` (still searchable via
   `grep --history`).
+- **Parent-agent View ownership & safe finalization:**
+  - `sheaf_v2_view` (`action: "spawn"`) creates `temporary` Views owned by your
+    MCP session/actor by default (`policy: "persistent"` protects a View from
+    orphan cleanup). Register delegated subagents with `action: "attach_worker"`
+    (and `detach_worker` when done) so cleanup never kills an active child.
+  - Never `rm -rf` a View directory manually — that risks losing uncaptured edits.
+  - Use `sheaf_v2_session_summary` (read-only) to review owned Views,
+    unintegrated work, pending captures, active workers, open conflicts, and
+    verification status before ending a session.
+  - Finalize integrated Views with `action: "finish"` (refuses if any remainder
+    from a partial apply or uncaptured work remains), or discard speculative work
+    safely with `action: "abandon"` (durably captures unobserved edits before
+    removing the directory, keeping all Sheets in WAL history).
+  - Inspect crash leftovers with `action: "orphans"` and preview removal with
+    `action: "cleanup", dry_run: true`.
 - **Verify:** Inspect the resulting diff and run relevant checks. When `[verify]`
   is configured, `sheaf verify --scratch` runs in a fresh frozen View so
   concurrent edits cannot taint results. Report what changed, what was
@@ -184,3 +222,13 @@ subagents to steer the next round.
   Treat `purge`, `gc`, and `doctor --repair` as separate administrative tasks,
   not routine cleanup. If a secret was captured, avoid printing it and recommend
   revocation or rotation before discussing history removal.
+- **Reporting Sheaf bugs (`sheaf_v2_report_issue` / `sheaf report-issue`):**
+  - Only use bug reporting for **Sheaf product defects** (daemon panics, store
+    corruption, View/CRDT bugs, MCP/CLI errors), not user project build/test
+    failures.
+  - Always start with `action: "preview"` (works offline, even outside a store
+    or when the daemon is unhealthy). Never paste secrets, local paths,
+    usernames, hostnames, emails, or raw diffs — the privacy gate blocks them.
+  - Review the sanitized `markdown`, `facts`, and `approval_token` before
+    saving a private local draft (`save_draft` outside the repo) or submitting
+    (`submit`, which requires `SHEAF_ISSUE_TRACKER_ALLOW_PUBLISH=1`).

@@ -19,6 +19,8 @@ pub fn print_result(label: &str, value: &Value, json_mode: bool) -> Result<(), C
     let text = match label {
         "init" => format_init(value),
         "status" => format_status(value),
+        "discover" => format_discover(value),
+        "report_issue" => format_report_issue(value),
         "log" => format_log(value),
         "diff" => format_diff(value),
         "doctor" => format_doctor(value),
@@ -33,6 +35,9 @@ pub fn print_result(label: &str, value: &Value, json_mode: bool) -> Result<(), C
         "branch" => format_branch(value),
         "grep" => format_grep(value),
         "view" => format_view(value),
+        "view_apply" => format_view_apply(value),
+        "usage" => format_usage(value),
+        "session_summary" => format_session_summary(value),
         "view_diff" => format_diff(value),
         "view_exec" => format_view_exec(value),
         "verify" => format_verify(value),
@@ -123,6 +128,19 @@ fn format_status(value: &Value) -> String {
     }
     if let Some(conflicts) = value.get("open_conflicts") {
         lines.push(format!("conflicts: {conflicts}"));
+    }
+    if let Some(daemon_running) = value.get("daemon_running") {
+        lines.push(format!("daemon:    {}", if daemon_running == &Value::Bool(true) { "running" } else { "offline" }));
+    }
+    if let Some(dirty) = value.get("dirty_buffers_count") {
+        lines.push(format!("dirty:     {dirty}"));
+    }
+    if let Some(views_cnt) = value.get("active_views_count") {
+        lines.push(format!("views:     {views_cnt}"));
+    }
+    if let Some(integrity) = get_str(value, "integrity") {
+        let checked = value.get("doctor_checked").and_then(Value::as_bool).unwrap_or(false);
+        lines.push(format!("integrity: {integrity} (doctor_checked: {checked})"));
     }
     if let Some(warnings) = value.get("secret_warnings").and_then(Value::as_array) {
         if !warnings.is_empty() {
@@ -279,6 +297,26 @@ fn format_diff(value: &Value) -> String {
                 describe_image(file.get("before"), "absent")
             ));
             lines.push(format!("  after:  {}", describe_image(file.get("after"), "absent")));
+        }
+        if let Some(sheets) = file.get("view_only_sheets").and_then(Value::as_array) {
+            if !sheets.is_empty() {
+                let ids: Vec<String> = sheets.iter().map(|v| v.to_string()).collect();
+                lines.push(format!("  sheets: {}", ids.join(", ")));
+            }
+        }
+        if let Some(hunks) = file.get("hunks").and_then(Value::as_array) {
+            for h in hunks {
+                if let Some(id) = get_str(h, "id") {
+                    let hdr = get_str(h, "header").unwrap_or("");
+                    lines.push(format!("  hunk:   {id} {hdr}"));
+                }
+            }
+        }
+    }
+    if let Some(groups) = value.get("op_groups").and_then(Value::as_array) {
+        for g in groups {
+            let gid = g.get("group").cloned().unwrap_or(Value::Null);
+            lines.push(format!("op_group {gid}: {}", g.get("paths").cloned().unwrap_or(Value::Null)));
         }
     }
     if value.get("truncated").and_then(Value::as_bool) == Some(true) {
@@ -472,6 +510,40 @@ fn format_mutation(value: &Value) -> String {
     lines.join("\n")
 }
 
+fn format_view_apply(value: &Value) -> String {
+    let mut lines = vec![format_mutation(value)];
+    if let Some(tok) = get_str(value, "plan_token") {
+        lines.push(format!("plan_token: {tok}"));
+    }
+    if let Some(diffs) = value.get("resulting_diff").and_then(Value::as_array) {
+        if !diffs.is_empty() {
+            lines.push(format!("resulting_diff: {} path(s)", diffs.len()));
+            for d in diffs {
+                if let Some(u) = get_str(d, "unified_diff") {
+                    lines.push(u.trim_end_matches('\n').to_owned());
+                }
+            }
+        }
+    }
+    if let Some(excluded) = value.get("excluded_edits").and_then(Value::as_array) {
+        if !excluded.is_empty() {
+            lines.push(format!("excluded_edits: {} file(s) remaining in view", excluded.len()));
+        }
+    }
+    if let Some(rem) = value.get("remaining_unintegrated_paths").and_then(Value::as_array) {
+        if !rem.is_empty() {
+            let paths: Vec<&str> = rem.iter().filter_map(Value::as_str).collect();
+            lines.push(format!("remaining: {}", paths.join(", ")));
+        }
+    }
+    if let Some(v) = value.get("verify") {
+        if let Some(passed) = v.get("passed").and_then(Value::as_bool) {
+            lines.push(format!("verify:  {}", if passed { "passed" } else { "failed" }));
+        }
+    }
+    lines.join("\n")
+}
+
 fn format_doctor_repair(value: &Value) -> String {
     let old_gen = value.get("old_generation").cloned().unwrap_or(Value::Null);
     let new_gen = value.get("new_generation").cloned().unwrap_or(Value::Null);
@@ -611,7 +683,8 @@ fn format_view(value: &Value) -> String {
                     let id = v.get("id").cloned().unwrap_or(Value::Null);
                     let name = get_str(v, "name").unwrap_or("?");
                     let root = get_str(v, "root").unwrap_or("?");
-                    format!("view {id} {name}  ({root})")
+                    let git_mode = get_str(v, "git_mode").unwrap_or("stub_boundary");
+                    format!("view {id} {name}  ({root}, git: {git_mode})")
                 })
                 .collect::<Vec<_>>()
                 .join("\n")
@@ -619,14 +692,85 @@ fn format_view(value: &Value) -> String {
         Some("spawn") => {
             let name = value.get("view").and_then(|v| get_str(v, "name")).unwrap_or("?");
             let root = value.get("view").and_then(|v| get_str(v, "root")).unwrap_or("?");
-            format!("view {name:?} spawned at {root}")
+            let git_mode = value.get("view").and_then(|v| get_str(v, "git_mode")).unwrap_or("stub_boundary");
+            let policy = value.get("view").and_then(|v| get_str(v, "policy")).unwrap_or("persistent");
+            let mut out = format!("view {name:?} spawned at {root} (policy: {policy}, git: {git_mode})");
+            if let Some(reason) = value.get("view").and_then(|v| get_str(v, "git_fallback_reason")) {
+                out.push_str(&format!("\n  git fallback: {reason}"));
+            }
+            out
         }
         Some("drop") => {
             let name = get_str(value, "name").unwrap_or("?");
             format!("view {name:?} dropped")
         }
+        Some("attach_worker" | "detach_worker") => {
+            let name = value.get("view").and_then(|v| get_str(v, "name")).unwrap_or("?");
+            let count = value
+                .get("view")
+                .and_then(|v| v.get("delegated_workers"))
+                .and_then(Value::as_array)
+                .map(|w| w.iter().filter(|x| x.get("active").and_then(Value::as_bool) == Some(true)).count())
+                .unwrap_or(0);
+            format!("view {name:?} workers updated (active: {count})")
+        }
+        Some("finish") => {
+            let name = get_str(value, "name").unwrap_or("?");
+            if value.get("dry_run").and_then(Value::as_bool) == Some(true) {
+                let can = value.get("can_finish").and_then(Value::as_bool).unwrap_or(false);
+                format!("view {name:?} finish (dry-run): {}", if can { "ready" } else { "blocked" })
+            } else {
+                format!("view {name:?} finished (materialization dropped, history retained)")
+            }
+        }
+        Some("abandon") => {
+            let name = get_str(value, "name").unwrap_or("?");
+            if value.get("dry_run").and_then(Value::as_bool) == Some(true) {
+                format!("view {name:?} abandon (dry-run): history will be retained")
+            } else {
+                format!("view {name:?} abandoned (history retained)")
+            }
+        }
+        Some("orphans") => {
+            let cand = value.get("candidates").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+            let blocked = value.get("blocked").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+            let prot = value.get("protected").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+            format!("orphans: {cand} candidate(s), {blocked} blocked, {prot} protected")
+        }
+        Some("cleanup") => {
+            let dry = value.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+            let cleaned = value.get("cleaned").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+            let skipped = value.get("skipped").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+            let prot = value.get("protected").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+            format!(
+                "cleanup{}: {cleaned} cleaned, {skipped} skipped, {prot} protected (history retained)",
+                if dry { " (dry-run)" } else { "" }
+            )
+        }
         _ => fallback(value),
     }
+}
+
+fn format_session_summary(value: &Value) -> String {
+    let owned = value.get("owned_count").and_then(Value::as_u64).unwrap_or(0);
+    let other = value.get("other_views_count").and_then(Value::as_u64).unwrap_or(0);
+    let orphans = value.get("orphan_candidates_count").and_then(Value::as_u64).unwrap_or(0);
+    let mut lines = vec![format!(
+        "session summary: {owned} owned view(s), {other} other view(s), {orphans} orphan candidate(s)"
+    )];
+    if let Some(views) = value.get("views").and_then(Value::as_array) {
+        for v in views {
+            let name = get_str(v, "name").unwrap_or("?");
+            let policy = get_str(v, "policy").unwrap_or("?");
+            let unint = v.get("unintegrated_paths").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+            let pending = v.get("pending_capture_paths").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+            let ver = v.get("verification").and_then(|x| get_str(x, "status")).unwrap_or("unknown");
+            lines.push(format!(
+                "  {name} [{policy}]: {unint} unintegrated, {pending} pending capture, verify={ver}"
+            ));
+        }
+    }
+    lines.join("\n")
 }
 
 fn format_view_exec(value: &Value) -> String {
@@ -850,6 +994,133 @@ fn format_daemon_start(value: &Value) -> String {
     }
     if lines.is_empty() {
         return fallback(value);
+    }
+    lines.join("\n")
+}
+
+fn format_usage(value: &Value) -> String {
+    let mut lines = Vec::new();
+    let conf = get_str(value, "confidence").unwrap_or("unknown");
+    let sharing = get_str(value, "sharing_accounting").unwrap_or("unknown");
+    let partial = value.get("partial").and_then(Value::as_bool).unwrap_or(false);
+    lines.push(format!(
+        "confidence: {conf} (sharing: {sharing}{})",
+        if partial { ", partial" } else { "" }
+    ));
+    if let Some(t) = value.get("totals") {
+        let alloc_dedup = t.get("allocated_bytes_deduped").and_then(Value::as_u64).unwrap_or(0);
+        let alloc_raw = t.get("allocated_bytes_raw").and_then(Value::as_u64).unwrap_or(0);
+        let logical = t.get("logical_bytes_deduped").and_then(Value::as_u64).unwrap_or(0);
+        let uniq = t.get("unique_allocated_bytes").and_then(Value::as_u64).unwrap_or(0);
+        let shared = t.get("shared_allocated_bytes").and_then(Value::as_u64).unwrap_or(0);
+        lines.push(format!(
+            "totals:     {alloc_dedup} alloc deduped ({alloc_raw} raw alloc, {logical} logical; unique {uniq}, shared {shared})"
+        ));
+    }
+    if let Some(views) = value.get("views").filter(|v| !v.is_null()) {
+        if let Some(active) = views.get("active").and_then(Value::as_array) {
+            lines.push(format!("active views: {}", active.len()));
+            for v in active {
+                let name = get_str(v, "name").unwrap_or("?");
+                let alloc = v.get("allocated_bytes").and_then(Value::as_u64).unwrap_or(0);
+                let uniq = v.get("unique_allocated_bytes").and_then(Value::as_u64).unwrap_or(0);
+                let shared = v.get("shared_allocated_bytes").and_then(Value::as_u64).unwrap_or(0);
+                let oos = if v.get("out_of_store").and_then(Value::as_bool) == Some(true) {
+                    ", out-of-store"
+                } else {
+                    ""
+                };
+                lines.push(format!("  {name}: {alloc} alloc ({uniq} unique, {shared} shared{oos})"));
+            }
+        }
+        if let Some(dropped) = views.get("dropped_in_history").and_then(Value::as_array) {
+            if !dropped.is_empty() {
+                lines.push(format!("dropped views in history: {} (0 on disk; history retained)", dropped.len()));
+            }
+        }
+    }
+    if let Some(hist) = value.get("history").and_then(Value::as_object) {
+        lines.push("history categories:".to_owned());
+        for (cat, v) in hist {
+            let alloc = v.get("allocated_bytes").and_then(Value::as_u64).unwrap_or(0);
+            let files = v.get("file_count").and_then(Value::as_u64).unwrap_or(0);
+            lines.push(format!("  {cat}: {alloc} alloc ({files} files)"));
+        }
+    }
+    if let Some(inacc) = value.get("inaccessible_paths").and_then(Value::as_array) {
+        if !inacc.is_empty() {
+            lines.push(format!("inaccessible: {} path(s)", inacc.len()));
+        }
+    }
+    lines.join("\n")
+}
+
+fn format_discover(value: &Value) -> String {
+    let mut lines = Vec::new();
+    let ws = get_str(value, "workspace").unwrap_or("?");
+    let scanned = value.get("entries_scanned").and_then(Value::as_u64).unwrap_or(0);
+    let truncated = value.get("truncated").and_then(Value::as_bool).unwrap_or(false);
+    lines.push(format!(
+        "workspace: {ws} (scanned {scanned}{})",
+        if truncated { ", truncated" } else { "" }
+    ));
+    if let Some(repos) = value.get("repos").and_then(Value::as_array) {
+        if repos.is_empty() {
+            lines.push("repos: none".to_owned());
+        } else {
+            lines.push(format!("repos: {}", repos.len()));
+            for r in repos {
+                let root = get_str(r, "root").unwrap_or("?");
+                let kind = get_str(r, "kind").unwrap_or("?");
+                let readiness = get_str(r, "readiness").unwrap_or("-");
+                let integrity = get_str(r, "integrity").unwrap_or("unchecked");
+                lines.push(format!("  {root}  [{kind}, readiness: {readiness}, integrity: {integrity}]"));
+            }
+        }
+    }
+    if let Some(mvs) = value.get("managed_views_targeted").and_then(Value::as_array) {
+        for mv in mvs {
+            let vname = get_str(mv, "view_name").unwrap_or("?");
+            let sroot = get_str(mv, "store_root").unwrap_or("?");
+            let vroot = get_str(mv, "view_root").unwrap_or("?");
+            lines.push(format!("view target: {vname} ({vroot}) -> store_root: {sroot}"));
+        }
+    }
+    lines.join("\n")
+}
+
+fn format_report_issue(value: &Value) -> String {
+    let status = get_str(value, "status").unwrap_or("?");
+    let mut lines = vec![format!("status:  {status}")];
+    if value.get("blocked").and_then(Value::as_bool) == Some(true) {
+        if let Some(findings) = value.get("findings").and_then(Value::as_array) {
+            for f in findings {
+                let field = get_str(f, "field").unwrap_or("?");
+                let cat = get_str(f, "category").unwrap_or("?");
+                let reason = get_str(f, "reason").unwrap_or("?");
+                lines.push(format!("  blocked [{field}] ({cat}): {reason}"));
+            }
+        }
+        return lines.join("\n");
+    }
+    if let Some(url) = get_str(value, "tracker_url") {
+        lines.push(format!("tracker: {url}"));
+    }
+    if let Some(fp) = get_str(value, "fingerprint") {
+        lines.push(format!("fp:      {fp}"));
+    }
+    if let Some(tok) = get_str(value, "approval_token") {
+        lines.push(format!("token:   {tok}"));
+    }
+    if let Some(draft) = get_str(value, "draft_path") {
+        lines.push(format!("draft:   {draft}"));
+    }
+    if let Some(issue_url) = get_str(value, "issue_url") {
+        lines.push(format!("issue:   {issue_url}"));
+    }
+    if let Some(md) = get_str(value, "markdown") {
+        lines.push(String::new());
+        lines.push(md.to_owned());
     }
     lines.join("\n")
 }

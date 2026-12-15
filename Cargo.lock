@@ -1198,6 +1198,7 @@ dependencies = [
  "serde_json",
  "sheaf-capture",
  "sheaf-core",
+ "sheaf-mcp",
  "sheaf-protocol",
  "sheaf-store",
  "sheafd",
@@ -1234,7 +1235,10 @@ dependencies = [
 name = "sheaf-mcp"
 version = "0.2.0-dev"
 dependencies = [
+ "blake3",
  "clap",
+ "libc",
+ "regex",
  "serde_json",
  "sheaf-protocol",
  "sheaf-store",

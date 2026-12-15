@@ -200,6 +200,16 @@ struct GrepParams {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct SessionSummaryParams {
+    session: Option<String>,
+    caller_actor: Option<String>,
+    enforce_agent_policy: Option<bool>,
+    include_all_views: Option<bool>,
+    stale_after_s: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ViewParams {
     action: String,
     name: Option<String>,
@@ -214,6 +224,24 @@ struct ViewParams {
     caller_actor: Option<String>,
     session: Option<String>,
     enforce_agent_policy: Option<bool>,
+    policy: Option<String>,
+    purpose: Option<String>,
+    owner_pid: Option<u32>,
+    worker_id: Option<String>,
+    worker_session: Option<String>,
+    worker_actor: Option<String>,
+    worker_pid: Option<u32>,
+    role: Option<String>,
+    allow_foreign_owner: Option<bool>,
+    reason: Option<String>,
+    stale_after_s: Option<u64>,
+    names: Option<Vec<String>>,
+    skip_unintegrated: Option<bool>,
+    include_all_views: Option<bool>,
+    sheets: Option<Vec<u64>>,
+    op_groups: Option<Vec<u64>>,
+    hunks: Option<Vec<String>>,
+    plan_token: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -268,6 +296,20 @@ struct DownParams {
     lazy: Option<bool>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UsageParams {
+    include_views: Option<bool>,
+    include_history: Option<bool>,
+    view: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct StatusParams {
+    compact: Option<bool>,
+}
+
 fn parse_params<'de, T: serde::Deserialize<'de>>(params: &'de Value) -> Result<T, sheaf_protocol::RpcError> {
     T::deserialize(params)
         .map_err(|err| invalid_params(format!("invalid params: {err}"), None))
@@ -302,7 +344,7 @@ impl Runtime {
         params: &Value,
     ) -> Result<Value, sheaf_protocol::RpcError> {
         match method {
-            "status" => self.method_status(),
+            "status" => self.method_status(params),
             "log" => self.method_log(params),
             "diff" => self.method_diff(params),
             "doctor" => self.method_doctor(),
@@ -324,6 +366,8 @@ impl Runtime {
             "branch" => self.method_branch(params),
             "grep" => self.method_grep(params),
             "view" => self.method_view(params),
+            "usage" => self.method_usage(params),
+            "session_summary" => self.method_session_summary(params),
             "verify" => self.method_verify(params),
             "commit" => self.method_commit(params),
             "purge" => self.method_purge(params),
@@ -337,7 +381,8 @@ impl Runtime {
 
     // -- status -------------------------------------------------------------
 
-    fn method_status(&self) -> Result<Value, sheaf_protocol::RpcError> {
+    fn method_status(&self, params: &Value) -> Result<Value, sheaf_protocol::RpcError> {
+        let params: StatusParams = parse_params(params)?;
         let timeline = self.store().timeline();
         let paths = timeline
             .path_state(0)
@@ -417,6 +462,25 @@ impl Runtime {
             watch_dirs
         };
         let stats = self.stats();
+        if params.compact.unwrap_or(false) {
+            let active_views_count = crate::view_mgr::active_views(self.store().records()).len();
+            let dirty_buffers_count = self.dirty_buffers.all_entries().len();
+            return Ok(json!({
+                "root": root_json(&root),
+                "compact": true,
+                "enrolled": true,
+                "backend": backend,
+                "daemon_running": true,
+                "watching": paths.len(),
+                "last_lsn": timeline.last_lsn(),
+                "open_conflicts": conflicts,
+                "dirty_buffers_count": dirty_buffers_count,
+                "active_views_count": active_views_count,
+                "commit_uncertain": stats.commit_uncertain,
+                "doctor_checked": false,
+                "integrity": "unchecked",
+            }));
+        }
         Ok(json!({
             "root": root_json(&root),
             "backend": backend,
@@ -1688,35 +1752,110 @@ impl Runtime {
         map
     }
 
+    // -- usage --------------------------------------------------------------------
+
+    fn method_usage(&self, params: &Value) -> Result<Value, sheaf_protocol::RpcError> {
+        let params: UsageParams = parse_params(params)?;
+        let opts = crate::usage::UsageOptions {
+            include_views: params.include_views.unwrap_or(true),
+            include_history: params.include_history.unwrap_or(true),
+            view: params.view,
+        };
+        crate::usage::compute_usage_from_store(self.store(), &opts)
+            .map_err(|msg| invalid_params(msg, None))
+    }
+
+    // -- session_summary ----------------------------------------------------------
+
+    fn method_session_summary(&self, params: &Value) -> Result<Value, sheaf_protocol::RpcError> {
+        let params: SessionSummaryParams = parse_params(params)?;
+        let _ = (params.caller_actor, params.enforce_agent_policy);
+        self.build_session_summary(
+            params.session,
+            params.include_all_views.unwrap_or(true),
+            params.stale_after_s,
+        )
+    }
+
+    fn build_session_summary(
+        &self,
+        caller_session: Option<String>,
+        include_all_views: bool,
+        stale_after_s: Option<u64>,
+    ) -> Result<Value, sheaf_protocol::RpcError> {
+        let active = crate::view_mgr::active_views(self.store().records());
+        let now = crate::capture::now_ns();
+        let mut owned_views = Vec::new();
+        let mut other_views = Vec::new();
+        let mut orphan_candidates_count = 0usize;
+
+        for meta in active.values() {
+            let insp = crate::view_mgr::inspect_view_runtime(
+                self.store(),
+                meta,
+                &self.dirty_buffers,
+                stale_after_s,
+                now,
+            );
+            if insp.safe_to_reap() {
+                orphan_candidates_count += 1;
+            }
+            let view_json = insp.to_json();
+            let is_owned = caller_session
+                .as_deref()
+                .is_some_and(|s| meta.owner_session.as_deref() == Some(s));
+            if is_owned {
+                owned_views.push(view_json);
+            } else {
+                other_views.push(view_json);
+            }
+        }
+
+        let all_views_list = if include_all_views {
+            let mut combined = owned_views.clone();
+            combined.extend(other_views.iter().cloned());
+            combined
+        } else {
+            owned_views.clone()
+        };
+
+        Ok(json!({
+            "root": root_json(self.root()),
+            "session": caller_session,
+            "owned_count": owned_views.len(),
+            "other_views_count": other_views.len(),
+            "orphan_candidates_count": orphan_candidates_count,
+            "owned_views": owned_views,
+            "other_views": if include_all_views { json!(other_views) } else { json!([]) },
+            "views": all_views_list,
+        }))
+    }
+
     // -- view ----------------------------------------------------------------------
 
     fn method_view(&mut self, params: &Value) -> Result<Value, sheaf_protocol::RpcError> {
         let params: ViewParams = parse_params(params)?;
-        let caller_actor = self
-            .resolve_caller_actor(params.caller_actor.as_deref(), params.session.as_deref())
+        let resolved_actor =
+            self.resolve_caller_actor(params.caller_actor.as_deref(), params.session.as_deref());
+        let caller_actor = resolved_actor
+            .clone()
             .unwrap_or_else(|| "human".to_owned());
 
         match params.action.as_str() {
             "list" => {
                 let views = crate::view_mgr::active_views(self.store().records());
-                let list: Vec<Value> = views
-                    .values()
-                    .map(|v| {
-                        json!({
-                            "id": v.id,
-                            "name": v.name,
-                            "parent": v.parent,
-                            "at_lsn": v.at_lsn,
-                            "root": v.root.display().to_string(),
-                        })
-                    })
-                    .collect();
+                let list: Vec<Value> = views.values().map(|v| v.to_json()).collect();
                 Ok(json!({
                     "root": root_json(self.root()),
                     "action": "list",
                     "views": list,
                 }))
             }
+            "session_summary" => self.build_session_summary(
+                params.session,
+                params.include_all_views.unwrap_or(true),
+                params.stale_after_s,
+            ),
             "spawn" => {
                 if self.stats().commit_uncertain {
                     return Err(store_uncertain_error());
@@ -1725,24 +1864,196 @@ impl Runtime {
                     .name
                     .as_deref()
                     .ok_or_else(|| invalid_params("view spawn requires `name`", None))?;
+                let policy = match params.policy.as_deref() {
+                    None => None,
+                    Some("temporary") => Some(crate::view_mgr::ViewPolicy::Temporary),
+                    Some("persistent") => Some(crate::view_mgr::ViewPolicy::Persistent),
+                    Some(other) => {
+                        return Err(invalid_params(
+                            format!("invalid view policy {other:?}; expected \"temporary\" or \"persistent\""),
+                            None,
+                        ));
+                    }
+                };
                 self.mutation_barrier()?;
-                let meta = crate::view_mgr::spawn_view(
+                let opts = crate::view_mgr::SpawnViewOpts {
+                    no_git_worktree: params.no_git_worktree.unwrap_or(false),
+                    policy,
+                    purpose: params.purpose.clone(),
+                    owner_session: params.session.clone(),
+                    owner_actor: resolved_actor,
+                    owner_pid: params.owner_pid,
+                };
+                let meta = crate::view_mgr::spawn_view(self.store_mut(), name, opts)
+                    .map_err(|msg| invalid_params(msg, None))?;
+                Ok(json!({
+                    "root": root_json(self.root()),
+                    "action": "spawn",
+                    "view": meta.to_json(),
+                }))
+            }
+            "attach_worker" => {
+                let name = params
+                    .name
+                    .as_deref()
+                    .ok_or_else(|| invalid_params("view attach_worker requires `name`", None))?;
+                let worker_id = params
+                    .worker_id
+                    .as_deref()
+                    .ok_or_else(|| invalid_params("view attach_worker requires `worker_id`", None))?;
+                let views = crate::view_mgr::active_views(self.store().records());
+                let meta = views
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| invalid_params(format!("unknown view {name:?}"), None))?;
+                crate::view_mgr::check_ownership_for_finalize(
+                    &meta,
+                    params.session.as_deref(),
+                    params.allow_foreign_owner.unwrap_or(false),
+                )?;
+                let updated = crate::view_mgr::attach_worker(
                     self.store_mut(),
-                    name,
-                    params.no_git_worktree.unwrap_or(false),
+                    &meta,
+                    worker_id,
+                    params.worker_session.clone(),
+                    params.worker_actor.clone(),
+                    params.worker_pid,
+                    params.role.clone(),
                 )
                 .map_err(|msg| invalid_params(msg, None))?;
                 Ok(json!({
                     "root": root_json(self.root()),
-                    "action": "spawn",
-                    "view": {
-                        "id": meta.id,
-                        "name": meta.name,
-                        "parent": meta.parent,
-                        "at_lsn": meta.at_lsn,
-                        "root": meta.root.display().to_string(),
-                    },
+                    "action": "attach_worker",
+                    "view": updated.to_json(),
                 }))
+            }
+            "detach_worker" => {
+                let name = params
+                    .name
+                    .as_deref()
+                    .ok_or_else(|| invalid_params("view detach_worker requires `name`", None))?;
+                let worker_id = params
+                    .worker_id
+                    .as_deref()
+                    .ok_or_else(|| invalid_params("view detach_worker requires `worker_id`", None))?;
+                let views = crate::view_mgr::active_views(self.store().records());
+                let meta = views
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| invalid_params(format!("unknown view {name:?}"), None))?;
+                crate::view_mgr::check_ownership_for_finalize(
+                    &meta,
+                    params.session.as_deref(),
+                    params.allow_foreign_owner.unwrap_or(false),
+                )?;
+                let updated = crate::view_mgr::detach_worker(self.store_mut(), &meta, worker_id)
+                    .map_err(|msg| invalid_params(msg, None))?;
+                Ok(json!({
+                    "root": root_json(self.root()),
+                    "action": "detach_worker",
+                    "view": updated.to_json(),
+                }))
+            }
+            "finish" => {
+                if self.stats().commit_uncertain {
+                    return Err(store_uncertain_error());
+                }
+                let name = params
+                    .name
+                    .as_deref()
+                    .ok_or_else(|| invalid_params("view finish requires `name`", None))?;
+                let dry_run = params.dry_run.unwrap_or(false);
+                if !dry_run {
+                    self.mutation_barrier()?;
+                }
+                let view_id_opt = crate::view_mgr::active_views(self.store().records())
+                    .get(name)
+                    .map(|m| m.id);
+                let dirty = self.dirty_buffers.clone();
+                let res = crate::view_mgr::finish_view(
+                    self.store_mut(),
+                    name,
+                    params.session.as_deref(),
+                    &caller_actor,
+                    &dirty,
+                    dry_run,
+                    params.force.unwrap_or(false),
+                    params.allow_foreign_owner.unwrap_or(false),
+                )?;
+                if !dry_run {
+                    if let Some(vid) = view_id_opt {
+                        self.trigram_index.drop_view(vid);
+                    }
+                }
+                Ok(res)
+            }
+            "abandon" => {
+                if self.stats().commit_uncertain {
+                    return Err(store_uncertain_error());
+                }
+                let name = params
+                    .name
+                    .as_deref()
+                    .ok_or_else(|| invalid_params("view abandon requires `name`", None))?;
+                let dry_run = params.dry_run.unwrap_or(false);
+                if !dry_run {
+                    self.mutation_barrier()?;
+                }
+                let view_id_opt = crate::view_mgr::active_views(self.store().records())
+                    .get(name)
+                    .map(|m| m.id);
+                let dirty = self.dirty_buffers.clone();
+                let res = crate::view_mgr::abandon_view(
+                    self.store_mut(),
+                    name,
+                    params.session.as_deref(),
+                    &caller_actor,
+                    &dirty,
+                    dry_run,
+                    params.force.unwrap_or(false),
+                    params.allow_foreign_owner.unwrap_or(false),
+                    params.reason.clone(),
+                )?;
+                if !dry_run {
+                    if let Some(vid) = view_id_opt {
+                        self.trigram_index.drop_view(vid);
+                    }
+                }
+                Ok(res)
+            }
+            "orphans" => Ok(crate::view_mgr::list_orphan_views(
+                self.store(),
+                &self.dirty_buffers,
+                params.stale_after_s,
+            )),
+            "cleanup" => {
+                let dry_run = params.dry_run.unwrap_or(false);
+                if !dry_run {
+                    if self.stats().commit_uncertain {
+                        return Err(store_uncertain_error());
+                    }
+                    self.mutation_barrier()?;
+                }
+                let active_before = crate::view_mgr::active_views(self.store().records());
+                let dirty = self.dirty_buffers.clone();
+                let res = crate::view_mgr::cleanup_orphan_views(
+                    self.store_mut(),
+                    &dirty,
+                    &caller_actor,
+                    dry_run,
+                    params.stale_after_s,
+                    params.names.as_deref(),
+                    params.skip_unintegrated.unwrap_or(false),
+                )?;
+                if !dry_run {
+                    let active_after = crate::view_mgr::active_views(self.store().records());
+                    for (vname, vmeta) in active_before {
+                        if !active_after.contains_key(&vname) {
+                            self.trigram_index.drop_view(vmeta.id);
+                        }
+                    }
+                }
+                Ok(res)
             }
             "diff" => {
                 let name = params
@@ -1802,6 +2113,9 @@ impl Runtime {
                     .as_deref()
                     .ok_or_else(|| invalid_params("view apply requires `name`", None))?;
                 let dry_run = params.dry_run.unwrap_or(false);
+                if !dry_run && self.stats().commit_uncertain {
+                    return Err(store_uncertain_error());
+                }
                 if !dry_run {
                     self.mutation_barrier()?;
                 }
@@ -1814,13 +2128,51 @@ impl Runtime {
                 crate::view_mgr::sync_view(self.store_mut(), &meta, &caller_actor)
                     .map_err(|msg| internal(msg))?;
 
-                // Run verify hook inside the frozen View if configured or explicitly requested (§3.6.3).
+                let req = crate::view_mgr::SelectiveApplyRequest {
+                    paths: params.paths.clone(),
+                    sheets: params.sheets.clone(),
+                    op_groups: params.op_groups.clone(),
+                    hunks: params.hunks.clone(),
+                    plan_token: params.plan_token.clone(),
+                };
+                let force = params.force.unwrap_or(false);
+                let prepared = crate::view_mgr::prepare_view_apply(
+                    self.store(),
+                    &meta,
+                    &req,
+                    &caller_actor,
+                    dry_run,
+                    force,
+                )?;
+
+                let enforce = params.enforce_agent_policy.unwrap_or(false);
+                let auth_summary = auth::check_plan_authorization_with_extra_sheets(
+                    self.store().timeline(),
+                    &prepared.planned,
+                    &prepared.source_sheet_ids,
+                    Some(caller_actor.as_str()),
+                    &self.store().config().agents.may_undo_actors,
+                    enforce,
+                )?;
+
+                if !dry_run {
+                    self.check_dirty_buffer_hazards(&prepared.planned, force)?;
+                }
+
+                // Run verify hook against the **proposed integrated result** (in a clean scratch
+                // copy of `main` with only the selected edits applied) rather than unfiltered View.
                 let verify_cfg = self.store().config().verify.clone();
                 let run_verify = params.verify.unwrap_or(!verify_cfg.command.trim().is_empty());
+                let mut verify_result: Option<crate::view_mgr::VerifyHookResult> = None;
                 let mut verify_json = Value::Null;
                 if run_verify && !verify_cfg.command.trim().is_empty() {
+                    let scratch = crate::view_mgr::materialize_integrated_scratch(
+                        self.store(),
+                        &prepared.planned,
+                    )
+                    .map_err(|msg| internal(msg))?;
                     let vres = crate::view_mgr::run_verify_hook(
-                        &meta.root,
+                        scratch.path(),
                         self.root(),
                         &verify_cfg.command,
                         verify_cfg.timeout_s,
@@ -1831,81 +2183,97 @@ impl Runtime {
                         return Err(sheaf_protocol::RpcError {
                             code: codes::REJECTED.to_owned(),
                             message: format!(
-                                "verify hook failed in view {:?}; apply aborted (on_fail = \"revert\")",
+                                "verify hook failed on proposed integrated result for view {:?}; apply aborted (on_fail = \"revert\")",
                                 meta.name
                             ),
                             data: Some(json!({ "verify": verify_json })),
                         });
                     }
+                    verify_result = Some(vres);
                 }
 
-                // Collect target paths (all diverged paths if none explicitly specified).
-                let selected_paths: Vec<RelPath> = match params.paths.as_deref() {
-                    Some(list) if !list.is_empty() => list
-                        .iter()
-                        .map(|p| {
-                            RelPath::new(p)
-                                .map_err(|err| invalid_params(format!("invalid path: {err}"), None))
-                        })
-                        .collect::<Result<Vec<_>, _>>()?,
-                    _ => {
-                        let tl = self.store().timeline();
-                        let m_paths = tl
-                            .path_state(0)
-                            .map_err(|err| internal(format!("main path state: {err}")))?;
-                        let v_paths = tl
-                            .path_state(meta.id)
-                            .map_err(|err| internal(format!("view path state: {err}")))?;
-                        let mut out = Vec::new();
-                        for fid in tl.file_ids() {
-                            let mm = tl.mask(0, fid).unwrap_or_default();
-                            let vm = tl.mask(meta.id, fid).unwrap_or_default();
-                            let mp = m_paths.path_of(fid);
-                            let vp = v_paths.path_of(fid);
-                            if mm != vm || mp != vp {
-                                if let Some(p) = vp.or(mp) {
-                                    out.push(p.clone());
-                                }
-                            }
-                        }
-                        out
-                    }
-                };
-
-                let enforce = params.enforce_agent_policy.unwrap_or(false);
-                let ctx = self
-                    .store()
-                    .plan_ctx()
-                    .with_timestamp(crate::capture::now_ns())
-                    .with_force(params.force.unwrap_or(false));
-                let timeline = self.store().timeline();
-                let planned = timeline
-                    .plan_apply(meta.id, 0, &selected_paths, &ctx)
-                    .map_err(|err| plan_error_to_rpc_with_timeline(err, timeline))?;
-
-                let auth_summary = auth::check_plan_authorization(
-                    timeline,
-                    &planned,
-                    Some(caller_actor.as_str()),
-                    &self.store().config().agents.may_undo_actors,
-                    enforce,
-                )?;
                 if dry_run {
                     let mut preview = auth::dry_run_plan_json(
                         self.root(),
-                        timeline,
-                        &planned,
+                        self.store().timeline(),
+                        &prepared.planned,
                         &auth_summary.actors_involved,
                     );
+                    let affected: Vec<&RelPath> = prepared
+                        .planned
+                        .plan
+                        .writes
+                        .iter()
+                        .map(|w| &w.path)
+                        .collect();
                     preview["view"] = json!(meta.name);
+                    preview["selective"] = json!(prepared.is_selective);
+                    preview["plan_token"] = json!(prepared.plan_token);
+                    preview["resulting_diff"] = json!(prepared.resulting_diff);
+                    preview["excluded_edits"] = json!(prepared.excluded_edits);
+                    preview["dependencies"] = prepared.dependencies;
+                    preview["dirty_buffer_hazards"] =
+                        json!(self.dirty_buffers.conflicts_for(affected));
                     if !verify_json.is_null() {
                         preview["verify"] = verify_json;
                     }
                     return Ok(preview);
                 }
 
-                let mut resp = self.commit_mutation(planned, "view has no changes to apply", true)?;
+                if !dry_run && verify_result.is_some() {
+                    // Re-sync and re-verify source/destination digests AFTER verification hook
+                    // so concurrent edits to the View or main invalidate a stale plan before commit.
+                    self.mutation_barrier()?;
+                    let cur_meta = crate::view_mgr::active_views(self.store().records())
+                        .get(name)
+                        .cloned()
+                        .ok_or_else(|| sheaf_protocol::RpcError {
+                            code: codes::DRIFT.to_owned(),
+                            message: format!(
+                                "view {name:?} disappeared during verification; apply aborted"
+                            ),
+                            data: Some(json!({ "stale_plan": true, "drift_side": "source" })),
+                        })?;
+                    crate::view_mgr::sync_view(self.store_mut(), &cur_meta, &caller_actor)
+                        .map_err(|msg| internal(msg))?;
+                    crate::view_mgr::verify_prepared_apply_fresh(
+                        self.store(),
+                        &cur_meta,
+                        &prepared,
+                    )?;
+                    self.check_dirty_buffer_hazards(&prepared.planned, force)?;
+                }
+
+                let mut resp = self.commit_mutation(
+                    prepared.planned,
+                    "view has no changes to apply",
+                    true,
+                )?;
+                let post_disk = crate::view_mgr::inspect_view_disk_state(self.store(), &meta);
+                let mut latest_meta = meta.clone();
+                if let Some(ref vres) = verify_result {
+                    if !prepared.is_selective || post_disk.unintegrated_paths.is_empty() {
+                        if let Ok(updated_v) = crate::view_mgr::record_view_verification(
+                            self.store_mut(),
+                            &latest_meta,
+                            vres,
+                        ) {
+                            latest_meta = updated_v;
+                        }
+                    }
+                }
+                if let Ok(updated) =
+                    crate::view_mgr::update_view_after_apply(self.store_mut(), &latest_meta)
+                {
+                    resp["lifecycle_state"] = json!(updated.lifecycle_state.as_str());
+                }
+                resp["remaining_unintegrated_paths"] = json!(post_disk.unintegrated_paths);
+                resp["remaining_unintegrated_sheets"] = json!(post_disk.view_only_sheets);
                 resp["view"] = json!(meta.name);
+                resp["selective"] = json!(prepared.is_selective);
+                resp["plan_token"] = json!(prepared.plan_token);
+                resp["resulting_diff"] = json!(prepared.resulting_diff);
+                resp["excluded_edits"] = json!(prepared.excluded_edits);
                 resp["actors_involved"] = json!(auth_summary.actors_involved);
                 if !verify_json.is_null() {
                     resp["verify"] = verify_json;
@@ -1921,23 +2289,23 @@ impl Runtime {
                     .as_deref()
                     .ok_or_else(|| invalid_params("view drop requires `name`", None))?;
                 self.mutation_barrier()?;
-                let views = crate::view_mgr::active_views(self.store().records());
-                let meta = views
-                    .get(name)
-                    .cloned()
-                    .ok_or_else(|| invalid_params(format!("unknown view {name:?}"), None))?;
-                crate::view_mgr::drop_view(self.store_mut(), &meta)
-                    .map_err(|msg| internal(msg))?;
-                self.trigram_index.drop_view(meta.id);
-                Ok(json!({
-                    "root": root_json(self.root()),
-                    "action": "drop",
-                    "name": name,
-                    "dropped": true,
-                }))
+                let dirty = self.dirty_buffers.clone();
+                let (vid, res) = crate::view_mgr::drop_view_checked(
+                    self.store_mut(),
+                    name,
+                    params.session.as_deref(),
+                    &caller_actor,
+                    &dirty,
+                    params.force.unwrap_or(false),
+                    params.allow_foreign_owner.unwrap_or(false),
+                )?;
+                self.trigram_index.drop_view(vid);
+                Ok(res)
             }
             other => Err(invalid_params(
-                format!("unknown view action {other:?}; expected list, spawn, diff, exec, apply, or drop"),
+                format!(
+                    "unknown view action {other:?}; expected list, spawn, diff, exec, apply, drop, session_summary, attach_worker, detach_worker, finish, abandon, orphans, or cleanup"
+                ),
                 None,
             )),
         }
@@ -1964,19 +2332,48 @@ impl Runtime {
         let scratch = params.scratch.unwrap_or(false);
 
         if let Some(ref vname) = params.view {
+            self.mutation_barrier()?;
             let views = crate::view_mgr::active_views(self.store().records());
             let meta = views
                 .get(vname)
                 .cloned()
                 .ok_or_else(|| invalid_params(format!("unknown view {vname:?}"), None))?;
-            let res = crate::view_mgr::run_verify_hook(&meta.root, self.root(), &command, timeout_s)
-                .map_err(|msg| internal(msg))?;
+            if meta.root.is_dir() {
+                crate::view_mgr::sync_view(self.store_mut(), &meta, "human")
+                    .map_err(|msg| internal(msg))?;
+            }
+            let refreshed = crate::view_mgr::active_views(self.store().records())
+                .get(vname)
+                .cloned()
+                .unwrap_or(meta);
+            let pre_disk = crate::view_mgr::inspect_view_disk_state(self.store(), &refreshed);
+            if let Some(ref scan_err) = pre_disk.disk_scan_error {
+                return Err(sheaf_protocol::RpcError {
+                    code: codes::IO.to_owned(),
+                    message: format!("view {:?} scan failed ({scan_err})", refreshed.name),
+                    data: None,
+                });
+            }
+            let res =
+                crate::view_mgr::run_verify_hook(&refreshed.root, self.root(), &command, timeout_s)
+                    .map_err(|msg| internal(msg))?;
+            let post_disk = crate::view_mgr::inspect_view_disk_state(self.store(), &refreshed);
+            let current = post_disk.disk_scan_error.is_none()
+                && post_disk.pending_capture_paths.is_empty()
+                && post_disk.effective_digest == pre_disk.effective_digest;
+            if current {
+                let _ = crate::view_mgr::record_view_verification(
+                    self.store_mut(),
+                    &refreshed,
+                    &res,
+                );
+            }
             return Ok(json!({
                 "root": root_json(self.root()),
                 "mode": "view",
-                "view": meta.name,
-                "frozen": true,
-                "current": true,
+                "view": refreshed.name,
+                "frozen": false,
+                "current": current,
                 "result": res.to_json(),
             }));
         }
@@ -1984,7 +2381,13 @@ impl Runtime {
         if scratch {
             self.mutation_barrier()?;
             let scratch_name = format!("verify-scratch-{}", crate::capture::now_ns());
-            let meta = crate::view_mgr::spawn_view(self.store_mut(), &scratch_name, true)
+            let opts = crate::view_mgr::SpawnViewOpts {
+                no_git_worktree: true,
+                policy: Some(crate::view_mgr::ViewPolicy::Temporary),
+                purpose: Some("verify-scratch".to_owned()),
+                ..Default::default()
+            };
+            let meta = crate::view_mgr::spawn_view(self.store_mut(), &scratch_name, opts)
                 .map_err(|msg| internal(msg))?;
             let gen_before = self.store().timeline().last_lsn();
             let res = crate::view_mgr::run_verify_hook(&meta.root, self.root(), &command, timeout_s);
