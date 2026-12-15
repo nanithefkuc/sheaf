@@ -5,9 +5,10 @@
 use std::{
     collections::HashMap,
     fs,
-    os::unix::ffi::OsStrExt,
     path::Path,
 };
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 
 use sheaf_capture::{
     CaptureOptions,
@@ -64,6 +65,7 @@ fn streaming_tree_order_and_content() {
     assert_eq!(entries["sub/inner.md"].bytes, b"INNER");
 }
 
+#[cfg(unix)]
 #[test]
 fn modes_are_preserved() {
     use std::os::unix::fs::PermissionsExt;
@@ -82,6 +84,7 @@ fn modes_are_preserved() {
     assert_eq!(entries["d"].mode & 0o170000, 0o040000); // directory
 }
 
+#[cfg(unix)]
 #[test]
 fn symlink_file_recorded_raw_target() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -99,6 +102,7 @@ fn symlink_file_recorded_raw_target() {
     assert_eq!(entries["target.txt"].bytes, b"T");
 }
 
+#[cfg(unix)]
 #[test]
 fn directory_symlink_not_followed() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -119,6 +123,7 @@ fn directory_symlink_not_followed() {
     assert!(!entries["linkdir"].is_dir);
 }
 
+#[cfg(unix)]
 #[test]
 fn special_files_skipped() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -127,12 +132,8 @@ fn special_files_skipped() {
 
     // FIFO.
     let fifo = root.join("pipe");
-    let rc = unsafe {
-        libc::mkfifo(
-            fifo.as_os_str().as_encoded_bytes().as_ptr() as *const libc::c_char,
-            0o644,
-        )
-    };
+    let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    let rc = unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o644) };
     assert_eq!(rc, 0, "mkfifo failed");
 
     // Unix socket.
@@ -165,6 +166,7 @@ fn special_files_skipped() {
     assert_eq!(rels, ["keep.txt"]);
 }
 
+#[cfg(unix)]
 #[test]
 fn unreadable_file_is_explicit_error() {
     use std::os::unix::fs::PermissionsExt;
@@ -190,6 +192,7 @@ fn unreadable_file_is_explicit_error() {
     assert_eq!(ok, 1, "the walk continues past it");
 }
 
+#[cfg(unix)]
 #[test]
 fn unreadable_hard_ignored_dir_never_errors() {
     use std::os::unix::fs::PermissionsExt;
@@ -205,6 +208,7 @@ fn unreadable_hard_ignored_dir_never_errors() {
     assert_eq!(walk_rels(root), ["keep.txt"]);
 }
 
+#[cfg(unix)]
 #[test]
 fn non_utf8_filename_is_explicit_error() {
     let dir = tempfile::TempDir::new().unwrap();

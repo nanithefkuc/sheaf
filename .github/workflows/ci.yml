@@ -56,6 +56,44 @@ jobs:
       - name: Run workspace tests (cargo targets each crate's tests)
         run: cargo test --workspace --no-fail-fast
 
+  build-test-arm64:
+    name: arm64 cross-build and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: "qemu-aarch64 -L /usr/aarch64-linux-gnu"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+      - name: Install aarch64 cross-toolchain and QEMU user-mode emulator
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu libc6-arm64-cross qemu-user file
+      - name: Build release binaries for aarch64-unknown-linux-gnu
+        run: |
+          cargo build --release --workspace --target aarch64-unknown-linux-gnu
+          for b in sheaf sheafd sheaf-mcp; do
+            bin="target/aarch64-unknown-linux-gnu/release/$b"
+            test -x "$bin" || { echo "::error::missing built arm64 binary $b"; exit 1; }
+            file "$bin" | grep -q "ARM aarch64" || { echo "::error::$bin is not ARM aarch64"; file "$bin"; exit 1; }
+            qemu-aarch64 -L /usr/aarch64-linux-gnu "$bin" --version
+          done
+      - name: Compile all test targets for aarch64-unknown-linux-gnu
+        run: cargo test --workspace --no-run --target aarch64-unknown-linux-gnu
+      - name: Run non-nested-exec aarch64 tests under qemu-aarch64
+        run: |
+          cargo test --target aarch64-unknown-linux-gnu --no-fail-fast \
+            -p sheaf-core -p sheaf-oracle -p sheaf-conformance -p sheaf-protocol -p sheaf-store
+          cargo test --target aarch64-unknown-linux-gnu --no-fail-fast \
+            -p sheaf-capture --lib --test classifier --test config --test initial --test ring --test session --test watcher --test fuse_save_cycle
+          cargo test --target aarch64-unknown-linux-gnu --no-fail-fast \
+            -p sheafd --lib --test protocol_server
+          cargo test --target aarch64-unknown-linux-gnu --no-fail-fast -p sheaf-cli --bins
+          cargo test --target aarch64-unknown-linux-gnu --no-fail-fast -p sheaf-mcp --bins
+
   tooling:
     name: installer and measurement regressions
     runs-on: ubuntu-latest

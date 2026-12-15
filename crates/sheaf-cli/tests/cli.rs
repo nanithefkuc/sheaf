@@ -9,6 +9,8 @@
 //! reconciliation must fail rather than drop it; it assumes a non-root test
 //! runner (root bypasses permission bits).
 
+#![cfg(target_os = "linux")]
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -1377,6 +1379,76 @@ fn slice_e_secret_scanning_and_purge_with_generation_switch_and_persistent_rules
 
     assert!(run_sheaf(&[&root_arg, "daemon", "stop"]).status.success());
 }
+
+#[test]
+fn up_help_and_mount_flags_include_winfsp_attribution() {
+    let up_help = run_sheaf(&["up", "--help"]);
+    assert!(up_help.status.success(), "up --help failed: {}", stderr_str(&up_help));
+    let out = stdout_str(&up_help);
+    assert!(out.contains("--mount"), "missing --mount in up --help: {out}");
+    assert!(out.contains("--in-place"), "missing --in-place in up --help: {out}");
+    assert!(
+        out.contains("WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos"),
+        "missing WinFsp copyright in up --help: {out}"
+    );
+    assert!(
+        out.contains("https://github.com/winfsp/winfsp"),
+        "missing WinFsp repository URL in up --help: {out}"
+    );
+
+    let recover_help = run_sheaf(&["recover", "--help"]);
+    assert!(recover_help.status.success());
+    assert!(stdout_str(&recover_help).contains("--mount"));
+
+    let doctor_help = run_sheaf(&["doctor", "--help"]);
+    assert!(doctor_help.status.success());
+    assert!(stdout_str(&doctor_help).contains("--mount"));
+}
+
+#[test]
+fn mount_descriptor_redirects_cli_status_to_backing_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backing = tmp.path().join("repo");
+    let mount = tmp.path().join("repo.sheaf-mount");
+    std::fs::create_dir_all(&backing).unwrap();
+    std::fs::write(backing.join("hello.txt"), b"v1\n").unwrap();
+
+    let init = run_sheaf(&["-C", backing.to_str().unwrap(), "--json", "init"]);
+    assert!(init.status.success(), "init failed: {}", stderr_str(&init));
+
+    // Synthesize a read-only separate mount surface pointing at `backing`.
+    std::fs::create_dir_all(mount.join(".sheaf").join("run")).unwrap();
+    std::fs::copy(
+        backing.join(".sheaf").join("FORMAT"),
+        mount.join(".sheaf").join("FORMAT"),
+    )
+    .unwrap();
+    std::fs::write(
+        mount.join(".sheaf").join("run").join("mount-v1.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "schema": 1,
+            "topology": "separate",
+            "mount_id": "test",
+            "backing_root": backing.display().to_string(),
+            "visible_root": mount.display().to_string(),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let st = run_sheaf(&["-C", mount.to_str().unwrap(), "--json", "status"]);
+    assert!(st.status.success(), "status via mount failed: {}", stderr_str(&st));
+    let val: Value = serde_json::from_str(&stdout_str(&st)).unwrap();
+    let expected_backing = backing.canonicalize().unwrap();
+    assert_eq!(
+        std::path::PathBuf::from(val["root"].as_str().unwrap())
+            .canonicalize()
+            .unwrap(),
+        expected_backing,
+        "status from mount should resolve to physical backing_root: {val}"
+    );
+}
+
 
 
 

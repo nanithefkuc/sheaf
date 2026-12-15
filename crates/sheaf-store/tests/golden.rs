@@ -38,6 +38,9 @@ fn lock_golden() -> std::sync::MutexGuard<'static, ()> {
 }
 
 fn golden_dir() -> PathBuf {
+    if let Some(override_dir) = std::env::var_os("SHEAF_GOLDEN_DIR") {
+        return PathBuf::from(override_dir);
+    }
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden")
 }
 

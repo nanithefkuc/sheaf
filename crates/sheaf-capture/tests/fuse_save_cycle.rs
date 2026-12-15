@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 //! Deterministic save-cycle tests for the Tier F backend (§4.4).
 //!
 //! These drive the fuser-free logic layer (`FuseVfs`) directly — no FUSE
@@ -26,10 +28,7 @@ use sheaf_capture::fuse::inodes::SetattrRequest;
 use sheaf_capture::fuse::vfs::FuseVfs;
 use sheaf_capture::{CaptureEvent, CaptureOptions, CaptureSink, Provenance};
 
-// Linux x86_64 open flags (tests avoid a libc dev-dependency).
-const O_RDONLY: i32 = 0;
-const O_RDWR: i32 = 2;
-const O_CREAT: i32 = 0o100;
+use libc::{O_CREAT, O_RDONLY, O_RDWR};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 static ENV_LOCK: Mutex<()> = Mutex::new(());

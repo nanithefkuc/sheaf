@@ -42,7 +42,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use sheaf_core::ids::Lsn;
 
-use crate::fs::Fs;
+use crate::fs::{Fs, PublishMode, ensure_dir_durable, publish_file};
 use crate::receipts::IngressReceipt;
 use crate::actors::ActorRecord;
 use crate::record::{Record, RecordCodec};
@@ -131,7 +131,7 @@ impl Snapshot {
         records: &[WalRecord],
         extras: &SnapshotExtras,
     ) -> Result<PathBuf, SnapshotError> {
-        fs.create_dir_all(wal_dir)?;
+        ensure_dir_durable(&**fs, wal_dir)?;
         let mut codec = RecordCodec::new();
         let mut records_region = Vec::new();
         for entry in records {
@@ -169,8 +169,7 @@ impl Snapshot {
         let tmp = wal_dir.join(format!(".{}.tmp", Snapshot::file_name(covered_lsn)));
         fs.write(&tmp, &body)?;
         fs.sync_file(&tmp)?;
-        fs.rename(&tmp, &path)?;
-        fs.sync_dir(wal_dir)?;
+        publish_file(&**fs, &tmp, &path, PublishMode::ReplaceOwned)?;
         Ok(path)
     }
 

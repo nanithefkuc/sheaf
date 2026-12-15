@@ -5,6 +5,8 @@
 //! binary or its staged siblings. Daemon-dependent tests require a staged
 //! `sheafd`.
 
+#![cfg(target_os = "linux")]
+
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};

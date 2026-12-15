@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
-use sheaf_protocol::{PROTOCOL_VERSION, Request, call, socket_path};
+use sheaf_protocol::{PROTOCOL_VERSION, Request, call, endpoint_display};
 use sheaf_store::format::{StoreProbe, probe};
 
 /// MCP protocol version this server speaks.
@@ -871,14 +871,32 @@ fn tool_definitions(config: &ServerConfig) -> Vec<Tool> {
 /// Validates that `path` is a directory containing a supported Sheaf v2 store;
 /// legacy v1 and unknown layouts are strictly refused.
 pub fn validate_v2_root(path: &Path) -> Result<PathBuf, String> {
-    let canonical = path
-        .canonicalize()
-        .map_err(|err| format!("cannot resolve --root {}: {err}", path.display()))?;
+    if let Some(backing) = sheaf_protocol::resolve_mount_backing_root(path) {
+        return validate_v2_root(&backing);
+    }
+    let canonical = match path.canonicalize() {
+        Ok(c) => c,
+        Err(err) => {
+            if path.is_dir() {
+                if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    std::env::current_dir()
+                        .map_err(|e| format!("cannot resolve --root {}: {e}", path.display()))?
+                        .join(path)
+                }
+            } else {
+                return Err(format!("cannot resolve --root {}: {err}", path.display()));
+            }
+        }
+    };
     if !canonical.is_dir() {
         return Err(format!("--root is not a directory: {}", canonical.display()));
     }
     match probe(&canonical) {
-        Ok(StoreProbe::V2 { .. }) => Ok(canonical),
+        Ok(StoreProbe::V2 { .. }) => {
+            Ok(sheaf_protocol::resolve_mount_backing_root(&canonical).unwrap_or(canonical))
+        }
         Ok(StoreProbe::Legacy) => Err(format!(
             "legacy v1 store at {}; sheaf-mcp refuses v1 stores and never falls back to the v1 protocol. Archive it with `sheaf init --archive-legacy`.",
             canonical.join(".sheaf").display()
@@ -897,9 +915,22 @@ pub fn validate_v2_root(path: &Path) -> Result<PathBuf, String> {
 /// Walks upward from `start` to find the nearest Sheaf store root, strictly
 /// refusing legacy v1 or unrecognized stores.
 pub fn find_v2_root(start: &Path) -> Result<PathBuf, String> {
-    let canonical = start
-        .canonicalize()
-        .map_err(|err| format!("cannot resolve root {}: {err}", start.display()))?;
+    let canonical = match start.canonicalize() {
+        Ok(c) => c,
+        Err(err) => {
+            if start.exists() {
+                if start.is_absolute() {
+                    start.to_path_buf()
+                } else {
+                    std::env::current_dir()
+                        .map_err(|e| format!("cannot resolve root {}: {e}", start.display()))?
+                        .join(start)
+                }
+            } else {
+                return Err(format!("cannot resolve root {}: {err}", start.display()));
+            }
+        }
+    };
     let mut cur = if canonical.is_file() {
         canonical
             .parent()
@@ -910,7 +941,9 @@ pub fn find_v2_root(start: &Path) -> Result<PathBuf, String> {
     };
     loop {
         match probe(&cur) {
-            Ok(StoreProbe::V2 { .. }) => return Ok(cur),
+            Ok(StoreProbe::V2 { .. }) => {
+                return Ok(sheaf_protocol::resolve_mount_backing_root(&cur).unwrap_or(cur));
+            }
             Ok(StoreProbe::Legacy) => {
                 return Err(format!(
                     "legacy v1 store at {}; sheaf-mcp refuses v1 stores. Archive it with `sheaf init --archive-legacy`.",
@@ -963,14 +996,23 @@ fn run_loop(pinned_root: Option<&Path>, config: ServerConfig) -> io::Result<()> 
     let mut reader = io::BufReader::new(stdin.lock());
     let stdout = io::stdout();
     let mut stdout = stdout.lock();
+    run_loop_with_io(pinned_root, config, &mut reader, &mut stdout)
+}
+
+fn run_loop_with_io(
+    pinned_root: Option<&Path>,
+    config: ServerConfig,
+    reader: &mut impl Read,
+    stdout: &mut impl Write,
+) -> io::Result<()> {
     let next_id = AtomicU64::new(0);
     let mut registered_roots: HashSet<PathBuf> = HashSet::new();
     loop {
-        match read_message(&mut reader)? {
+        match read_message(reader)? {
             MessageIn::Eof => return Ok(()),
             MessageIn::Overflow => {
                 send_error(
-                    &mut stdout,
+                    stdout,
                     &Value::Null,
                     -32700,
                     &format!(
@@ -981,7 +1023,7 @@ fn run_loop(pinned_root: Option<&Path>, config: ServerConfig) -> io::Result<()> 
             }
             MessageIn::InvalidUtf8 => {
                 send_error(
-                    &mut stdout,
+                    stdout,
                     &Value::Null,
                     -32700,
                     "parse error: input line is not valid UTF-8",
@@ -989,7 +1031,7 @@ fn run_loop(pinned_root: Option<&Path>, config: ServerConfig) -> io::Result<()> 
                 )?;
             }
             MessageIn::Line(line) => dispatch(
-                &mut stdout,
+                stdout,
                 &line,
                 pinned_root,
                 &config,
@@ -1496,7 +1538,7 @@ fn send_tool_error(stdout: &mut impl Write, id: &Value, message: &str) -> io::Re
 }
 
 fn connection_diagnosis(root: &Path, err: &io::Error) -> String {
-    let socket = socket_path(root);
+    let endpoint = endpoint_display(root);
     let hint = match err.kind() {
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
             " (daemon not running; start it with `sheaf daemon start`)"
@@ -1506,9 +1548,13 @@ fn connection_diagnosis(root: &Path, err: &io::Error) -> String {
         }
         _ => "",
     };
+    #[cfg(unix)]
+    let label = "socket";
+    #[cfg(windows)]
+    let label = "endpoint";
     format!(
-        "cannot reach the sheaf daemon: {err}\nsocket: {}{hint}",
-        socket.display()
+        "cannot reach the sheaf daemon: {err}\n{label}: {}{hint}",
+        endpoint.display()
     )
 }
 
@@ -1537,4 +1583,99 @@ fn write_message(stdout: &mut impl Write, message: &Value) -> io::Result<()> {
     serde_json::to_writer(&mut *stdout, message)?;
     stdout.write_all(b"\n")?;
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use sheaf_protocol::{ENDPOINT_FILE, Response};
+    use sheaf_store::fs::RealFs;
+    use sheaf_store::store::Store;
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    #[test]
+    fn connection_diagnosis_names_windows_endpoint_file() {
+        let diag = connection_diagnosis(
+            Path::new(r"C:\repo"),
+            &io::Error::new(io::ErrorKind::NotFound, "missing endpoint"),
+        );
+        assert!(diag.contains("endpoint:"));
+        assert!(diag.contains(ENDPOINT_FILE));
+        assert!(diag.contains("sheaf daemon start"));
+    }
+
+    #[test]
+    fn mcp_stdio_roundtrip_calls_windows_control_pipe() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        Store::init(Arc::new(RealFs), dir.path().to_path_buf()).expect("init store");
+
+        let root = dir.path().to_path_buf();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let handle = std::thread::spawn(move || {
+            let server = sheafd::server::ControlServer::bind(&root).expect("bind pipe");
+            ready_tx.send(()).unwrap();
+            while !stop_srv.load(AtomicOrdering::Relaxed) {
+                server
+                    .serve_pending(&mut |req| match req.method.as_str() {
+                        "status" => Response::ok(
+                            req.id,
+                            json!({ "backend": "windows", "last_lsn": 42 }),
+                        ),
+                        other => Response::err(
+                            req.id,
+                            "method_not_found",
+                            format!("unknown method: {other}"),
+                            None,
+                        ),
+                    })
+                    .expect("serve_pending");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            server.remove_socket();
+        });
+
+        ready_rx.recv().unwrap();
+
+        let input = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sheaf_v2_status","arguments":{}}}"#,
+            "\n",
+        );
+        let mut cursor = io::Cursor::new(input.as_bytes());
+        let mut out = Vec::new();
+        run_loop_with_io(
+            Some(dir.path()),
+            ServerConfig::from_env(false),
+            &mut cursor,
+            &mut out,
+        )
+        .expect("run_loop_with_io");
+
+        stop.store(true, AtomicOrdering::Relaxed);
+        handle.join().unwrap();
+
+        let lines: Vec<Value> = String::from_utf8(out)
+            .expect("utf8 output")
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("valid json response"))
+            .collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(
+            lines[0]["result"]["protocolVersion"],
+            json!(MCP_PROTOCOL_VERSION)
+        );
+        let tools = lines[1]["result"]["tools"].as_array().expect("tools array");
+        assert!(tools.iter().any(|t| t["name"] == "sheaf_v2_status"));
+        assert_eq!(lines[2]["result"]["isError"], json!(false));
+        let structured = &lines[2]["result"]["structuredContent"];
+        assert_eq!(structured["backend"], json!("windows"));
+        assert_eq!(structured["last_lsn"], json!(42));
+    }
 }

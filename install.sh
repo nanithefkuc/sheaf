@@ -144,7 +144,8 @@ check_versions() {
 # Every fsync error propagates and aborts the run non-zero: there is no
 # best-effort fallback, so the fsynced claim is real.
 fsync_dir() {
-  python3 - "$1" <<'PY'
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$1" <<'PY'
 import os, sys
 fd = os.open(sys.argv[1], os.O_RDONLY)
 try:
@@ -152,9 +153,22 @@ try:
 finally:
     os.close(fd)
 PY
+  elif command -v perl >/dev/null 2>&1; then
+    perl -e '
+use strict;
+use warnings;
+use IO::Handle;
+open my $fh, "<", $ARGV[0] or die "open $ARGV[0]: $!\n";
+$fh->sync or die "fsync $ARGV[0]: $!\n";
+close $fh or die "close $ARGV[0]: $!\n";
+' "$1"
+  else
+    die "python3 or perl is required to fsync directory entries"
+  fi
 }
 fsync_tree() {
-  python3 - "$@" <<'PY'
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$@" <<'PY'
 import os, sys
 for root in sys.argv[1:]:
     for dirpath, _dirs, files in os.walk(root):
@@ -170,6 +184,42 @@ for root in sys.argv[1:]:
         finally:
             os.close(fd)
 PY
+  elif command -v perl >/dev/null 2>&1; then
+    perl -e '
+use strict;
+use warnings;
+use IO::Handle;
+sub sync_path {
+  my ($p) = @_;
+  open my $fh, "<", $p or die "open $p: $!\n";
+  $fh->sync or die "fsync $p: $!\n";
+  close $fh or die "close $p: $!\n";
+}
+sub walk {
+  my ($dir) = @_;
+  opendir my $dh, $dir or die "opendir $dir: $!\n";
+  my @entries = readdir $dh;
+  closedir $dh;
+  for my $e (@entries) {
+    next if $e eq "." || $e eq "..";
+    my $p = "$dir/$e";
+    if (-l $p) {
+      next;
+    } elsif (-d $p) {
+      walk($p);
+    } elsif (-f $p) {
+      sync_path($p);
+    }
+  }
+  sync_path($dir);
+}
+for my $root (@ARGV) {
+  walk($root);
+}
+' "$@"
+  else
+    die "python3 or perl is required to fsync staged files"
+  fi
 }
 
 # ---- tracked directory creation --------------------------------------------

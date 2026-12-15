@@ -183,7 +183,18 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             let result = client(cli.root.as_deref())?.call("rewind", Value::Object(params))?;
             report::print_result("rewind", &result, cli.json)
         }
-        Command::Recover { path, txn } => {
+        Command::Recover { path, txn, mount } => {
+            if *mount {
+                if path.is_some() || txn.is_some() {
+                    return Err(CliError::new(
+                        "invalid_args",
+                        "--mount cannot be combined with --path or --txn",
+                    ));
+                }
+                let target_root = root::resolve_mount_target_root(cli.root.as_deref())?;
+                let result = offline::recover_mount(&target_root)?;
+                return report::print_result("mount_recover", &result, cli.json);
+            }
             let mut params = serde_json::Map::new();
             if let Some(path) = path {
                 params.insert("path".to_owned(), json!(path));
@@ -196,7 +207,18 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 protocol::call_read_only(&root, "recover", Value::Object(params))?;
             report::print_result("recover", &result, cli.json)
         }
-        Command::Doctor { repair } => {
+        Command::Doctor { repair, mount } => {
+            if *repair && *mount {
+                return Err(CliError::new(
+                    "invalid_args",
+                    "--repair cannot be combined with --mount",
+                ));
+            }
+            if *mount {
+                let target_root = root::resolve_mount_target_root(cli.root.as_deref())?;
+                let result = offline::doctor_mount(&target_root)?;
+                return report::print_result("mount_doctor", &result, cli.json);
+            }
             let root = root::resolve_store_root(cli.root.as_deref())?;
             if *repair {
                 let result = offline::repair(&root)?;
@@ -491,10 +513,20 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             let result = client(cli.root.as_deref())?.call("purge", Value::Object(params))?;
             report::print_result("purge", &result, cli.json)
         }
-        Command::Up { force } => {
+        Command::Up {
+            mount,
+            in_place,
+            force,
+        } => {
             let mut params = serde_json::Map::new();
             if *force {
                 params.insert("force".to_owned(), json!(true));
+            }
+            if *in_place {
+                params.insert("in_place".to_owned(), json!(true));
+            }
+            if let Some(mount) = mount {
+                params.insert("mount".to_owned(), json!(mount.display().to_string()));
             }
             let result = client(cli.root.as_deref())?.call("up", Value::Object(params))?;
             report::print_result("up", &result, cli.json)

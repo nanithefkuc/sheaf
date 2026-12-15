@@ -22,7 +22,10 @@ use sheaf_core::txn::{DirPlan, FileImage, FilePlan, MaterializeStep, TxnKind, Tx
 use sheaf_store::blobs::BlobStore;
 use sheaf_store::config::StoreConfig;
 use sheaf_store::exec::ExecError;
-use sheaf_store::fs::{FaultFs, Fs, RealFs};
+use sheaf_store::fs::{
+    FaultFs, Fs, PublishMode, ensure_dir_durable, publish_file,
+};
+use sheaf_store::fs::RealFs;
 use sheaf_store::generation;
 use sheaf_store::record::{ConsumeBy, DriftImage, Record};
 use sheaf_store::ImportEntry;
@@ -46,25 +49,31 @@ fn ctx(store: &Store) -> PlanCtx<'_> {
 fn write_disk(fs: &dyn Fs, root: &Path, path: &str, bytes: &[u8], is_symlink: bool, mode: u32) {
     let abs = root.join(path);
     let parent = abs.parent().expect("a root-relative path has a parent");
-    fs.create_dir_all(parent).expect("mkdir");
-    let _ = fs.remove_file(&abs);
+    ensure_dir_durable(fs, parent).expect("mkdir");
+    let name = abs.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
+    let tmp = parent.join(format!(".tmp-write-disk-{name}"));
+    let _ = fs.remove_file(&tmp);
     if is_symlink {
         let target = std::str::from_utf8(bytes).expect("symlink targets are UTF-8 in tests");
-        fs.symlink(Path::new(target), &abs).expect("symlink");
+        fs.symlink(Path::new(target), &tmp).expect("symlink");
     } else {
-        fs.write(&abs, bytes).expect("write");
-        fs.set_mode(&abs, mode).expect("mode");
-        fs.sync_file(&abs).expect("sync file");
+        fs.write(&tmp, bytes).expect("write");
+        fs.set_mode(&tmp, mode).expect("mode");
+        fs.sync_file(&tmp).expect("sync file");
     }
-    fs.sync_dir(parent).expect("sync dir");
+    publish_file(fs, &tmp, &abs, PublishMode::ReplaceOwned).expect("publish");
 }
 
 /// Creates an (empty) tracked directory on disk, as the initial walk finds it.
 fn make_dir(fs: &dyn Fs, root: &Path, path: &str, mode: u32) {
     let abs = root.join(path);
-    fs.create_dir_all(&abs).expect("mkdir");
+    ensure_dir_durable(fs, &abs).expect("mkdir");
     fs.set_mode(&abs, mode).expect("mode");
-    fs.sync_dir(&abs).expect("sync dir");
+    match fs.sync_dir(&abs) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => {}
+        Err(err) => panic!("sync dir: {err}"),
+    }
 }
 
 /// Captures `path` against the bytes already written to disk.

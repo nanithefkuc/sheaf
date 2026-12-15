@@ -1,8 +1,9 @@
 # Sheaf for Neovim
 
 Neovim integration for **Sheaf v2**. Talks directly to
-`sheafd` over `.sheaf/run/control-v2.sock` using Neovim's built-in `vim.uv`
-Unix-domain-socket transport — zero external Lua dependencies, no CLI
+`sheafd` over `.sheaf/run/control-v2.sock` (or Windows named pipe via
+`.sheaf/run/control-v2.endpoint`) using Neovim's built-in `vim.uv`
+transport — zero external Lua dependencies, no CLI
 subprocess spawning on read/mutation hot paths.
 
 ## Requirements
@@ -71,3 +72,7 @@ Run the end-to-end headless Neovim test suite against a live v2 `sheafd`:
 # or point at a specific binary directory:
 SHEAF_TEST_BIN_DIR=~/.local/share/sheaf-staged/bin/current ./editors/neovim/tests/run_tests.sh
 ```
+
+Optional Windows Tier F (`:SheafUp`) dynamically uses
+[WinFsp](https://github.com/winfsp/winfsp):
+`WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos`.

@@ -11,7 +11,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
-use sheaf_protocol::{PROTOCOL_VERSION, Request, call, socket_path};
+use sheaf_protocol::{PROTOCOL_VERSION, Request, call, endpoint_display};
 
 use crate::error::CliError;
 use crate::report;
@@ -34,7 +34,7 @@ pub fn start(
                 "already_running",
                 format!(
                     "a sheafd daemon is already answering at {}",
-                    socket_path(root).display()
+                    endpoint_display(root).display()
                 ),
             ));
         }
@@ -76,11 +76,19 @@ pub fn start(
         }
         match handshake(root) {
             Ok(()) => {
+                #[cfg(unix)]
                 let ready_report = json!({
                     "ready": true,
                     "pid": child.id(),
                     "root": root.display().to_string(),
-                    "socket": socket_path(root).display().to_string(),
+                    "socket": endpoint_display(root).display().to_string(),
+                });
+                #[cfg(windows)]
+                let ready_report = json!({
+                    "ready": true,
+                    "pid": child.id(),
+                    "root": root.display().to_string(),
+                    "endpoint": endpoint_display(root).display().to_string(),
                 });
                 report::print_result("daemon_start", &ready_report, json_mode)?;
                 return Ok(());
@@ -140,8 +148,6 @@ fn rotate_daemon_log_if_large(log_path: &Path) {
 /// CLI's stdio: an inherited pipe would stay open for the daemon's lifetime
 /// and block any caller reading the CLI's output to EOF.
 fn spawn_sheafd(sheafd: &Path, root: &Path) -> Result<Child, CliError> {
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::os::unix::process::CommandExt;
     let run_dir = root.join(".sheaf").join("run");
     let log_path = run_dir.join("sheafd.log");
     let log_err = |err: std::io::Error| {
@@ -149,25 +155,38 @@ fn spawn_sheafd(sheafd: &Path, root: &Path) -> Result<Child, CliError> {
     };
     std::fs::create_dir_all(&run_dir).map_err(log_err)?;
     rotate_daemon_log_if_large(&log_path);
-    let log = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(&log_path)
-        .map_err(log_err)?;
+    let mut log_opts = std::fs::OpenOptions::new();
+    log_opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        log_opts.mode(0o600);
+    }
+    let log = log_opts.open(&log_path).map_err(log_err)?;
     let log_stderr = log.try_clone().map_err(log_err)?;
-    Command::new(sheafd)
-        .arg("run")
+    let mut cmd = Command::new(sheafd);
+    cmd.arg("run")
         .arg("--root")
         .arg(root)
         .arg("--backend")
         .arg("watcher")
         .stdin(Stdio::null())
         .stdout(log)
-        .stderr(log_stderr)
-        .process_group(0)
-        .spawn()
-        .map_err(|err| {
+        .stderr(log_stderr);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Detach from console CTRL events and suppress creating a console window.
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    }
+    cmd.spawn().map_err(|err| {
             CliError::new(
                 "io",
                 format!("failed to spawn {}: {err}", sheafd.display()),
@@ -196,7 +215,7 @@ fn handshake(root: &Path) -> Result<(), CliError> {
             "protocol_version",
             format!(
                 "control endpoint at {} answered protocol v{}, expected v{}",
-                socket_path(root).display(),
+                endpoint_display(root).display(),
                 response.version,
                 PROTOCOL_VERSION
             ),
@@ -206,11 +225,16 @@ fn handshake(root: &Path) -> Result<(), CliError> {
 }
 
 /// The `sheafd` staged next to this `sheaf` executable.
+#[cfg(unix)]
+const SHEAFD_BIN: &str = "sheafd";
+#[cfg(windows)]
+const SHEAFD_BIN: &str = "sheafd.exe";
+
 fn sibling_sheafd() -> Result<PathBuf, CliError> {
     let exe = std::env::current_exe()
         .map_err(|e| CliError::new("io", format!("cannot locate this binary: {e}")))?;
     let dir = exe
         .parent()
         .ok_or_else(|| CliError::new("io", "cannot locate binary directory"))?;
-    Ok(dir.join("sheafd"))
+    Ok(dir.join(SHEAFD_BIN))
 }

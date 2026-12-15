@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 //! Watcher backend tests (Tier W, design §4.1).
 //!
 //! SYNTHETIC syscall sequences: these tests drive the watcher with
@@ -869,7 +871,7 @@ fn periodic_stat_reconcile_catches_mmap_writer() {
     // the event path would capture — defeating the point that only the
     // periodic stat reconciliation catches mmap writers.
     let fd = unsafe {
-        let fd = libc::open(path_c.as_ptr() as *const i8, libc::O_RDWR);
+        let fd = libc::open(path_c.as_ptr(), libc::O_RDWR);
         assert!(fd >= 0, "open for mmap");
         fd
     };

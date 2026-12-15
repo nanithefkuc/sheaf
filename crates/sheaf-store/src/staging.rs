@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use sheaf_core::ids::TxnId;
 
 use crate::blobs::BlobStore;
-use crate::fs::Fs;
+use crate::fs::{Fs, PublishMode, ensure_dir_durable, publish_file, write_new_durable};
 use crate::record::DriftImage;
 use crate::worktree::Worktree;
 
@@ -131,7 +131,7 @@ impl Staging {
 
     /// The slot path for step `step` of `txn`: `.sheaf-txn-<txn>/<step>`.
     pub fn slot_path(&self, txn: TxnId, step: u32) -> PathBuf {
-        self.root.join(self.slot_relpath(txn, step).as_str())
+        sheaf_core::path_policy::join_rel_path(&self.root, &self.slot_relpath(txn, step))
     }
 
     /// The slot as a worktree-relative path, for observation and
@@ -139,6 +139,28 @@ impl Staging {
     pub fn slot_relpath(&self, txn: TxnId, step: u32) -> sheaf_core::dirop::RelPath {
         sheaf_core::dirop::RelPath::new(format!("{STAGING_PREFIX}{txn}/{step}"))
             .expect("a staging slot path is always a valid relative path")
+    }
+
+    /// The guarded-displacement staged post-image slot (`<step>.new`).
+    pub fn slot_new_relpath(&self, txn: TxnId, step: u32) -> sheaf_core::dirop::RelPath {
+        sheaf_core::dirop::RelPath::new(format!("{STAGING_PREFIX}{txn}/{step}.new"))
+            .expect("a staging slot path is always a valid relative path")
+    }
+
+    /// The guarded-displacement displaced-original slot (`<step>.old`).
+    pub fn slot_old_relpath(&self, txn: TxnId, step: u32) -> sheaf_core::dirop::RelPath {
+        sheaf_core::dirop::RelPath::new(format!("{STAGING_PREFIX}{txn}/{step}.old"))
+            .expect("a staging slot path is always a valid relative path")
+    }
+
+    /// The guarded-displacement staged post-image path (`.sheaf-txn-<txn>/<step>.new`).
+    pub fn slot_new_path(&self, txn: TxnId, step: u32) -> PathBuf {
+        sheaf_core::path_policy::join_rel_path(&self.root, &self.slot_new_relpath(txn, step))
+    }
+
+    /// The guarded-displacement displaced-original path (`.sheaf-txn-<txn>/<step>.old`).
+    pub fn slot_old_path(&self, txn: TxnId, step: u32) -> PathBuf {
+        sheaf_core::path_policy::join_rel_path(&self.root, &self.slot_old_relpath(txn, step))
     }
 
     /// Relatively expresses the slot under the worktree root, for logging.
@@ -151,7 +173,7 @@ impl Staging {
     /// step 2). An existing entry refuses the plan.
     pub fn reserve(&self, owner: &StagingOwner) -> Result<PathBuf, StagingError> {
         let dir = self.dir_path(owner.txn);
-        match self.fs.create_dir(&dir) {
+        match self.fs.create_dir_durable(&dir) {
             Ok(()) => {}
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                 return Err(StagingError::Occupied { txn: owner.txn })
@@ -159,10 +181,6 @@ impl Staging {
             Err(err) => return Err(err.into()),
         }
         self.write_owner(&dir, owner)?;
-        // fsync the OWNER file with its parent (the staging directory) and the
-        // staging directory with the worktree root.
-        self.fs.sync_dir(&dir)?;
-        self.fs.sync_dir(&self.root)?;
         Ok(dir)
     }
 
@@ -236,13 +254,13 @@ impl Staging {
 
     fn write_owner(&self, dir: &Path, owner: &StagingOwner) -> Result<(), StagingError> {
         let path = dir.join(OWNER_FILE);
+        let tmp = dir.join(format!(".{OWNER_FILE}.tmp"));
         let bytes = postcard::to_allocvec(owner)
             .map_err(|err| StagingError::BadOwner {
                 path: path.clone(),
                 reason: err.to_string(),
             })?;
-        self.fs.write(&path, &bytes)?;
-        self.fs.sync_file(&path)?;
+        write_new_durable(&*self.fs, &tmp, &path, &bytes)?;
         Ok(())
     }
 
@@ -320,7 +338,7 @@ impl Staging {
         artifact: &RecoveryArtifact,
     ) -> Result<PathBuf, StagingError> {
         let orphans = self.orphans_dir();
-        self.fs.create_dir_all(&orphans)?;
+        ensure_dir_durable(&*self.fs, &orphans)?;
         let manifest = OrphanManifest {
             txn: artifact.txn,
             owner: artifact.owner,
@@ -358,7 +376,7 @@ impl Staging {
                 format!("orphan-{}-{ns}-{attempt}", artifact.txn)
             };
             let candidate = orphans.join(name);
-            match self.fs.rename_noreplace(&artifact.dir, &candidate) {
+            match publish_file(&*self.fs, &artifact.dir, &candidate, PublishMode::NoReplace) {
                 Ok(()) => break candidate,
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists && attempt < 1000 => {
                     attempt += 1;
@@ -368,12 +386,8 @@ impl Staging {
         };
         // The typed manifest rides inside the preserved directory.
         let manifest_path = dest.join(ORPHAN_MANIFEST_FILE);
-        self.fs.write(&manifest_path, &bytes)?;
-        self.fs.sync_file(&manifest_path)?;
-        // fsync both directories: the archive side and the side the orphan
-        // left (§3.9).
-        self.fs.sync_dir(&orphans)?;
-        self.fs.sync_dir(&self.root)?;
+        let manifest_tmp = dest.join(format!(".{ORPHAN_MANIFEST_FILE}.tmp"));
+        write_new_durable(&*self.fs, &manifest_tmp, &manifest_path, &bytes)?;
         Ok(dest)
     }
 
@@ -448,18 +462,13 @@ impl Staging {
             let Some(rel) = entry
                 .strip_prefix(&self.root)
                 .ok()
-                .and_then(|r| {
-                    sheaf_core::dirop::RelPath::new(r.to_string_lossy().into_owned()).ok()
-                })
+                .and_then(|r| sheaf_core::path_policy::normalize_native_rel_path(r).ok())
             else {
                 continue;
             };
             let image = worktree.drift_image(&rel, _blobs)?;
             if recoverable(&entry, &image) {
-                self.fs.remove_file(&entry)?;
-                if let Some(parent) = entry.parent() {
-                    let _ = self.fs.sync_dir(parent);
-                }
+                self.fs.remove_file_durable(&entry)?;
                 removed.push(entry);
             }
             // Unmatched entries are retained in place (§3.9).
@@ -472,9 +481,8 @@ impl Staging {
             .filter(|entry| entry.file_name().and_then(|n| n.to_str()) != Some(OWNER_FILE))
             .count();
         if leftover == 0 {
-            let _ = self.fs.remove_file(&dir.join(OWNER_FILE));
-            let _ = self.fs.remove_dir(&dir);
-            let _ = self.fs.sync_dir(&self.root);
+            let _ = self.fs.remove_file_durable(&dir.join(OWNER_FILE));
+            let _ = self.fs.remove_dir_durable(&dir);
         }
         Ok(removed)
     }

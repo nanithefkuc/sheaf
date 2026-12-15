@@ -55,10 +55,8 @@
 
 use std::{
     collections::BTreeMap,
-    ffi::OsStr,
     fs,
     io::{self, Read, Write},
-    os::unix::ffi::OsStrExt,
     path::{Component, Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -111,8 +109,53 @@ fn now_nanos() -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(unix)]
+fn encode_rel_path(rel: &Path) -> io::Result<Vec<u8>> {
+    use std::os::unix::ffi::OsStrExt;
+    Ok(rel.as_os_str().as_bytes().to_vec())
+}
+
+#[cfg(windows)]
+fn encode_rel_path(rel: &Path) -> io::Result<Vec<u8>> {
+    let text = rel.as_os_str().to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ring path is not valid UTF-8 on Windows",
+        )
+    })?;
+    Ok(text.replace('\\', "/").into_bytes())
+}
+
+#[cfg(unix)]
+fn decode_rel_path(bytes: &[u8]) -> io::Result<PathBuf> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    Ok(PathBuf::from(OsStr::from_bytes(bytes)))
+}
+
+#[cfg(windows)]
+fn decode_rel_path(bytes: &[u8]) -> io::Result<PathBuf> {
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidData, "ring entry path is not valid UTF-8")
+    })?;
+    Ok(PathBuf::from(text))
+}
+
 fn stem_for(rel: &Path) -> String {
-    hash_hex(&hash_bytes(rel.as_os_str().as_encoded_bytes()))
+    #[cfg(unix)]
+    {
+        hash_hex(&hash_bytes(rel.as_os_str().as_encoded_bytes()))
+    }
+    #[cfg(windows)]
+    {
+        let normalized: Vec<u8> = rel
+            .as_os_str()
+            .as_encoded_bytes()
+            .iter()
+            .map(|&b| if b == b'\\' { b'/' } else { b })
+            .collect();
+        hash_hex(&hash_bytes(&normalized))
+    }
 }
 
 /// Whether `stem` is a ring-generated entry stem: 64 lowercase hex digits.
@@ -120,12 +163,51 @@ fn is_hex_stem(stem: &str) -> bool {
     stem.len() == 64 && stem.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
-fn sync_dir(dir: &Path) -> io::Result<()> {
-    match fs::File::open(dir) {
-        Ok(f) => f.sync_all(),
-        // Some platforms/filesystems refuse directory descriptors; the rename
-        // itself is still atomic.
-        Err(_) => Ok(()),
+#[cfg(unix)]
+fn publish_replace(src: &Path, dest: &Path) -> io::Result<()> {
+    fs::rename(src, dest)?;
+    if let Some(dir) = dest.parent() {
+        match fs::File::open(dir) {
+            Ok(f) => f.sync_all()?,
+            // Some filesystems refuse directory descriptors; rename itself is still atomic.
+            Err(_) => {}
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn publish_replace(src: &Path, dest: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+
+    fn to_wide_nul(path: &Path) -> io::Result<Vec<u16>> {
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path contains NUL",
+            ));
+        }
+        wide.push(0);
+        Ok(wide)
+    }
+
+    let src_w = to_wide_nul(src)?;
+    let dst_w = to_wide_nul(dest)?;
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
     }
 }
 
@@ -134,11 +216,26 @@ fn atomic_write(dest: &Path, bytes: &[u8]) -> io::Result<()> {
         fs::create_dir_all(parent)?;
     }
     let tmp = dest.with_extension("tmp");
-    fs::write(&tmp, bytes)?;
-    let f = fs::File::open(&tmp)?;
-    f.sync_all()?;
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp)?;
+    let result = (|| -> io::Result<()> {
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = result {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
     drop(f);
-    fs::rename(&tmp, dest)?;
+    if let Err(err) = publish_replace(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -198,7 +295,7 @@ fn write_envelope(
     bytes: &[u8],
     last_access: u64,
 ) -> io::Result<()> {
-    let path_bytes = rel.as_os_str().as_encoded_bytes();
+    let path_bytes = encode_rel_path(rel)?;
     let path_len = u32::try_from(path_bytes.len()).map_err(|_| {
         io::Error::new(io::ErrorKind::InvalidInput, "ring path too long")
     })?;
@@ -232,7 +329,7 @@ fn write_envelope(
         header[28..60].copy_from_slice(&digest);
         // Reserved bytes stay zero.
         file.write_all(&header)?;
-        file.write_all(path_bytes)?;
+        file.write_all(&path_bytes)?;
         file.write_all(bytes)?; // borrowed payload: no duplicate content Vec
         file.sync_all()?;
         Ok(())
@@ -242,8 +339,7 @@ fn write_envelope(
         return Err(e);
     }
     drop(file);
-    fs::rename(&temp, &final_path)?;
-    sync_dir(dir)?;
+    publish_replace(&temp, &final_path)?;
     Ok(())
 }
 
@@ -283,7 +379,7 @@ fn read_verified(
             e
         }
     })?;
-    let rel = PathBuf::from(OsStr::from_bytes(&path_bytes));
+    let rel = decode_rel_path(&path_bytes)?;
     if rel.as_os_str().is_empty() || rel.is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -425,7 +521,7 @@ impl RecoveryRing {
                 e
             }
         })?;
-        let rel = PathBuf::from(OsStr::from_bytes(&path_bytes));
+        let rel = decode_rel_path(&path_bytes)?;
         if rel.as_os_str().is_empty() || rel.is_absolute() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

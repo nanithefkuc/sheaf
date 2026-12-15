@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use sheaf_core::blob::{BlobError, BlobHash, BlobSource, hash_bytes, hash_hex};
 
-use crate::fs::Fs;
+use crate::fs::{Fs, PublishMode, PublishMove, ensure_dir_durable, publish_file};
 
 /// Default zstd level for blob compression (`[storage].zstd_level`, §6.2).
 pub const DEFAULT_ZSTD_LEVEL: i32 = 3;
@@ -107,7 +107,7 @@ impl BlobStore {
         let dir = path
             .parent()
             .expect("blob path always has a shard directory");
-        self.fs.create_dir_all(dir)?;
+        ensure_dir_durable(&*self.fs, dir)?;
         let compressed = zstd::bulk::compress(bytes, self.zstd_level)
             .map_err(|err| BlobStoreError::Compression(err.to_string()))?;
         let hex = hash_hex(&hash);
@@ -115,10 +115,7 @@ impl BlobStore {
         let tmp = dir.join(format!(".tmp-{hex}-{nonce}"));
         self.fs.write(&tmp, &compressed)?;
         self.fs.sync_file(&tmp)?;
-        self.fs.rename(&tmp, &path)?;
-        // The entry in the shard directory, then the shard's entry in `blobs/`.
-        self.fs.sync_dir(dir)?;
-        self.fs.sync_dir(&self.root)?;
+        publish_file(&*self.fs, &tmp, &path, PublishMode::ReplaceOwned)?;
         Ok(hash)
     }
 
@@ -204,7 +201,7 @@ impl<'a> BlobBatch<'a> {
             .expect("blob path always has a shard directory")
             .to_path_buf();
         if self.created_shards.insert(dir.clone()) {
-            self.store.fs.create_dir_all(&dir)?;
+            ensure_dir_durable(&*self.store.fs, &dir)?;
         }
         let compressed = zstd::bulk::compress(bytes, self.store.zstd_level)
             .map_err(|err| BlobStoreError::Compression(err.to_string()))?;
@@ -231,23 +228,25 @@ impl<'a> BlobBatch<'a> {
             self.store.fs.sync_file(tmp)?;
         }
         // 2. Atomically publish each synced temp file into its shard dir.
-        for (tmp, path, dir) in self.pending.drain(..) {
-            self.store.fs.rename(&tmp, &path)?;
+        let batch: Vec<(PathBuf, PathBuf, PathBuf)> = self.pending.drain(..).collect();
+        let moves: Vec<PublishMove<'_>> = batch
+            .iter()
+            .map(|(tmp, path, _)| PublishMove {
+                from: tmp.as_path(),
+                to: path.as_path(),
+                mode: PublishMode::ReplaceOwned,
+            })
+            .collect();
+        self.store.fs.publish_moves(&moves)?;
+        for (_, _, dir) in batch {
             self.touched_shards.insert(dir);
         }
         Ok(())
     }
 
-    /// Syncs any remaining temp files, renames them into place, and syncs
-    /// every touched shard directory plus `blobs/` once.
+    /// Syncs any remaining temp files and publishes them durably into place.
     pub fn finish(mut self) -> Result<(), BlobStoreError> {
         self.flush_pending()?;
-        if !self.touched_shards.is_empty() {
-            for dir in &self.touched_shards {
-                self.store.fs.sync_dir(dir)?;
-            }
-            self.store.fs.sync_dir(&self.store.root)?;
-        }
         Ok(())
     }
 }

@@ -23,7 +23,9 @@ pub fn print_result(label: &str, value: &Value, json_mode: bool) -> Result<(), C
         "diff" => format_diff(value),
         "doctor" => format_doctor(value),
         "doctor_repair" => format_doctor_repair(value),
+        "mount_doctor" => format_mount_doctor(value),
         "recover" => format_recover(value),
+        "mount_recover" => format_mount_recover(value),
         "chapter" => format_chapter(value),
         "undo" | "redo" | "rewind" => format_mutation(value),
         "compact" => format_compact(value),
@@ -141,11 +143,19 @@ fn format_status(value: &Value) -> String {
         None | Some(Value::Null) => lines.push("mount:     none".to_owned()),
         Some(mount) => {
             let mounted = mount.get("mounted").and_then(Value::as_bool).unwrap_or(false);
-            let unmounting = mount.get("unmounting").and_then(Value::as_bool).unwrap_or(false);
-            lines.push(format!(
-                "mount:     fuse (mounted: {}, unmounting: {unmounting})",
-                yes_no(&Value::Bool(mounted))
-            ));
+            if let Some(topology) = get_str(mount, "topology") {
+                let mount_root = get_str(mount, "mount_root").unwrap_or("-");
+                lines.push(format!(
+                    "mount:     winfsp ({topology}, mounted: {}, root: {mount_root})",
+                    yes_no(&Value::Bool(mounted))
+                ));
+            } else {
+                let unmounting = mount.get("unmounting").and_then(Value::as_bool).unwrap_or(false);
+                lines.push(format!(
+                    "mount:     fuse (mounted: {}, unmounting: {unmounting})",
+                    yes_no(&Value::Bool(mounted))
+                ));
+            }
         }
     }
     if let Some(capture) = value.get("capture") {
@@ -712,6 +722,15 @@ fn format_up(value: &Value) -> String {
     if let Some(backend) = get_str(value, "backend") {
         lines.push(format!("backend: {backend}"));
     }
+    if let Some(topology) = get_str(value, "topology") {
+        lines.push(format!("topology: {topology}"));
+    }
+    if let Some(mount_root) = get_str(value, "mount_root") {
+        lines.push(format!("mount root: {mount_root}"));
+    }
+    if let Some(backing_root) = get_str(value, "backing_root") {
+        lines.push(format!("backing root: {backing_root}"));
+    }
     if let Some(pid) = value.get("watchdog_pid") {
         lines.push(format!("watchdog pid: {pid}"));
     }
@@ -735,6 +754,12 @@ fn format_down(value: &Value) -> String {
     if let Some(backend) = get_str(value, "backend") {
         lines.push(format!("backend:   {backend}"));
     }
+    if let Some(topology) = get_str(value, "topology") {
+        lines.push(format!("topology:  {topology}"));
+    }
+    if let Some(prev_mount) = get_str(value, "previous_mount_root") {
+        lines.push(format!("mount was: {prev_mount}"));
+    }
     if let Some(lazy) = value.get("lazy") {
         lines.push(format!("lazy:      {}", yes_no(lazy)));
     }
@@ -745,6 +770,63 @@ fn format_down(value: &Value) -> String {
         return fallback(value);
     }
     lines.join("\n")
+}
+
+fn format_mount_recover(value: &Value) -> String {
+    let mut lines = Vec::new();
+    if let Some(root) = get_str(value, "root") {
+        lines.push(format!("root:      {root}"));
+    }
+    if let Some(status) = get_str(value, "status") {
+        lines.push(format!("status:    {status}"));
+    }
+    if let Some(recovered) = value.get("recovered") {
+        lines.push(format!("recovered: {}", yes_no(recovered)));
+    }
+    if let Some(mount_id) = get_str(value, "mount_id") {
+        lines.push(format!("mount id:  {mount_id}"));
+    }
+    if let Some(parked) = get_str(value, "parked_path") {
+        lines.push(format!("parked:    {parked}"));
+    }
+    if let Some(note) = get_str(value, "note") {
+        lines.push(format!("note:      {note}"));
+    }
+    if lines.is_empty() {
+        fallback(value)
+    } else {
+        lines.join("\n")
+    }
+}
+
+fn format_mount_doctor(value: &Value) -> String {
+    let mut lines = Vec::new();
+    if let Some(root) = get_str(value, "root") {
+        lines.push(format!("root:    {root}"));
+    }
+    if let Some(winfsp) = value.get("winfsp") {
+        let installed = yes_no(&winfsp.get("installed").cloned().unwrap_or(Value::Null));
+        let ver = get_str(winfsp, "version").unwrap_or("-");
+        lines.push(format!("winfsp:  installed={installed} version={ver}"));
+        if let Some(err) = get_str(winfsp, "error") {
+            lines.push(format!("  note:  {err}"));
+        }
+    }
+    if let Some(ledger) = value.get("in_place_ledger") {
+        let present = yes_no(&ledger.get("present").cloned().unwrap_or(Value::Null));
+        lines.push(format!("ledger:  present={present}"));
+        if let Some(phase) = ledger.get("phase").and_then(Value::as_str) {
+            lines.push(format!("  phase: {phase}"));
+        }
+        if let Some(parked) = get_str(ledger, "parked_path") {
+            lines.push(format!("  parked: {parked}"));
+        }
+    }
+    if lines.is_empty() {
+        fallback(value)
+    } else {
+        lines.join("\n")
+    }
 }
 
 fn format_shutdown(value: &Value) -> String {

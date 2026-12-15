@@ -28,6 +28,15 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+pub mod endpoint;
+#[cfg(windows)]
+mod pipe_windows;
+pub use endpoint::{
+    ENDPOINT_FILE, ENDPOINT_SCHEMA, EndpointError, MAX_ENDPOINT_BYTES, MOUNT_DESCRIPTOR_FILE,
+    WINDOWS_PIPE_TRANSPORT, WindowsEndpoint, endpoint_display, endpoint_file_path,
+    resolve_mount_backing_root,
+};
+
 /// The only protocol version this crate speaks.
 pub const PROTOCOL_VERSION: u32 = 2;
 
@@ -168,6 +177,14 @@ pub fn socket_path(root: &Path) -> PathBuf {
 /// [`PROTOCOL_VERSION`] is an explicit [`io::ErrorKind::InvalidData`] error:
 /// there is no mixed v1/v2 fallback. A missing socket (`ENOENT`) means no
 /// daemon is running for this root.
+/// Send one request to the daemon at `root` and read the response.
+///
+/// Applies [`DEADLINE`] to both directions and refuses frames larger than
+/// [`MAX_FRAME_BYTES`]. A response whose `version` is not
+/// [`PROTOCOL_VERSION`] is an explicit [`io::ErrorKind::InvalidData`] error:
+/// there is no mixed v1/v2 fallback. A missing socket (`ENOENT`) means no
+/// daemon is running for this root.
+#[cfg(unix)]
 pub fn call(root: &Path, request: &Request) -> io::Result<Response> {
     use std::os::unix::net::UnixStream;
     let path = socket_path(root);
@@ -209,6 +226,33 @@ pub fn call(root: &Path, request: &Request) -> io::Result<Response> {
     Ok(response)
 }
 
+#[cfg(windows)]
+pub fn call(root: &Path, request: &Request) -> io::Result<Response> {
+    pipe_windows::call(root, request)
+}
+
+/// Returns `true` when no daemon control listener appears active at `root`.
+///
+/// Only `NotFound` / `ConnectionRefused` (or, on Windows, a valid discovery
+/// file pointing to a pipe with no listener) returns `true`. Corrupt endpoint
+/// files and live listeners return `false`.
+pub fn probe_endpoint_absent(root: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        match std::os::unix::net::UnixStream::connect(socket_path(root)) {
+            Ok(_) => false,
+            Err(err) => matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ),
+        }
+    }
+    #[cfg(windows)]
+    {
+        pipe_windows::probe_endpoint_absent(root)
+    }
+}
+
 /// Read one newline-terminated frame from `reader`.
 ///
 /// Returns the frame bytes without the trailing newline. Refuses a frame
@@ -221,7 +265,13 @@ pub fn call(root: &Path, request: &Request) -> io::Result<Response> {
 /// the budget; chunked reads (one syscall per buffer, not per byte) keep
 /// the syscall count low.
 pub fn read_frame(reader: &mut impl Read) -> io::Result<Vec<u8>> {
-    let deadline = Instant::now() + DEADLINE;
+    read_frame_with_deadline(reader, Instant::now() + DEADLINE)
+}
+
+pub(crate) fn read_frame_with_deadline(
+    reader: &mut impl Read,
+    deadline: Instant,
+) -> io::Result<Vec<u8>> {
     let mut out: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 8192];
     // Bytes of `out` already scanned for a newline.
@@ -229,7 +279,19 @@ pub fn read_frame(reader: &mut impl Read) -> io::Result<Vec<u8>> {
     loop {
         if let Some(pos) = out[scanned..].iter().position(|&b| b == b'\n') {
             let pos = scanned + pos;
+            if pos + 1 > MAX_FRAME_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("control frame exceeds {MAX_FRAME_BYTES} bytes"),
+                ));
+            }
             out.truncate(pos);
+            if out.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "control frame must not be empty",
+                ));
+            }
             return Ok(out);
         }
         scanned = out.len();
@@ -246,7 +308,8 @@ pub fn read_frame(reader: &mut impl Read) -> io::Result<Vec<u8>> {
                 "control frame read exceeded the total deadline",
             ));
         }
-        let read = reader.read(&mut chunk)?;
+        let max_read = (MAX_FRAME_BYTES - out.len()).min(chunk.len());
+        let read = reader.read(&mut chunk[..max_read])?;
         if read == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -259,11 +322,11 @@ pub fn read_frame(reader: &mut impl Read) -> io::Result<Vec<u8>> {
 
 /// Write one newline-terminated frame of `value`'s JSON to `writer`.
 ///
-/// Refuses to write a frame larger than [`MAX_FRAME_BYTES`].
+/// Refuses to write a frame larger than [`MAX_FRAME_BYTES`] (including `\n`).
 pub fn write_frame(writer: &mut impl Write, value: &impl serde::Serialize) -> io::Result<()> {
     let mut frame = serde_json::to_vec(value)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-    if frame.len() >= MAX_FRAME_BYTES {
+    if frame.len() + 1 > MAX_FRAME_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("control frame exceeds {MAX_FRAME_BYTES} bytes"),
@@ -275,8 +338,8 @@ pub fn write_frame(writer: &mut impl Write, value: &impl serde::Serialize) -> io
     Ok(())
 }
 
-fn write_line(writer: &mut impl Write, frame: &[u8]) -> io::Result<()> {
-    if frame.len() + 1 >= MAX_FRAME_BYTES {
+pub(crate) fn write_line(writer: &mut impl Write, frame: &[u8]) -> io::Result<()> {
+    if frame.len() + 1 > MAX_FRAME_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("control frame exceeds {MAX_FRAME_BYTES} bytes"),
@@ -332,6 +395,38 @@ mod tests {
     /// the peer reads the request frame, then writes `response_frame`
     /// verbatim. Returns the result of one [`call`]. The root is isolated
     /// under the system temp dir and removed on every path.
+    #[test]
+    fn frame_exact_cap_and_empty_frame_rules() {
+        let max_line = vec![b'x'; MAX_FRAME_BYTES - 1];
+        let mut wire = Vec::new();
+        write_line(&mut wire, &max_line).unwrap();
+        assert_eq!(wire.len(), MAX_FRAME_BYTES);
+        let mut cursor = Cursor::new(wire);
+        assert_eq!(read_frame(&mut cursor).unwrap().len(), MAX_FRAME_BYTES - 1);
+
+        let too_long_line = vec![b'x'; MAX_FRAME_BYTES];
+        let mut sink = Vec::new();
+        assert_eq!(
+            write_line(&mut sink, &too_long_line).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(sink.is_empty());
+
+        let mut too_long_wire = too_long_line;
+        too_long_wire.push(b'\n');
+        assert_eq!(
+            read_frame(&mut Cursor::new(too_long_wire)).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let mut empty_cursor = Cursor::new(b"\n".to_vec());
+        assert_eq!(
+            read_frame(&mut empty_cursor).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[cfg(unix)]
     fn call_against_scripted_peer(tag: &str, response_frame: Vec<u8>) -> io::Result<Response> {
         let root = std::env::temp_dir().join(format!(
             "sheaf-protocol-qa-{}-{}",
@@ -355,6 +450,7 @@ mod tests {
         result
     }
 
+    #[cfg(unix)]
     #[test]
     fn call_refuses_a_foreign_protocol_version() {
         // A responder speaking another protocol version on the v2 socket is
@@ -377,6 +473,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn call_refuses_a_malformed_response() {
         let err = call_against_scripted_peer("malformed-response", b"not json\n".to_vec())

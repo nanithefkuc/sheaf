@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use sheaf_core::ids::Lsn;
 
-use crate::fs::Fs;
+use crate::fs::{Fs, PublishMode, ensure_dir_durable, publish_file};
 
 /// Name of the authoritative-generation pointer inside `.sheaf/`.
 pub const CURRENT_FILE: &str = "CURRENT";
@@ -119,13 +119,12 @@ pub fn write_generation(
     gen_dir: &Path,
     header: &GenerationHeader,
 ) -> Result<(), GenerationError> {
-    fs.create_dir_all(gen_dir)?;
+    ensure_dir_durable(&**fs, gen_dir)?;
     let path = gen_dir.join(GENERATION_FILE);
     let tmp = gen_dir.join(format!("{GENERATION_FILE}.tmp"));
     fs.write(&tmp, &header.encode())?;
     fs.sync_file(&tmp)?;
-    fs.rename(&tmp, &path)?;
-    fs.sync_dir(gen_dir)?;
+    publish_file(&**fs, &tmp, &path, PublishMode::ReplaceOwned)?;
     Ok(())
 }
 
@@ -179,8 +178,7 @@ pub fn switch_current(fs: &Arc<dyn Fs>, sheaf: &Path, name: &str) -> Result<(), 
     let tmp = sheaf.join(format!("{CURRENT_FILE}.tmp"));
     fs.write(&tmp, format!("{name}\n").as_bytes())?;
     fs.sync_file(&tmp)?;
-    fs.rename(&tmp, &path)?;
-    fs.sync_dir(sheaf)?;
+    publish_file(&**fs, &tmp, &path, PublishMode::ReplaceOwned)?;
     Ok(())
 }
 
@@ -212,12 +210,10 @@ pub fn create_generation(
     header: &GenerationHeader,
 ) -> Result<PathBuf, GenerationError> {
     let gen_dir = sheaf.join(format!("{GEN_PREFIX}{}", header.id));
-    fs.create_dir_all(&gen_dir)?;
-    fs.create_dir_all(&gen_dir.join("wal"))?;
-    fs.create_dir_all(&gen_dir.join("blobs"))?;
+    ensure_dir_durable(&**fs, &gen_dir)?;
+    ensure_dir_durable(&**fs, &gen_dir.join("wal"))?;
+    ensure_dir_durable(&**fs, &gen_dir.join("blobs"))?;
     write_generation(fs, &gen_dir, header)?;
-    // Make the generation's entry in `.sheaf/` durable before it is referenced.
-    fs.sync_dir(sheaf)?;
     Ok(gen_dir)
 }
 

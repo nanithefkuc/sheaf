@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 //! Focused, CLI-independent daemon end-to-end tests: initial import,
 //! offline changes, restart persistence, stale-socket cleanup, undo/redo/
 //! rewind, structured errors, and the version handshake.

@@ -24,7 +24,6 @@
 //! daemon start (re-running `init` can never proceed on an existing
 //! skeleton).
 
-use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -32,7 +31,7 @@ use serde_json::json;
 use sheaf_capture::initial::{InitialEntry, InitialWalk};
 use sheaf_capture::watcher::WatcherBackend;
 use sheaf_capture::{CaptureBackend, CaptureOptions};
-use sheaf_store::format::{FORMAT_MAJOR, FORMAT_MINOR, StoreProbe, archive_legacy, probe};
+use sheaf_store::format::{StoreProbe, archive_legacy, probe};
 use sheaf_store::fs::RealFs;
 use sheaf_store::store::{ImportEntry, Store};
 use sheafd::capture::{CaptureBridge, RuntimeStats};
@@ -42,6 +41,17 @@ use crate::error::CliError;
 use crate::report;
 
 pub fn run(root: &Path, archive: bool, json_mode: bool) -> Result<(), CliError> {
+    #[cfg(windows)]
+    if sheafd::mount_windows::has_unresolved_ledger(root) {
+        return Err(CliError::new(
+            "unresolved_mount_ledger",
+            format!(
+                "unresolved in-place WinFsp mount ledger exists for {}; run `sheaf -C {} recover --mount` first",
+                root.display(),
+                root.display()
+            ),
+        ));
+    }
     let probe = probe(root).map_err(CliError::from)?;
     let archived = match probe {
         StoreProbe::Legacy => {
@@ -133,9 +143,10 @@ pub fn run(root: &Path, archive: bool, json_mode: bool) -> Result<(), CliError> 
     }
     drop(lock);
 
+    let version = store.format_version();
     let report_json = json!({
         "root": root.display().to_string(),
-        "format": { "major": FORMAT_MAJOR, "minor": FORMAT_MINOR },
+        "format": { "major": version.major, "minor": version.minor },
         "archived_legacy": archived.as_ref().map(|p| p.display().to_string()),
         "import": {
             "txn": report.txn,
@@ -175,7 +186,7 @@ fn map_import_entry(entry: InitialEntry) -> ImportEntry {
 /// Failures preserve the store and artifacts; the actionable recovery is a
 /// daemon start. Never advise deleting observed history, and never advise
 /// re-running `init` on an existing skeleton.
-fn import_error(root: &Path, err: &io::Error) -> CliError {
+fn import_error(root: &Path, err: &std::io::Error) -> CliError {
     CliError::new(
         "import_failed",
         format!(
@@ -197,7 +208,7 @@ fn import_store_error(root: &Path, err: &sheaf_store::store::StoreError) -> CliE
     )
 }
 
-fn reconcile_error(root: &Path, err: &io::Error) -> CliError {
+fn reconcile_error(root: &Path, err: &std::io::Error) -> CliError {
     CliError::new(
         "reconcile_failed",
         format!(
@@ -206,4 +217,110 @@ fn reconcile_error(root: &Path, err: &io::Error) -> CliError {
             root.join(".sheaf").display()
         ),
     )
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use crate::offline;
+    use crate::protocol::Client;
+    use sheaf_protocol::{ENDPOINT_FILE, Response, probe_endpoint_absent};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn ok_or_panic<T>(res: Result<T, CliError>, context: &str) -> T {
+        match res {
+            Ok(v) => v,
+            Err(err) => panic!("{context}: [{}] {}", err.code, err.message),
+        }
+    }
+
+    #[test]
+    fn windows_init_and_offline_reads_succeed_on_ntfs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("hello.txt"), b"hello windows\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub").join("nested.rs"), b"fn main() {}\n").unwrap();
+
+        ok_or_panic(run(dir.path(), false, true), "init should succeed on Windows");
+        assert!(matches!(probe(dir.path()).unwrap(), StoreProbe::V2 { .. }));
+
+        let status = ok_or_panic(offline::serve(dir.path(), "status", &json!({})), "offline status");
+        assert!(status["last_lsn"].as_u64().unwrap_or(0) >= 1);
+
+        let log = ok_or_panic(offline::serve(dir.path(), "log", &json!({})), "offline log");
+        assert!(!log["entries"].as_array().unwrap().is_empty());
+
+        let doctor = ok_or_panic(offline::serve(dir.path(), "doctor", &json!({})), "offline doctor");
+        assert_eq!(doctor["clean"], json!(true));
+    }
+
+    #[test]
+    fn windows_cli_client_diagnoses_missing_and_corrupt_endpoint() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = Client::new(dir.path().to_path_buf());
+        let Err(err) = client.call("status", json!({})) else {
+            panic!("missing daemon should error");
+        };
+        assert_eq!(err.code, "daemon_not_running");
+        assert!(err.message.contains("endpoint:"));
+        let endpoint = err
+            .data
+            .as_ref()
+            .and_then(|d| d.get("endpoint"))
+            .and_then(|v| v.as_str())
+            .expect("endpoint data");
+        assert!(endpoint.contains(ENDPOINT_FILE));
+        assert!(probe_endpoint_absent(dir.path()));
+
+        let run_dir = dir.path().join(".sheaf").join("run");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::write(run_dir.join(ENDPOINT_FILE), b"{not valid json").unwrap();
+        let Err(err) = client.call("status", json!({})) else {
+            panic!("corrupt endpoint should error");
+        };
+        assert_eq!(err.code, "malformed_response");
+        assert!(!probe_endpoint_absent(dir.path()));
+    }
+
+    #[test]
+    fn windows_cli_client_calls_live_control_server_over_named_pipe() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        Store::init(Arc::new(RealFs), dir.path().to_path_buf()).unwrap();
+        let root = dir.path().to_path_buf();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+
+        let handle = std::thread::spawn(move || {
+            let server = sheafd::server::ControlServer::bind(&root).expect("bind pipe");
+            ready_tx.send(()).unwrap();
+            while !stop_srv.load(Ordering::Relaxed) {
+                server
+                    .serve_pending(&mut |req| match req.method.as_str() {
+                        "status" => Response::ok(
+                            req.id,
+                            json!({ "backend": "windows", "last_lsn": 7 }),
+                        ),
+                        other => {
+                            Response::err(req.id, "method_not_found", format!("unknown: {other}"), None)
+                        }
+                    })
+                    .expect("serve_pending");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            server.remove_socket();
+        });
+
+        ready_rx.recv().unwrap();
+        let client = Client::new(dir.path().to_path_buf());
+        let res = ok_or_panic(client.call("status", json!({})), "pipe call");
+        assert_eq!(res["backend"], json!("windows"));
+        assert_eq!(res["last_lsn"], json!(7));
+
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+        assert!(probe_endpoint_absent(dir.path()));
+    }
 }

@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 //! End-to-end integration tests for editor integration RPCs:
 //! - §4.7 `dirty_buffers` hazard detection on `undo`, `redo`, and `rewind`
 //! - §4.8 `draft` pre-save buffer capture (`put`, `list`, `get`, `clear`)

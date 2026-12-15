@@ -10,7 +10,12 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "sheafd", version, about = "Sheaf daemon (v2 control protocol)")]
+#[command(
+    name = "sheafd",
+    version,
+    about = "Sheaf daemon (v2 control protocol)",
+    after_long_help = "Optional Windows Tier F uses WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos (https://github.com/winfsp/winfsp)."
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -88,20 +93,46 @@ fn main() {
             backing_fd,
         } => {
             init_logging();
-            let backing = backing_fd.map(|fd| {
-                // SAFETY: the fd was dup'd inheritable by the daemon before
-                // the fork; the child owns its own table copy.
-                unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) }
-            });
-            if let Err(err) = sheafd::watchdog(&root, pid, start, backing) {
-                eprintln!("sheafd watchdog: {err}");
+            #[cfg(target_os = "linux")]
+            {
+                let backing = backing_fd.map(|fd| {
+                    // SAFETY: the fd was dup'd inheritable by the daemon before
+                    // the fork; the child owns its own table copy.
+                    unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) }
+                });
+                if let Err(err) = sheafd::watchdog(&root, pid, start, backing) {
+                    eprintln!("sheafd watchdog: {err}");
+                    std::process::exit(1);
+                }
+            }
+            #[cfg(windows)]
+            {
+                let _ = backing_fd;
+                if let Err(err) = sheafd::mount_windows::watchdog_windows(&root, pid, start) {
+                    eprintln!("sheafd watchdog: {err}");
+                    std::process::exit(1);
+                }
+            }
+            #[cfg(not(any(target_os = "linux", windows)))]
+            {
+                let _ = (root, pid, start, backing_fd);
+                eprintln!("sheafd watchdog is only supported on Linux and Windows");
                 std::process::exit(1);
             }
         }
         Command::Unmount { root, lazy } => {
             init_logging();
-            if let Err(err) = sheafd::unmount::run(&root, lazy) {
-                eprintln!("sheafd unmount: {err}");
+            #[cfg(target_os = "linux")]
+            {
+                if let Err(err) = sheafd::unmount::run(&root, lazy) {
+                    eprintln!("sheafd unmount: {err}");
+                    std::process::exit(1);
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (root, lazy);
+                eprintln!("sheafd unmount is only supported on Linux");
                 std::process::exit(1);
             }
         }

@@ -207,6 +207,11 @@ pub enum Command {
         /// Export the artifacts preserved by this transaction id.
         #[arg(long, value_name = "ID")]
         txn: Option<u64>,
+
+        /// Recover an interrupted in-place WinFsp mount back to its backing
+        /// directory using the external topology ledger (offline; Windows).
+        #[arg(long)]
+        mount: bool,
     },
 
     /// Integrity sweep (read-only), or `--repair` to recover a latched store.
@@ -215,6 +220,11 @@ pub enum Command {
         /// generation (offline; refuses while a daemon is running).
         #[arg(long)]
         repair: bool,
+
+        /// Inspect Windows WinFsp installation, active mount descriptor, and
+        /// in-place topology ledger health without requiring a live store.
+        #[arg(long)]
+        mount: bool,
     },
 
     /// Compact (squash) historical Sheets in a range.
@@ -377,8 +387,22 @@ pub enum Command {
         delete_undecodable_quarantine: bool,
     },
 
-    /// Mount the FUSE view (tier F). Opt-in; requires the daemon.
+    /// Mount the Tier F view (FUSE on Linux; opt-in WinFsp on Windows).
+    /// Requires the daemon.
+    #[command(
+        after_long_help = "Optional Windows Tier F uses WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos (https://github.com/winfsp/winfsp)."
+    )]
     Up {
+        /// Mountpoint path or Windows drive letter (Windows Tier F separate mountpoint,
+        /// e.g. `X:` or `../repo.sheaf-mount`).
+        #[arg(long, value_name = "PATH")]
+        mount: Option<PathBuf>,
+
+        /// Opt in to replacing the workspace directory in place via an external
+        /// same-volume move-aside and recovery ledger (Windows only).
+        #[arg(long = "in-place")]
+        in_place: bool,
+
         /// Authorize cascade replacement of untracked occupants only;
         /// never bypasses authorization.
         #[arg(long)]

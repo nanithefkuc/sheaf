@@ -1229,12 +1229,12 @@ fn swapping_tracked_paths_rewinds_without_preflight_drift() {
     assert_eq!(world.bytes("b.txt"), Some(b"a\n".to_vec()));
 
     // The worktree holds the swapped images.
-    let disk = |path: &RelPath| -> Option<ObservedFile> {
-        match path.as_str() {
+    let disk = |path: &RelPath| -> Result<Option<ObservedFile>, sheaf_core::timeline::ObserveError> {
+        Ok(match path.as_str() {
             "a.txt" => Some(ObservedFile::file(b"b\n".to_vec())),
             "b.txt" => Some(ObservedFile::file(b"a\n".to_vec())),
             _ => None,
-        }
+        })
     };
     let ctx = world.ctx().with_observer(&disk);
     let planned = world

@@ -1187,6 +1187,7 @@ dependencies = [
  "tempfile",
  "toml",
  "tracing",
+ "windows-sys",
 ]
 
 [[package]]
@@ -1237,6 +1238,7 @@ dependencies = [
  "serde_json",
  "sheaf-protocol",
  "sheaf-store",
+ "sheafd",
  "tempfile",
  "tracing",
  "tracing-subscriber",
@@ -1257,6 +1259,9 @@ version = "0.2.0-dev"
 dependencies = [
  "serde",
  "serde_json",
+ "tempfile",
+ "thiserror",
+ "windows-sys",
 ]
 
 [[package]]
@@ -1273,6 +1278,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "toml",
+ "windows-sys",
  "zstd",
 ]
 
@@ -1282,6 +1288,7 @@ version = "0.2.0-dev"
 dependencies = [
  "blake3",
  "clap",
+ "crc32c",
  "imara-diff",
  "libc",
  "postcard",
@@ -1298,6 +1305,7 @@ dependencies = [
  "thiserror",
  "tracing",
  "tracing-subscriber",
+ "windows-sys",
 ]
 
 [[package]]

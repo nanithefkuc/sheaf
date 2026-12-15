@@ -1821,7 +1821,7 @@ impl Timeline {
             let inner = plan(&work, &sub)?;
             let mut mismatches: Vec<(RelPath, Option<ObservedFile>)> = Vec::new();
             for step in &inner.plan.writes {
-                let observed = observer.observe(&step.path);
+                let observed = observer.observe(&step.path)?;
                 if !observed_matches(observed.as_ref(), step.expect.as_ref()) {
                     mismatches.push((step.path.clone(), observed));
                 }
@@ -3255,19 +3255,28 @@ impl Target {
     }
 }
 
+/// Failure observing a worktree path during preflight drift reconciliation.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("failed to observe worktree path {path}: {message}")]
+pub struct ObserveError {
+    pub path: RelPath,
+    pub message: String,
+}
+
 /// The caller-observed worktree, used to reconcile drift before a
 /// materialization write (§3.9 step 3, I2). Implementations read the real
 /// filesystem; tests use a map.
 pub trait WorktreeObserver {
-    /// Current content at `path`, or `None` when nothing is there.
-    fn observe(&self, path: &RelPath) -> Option<ObservedFile>;
+    /// Current content at `path`, or `Ok(None)` when nothing is there.
+    /// Filesystem/permission/sharing errors MUST return `Err`, never `Ok(None)`.
+    fn observe(&self, path: &RelPath) -> Result<Option<ObservedFile>, ObserveError>;
 }
 
 impl<F> WorktreeObserver for F
 where
-    F: Fn(&RelPath) -> Option<ObservedFile>,
+    F: Fn(&RelPath) -> Result<Option<ObservedFile>, ObserveError>,
 {
-    fn observe(&self, path: &RelPath) -> Option<ObservedFile> {
+    fn observe(&self, path: &RelPath) -> Result<Option<ObservedFile>, ObserveError> {
         self(path)
     }
 }
@@ -3436,6 +3445,8 @@ pub struct Refusal {
 pub enum PlanError {
     #[error("policy {:?} refused the transaction with {} hazard(s)", .0.policy, .0.hazards.len())]
     Refused(Box<Refusal>),
+    #[error(transparent)]
+    Observe(#[from] ObserveError),
     #[error(transparent)]
     Timeline(#[from] TimelineError),
     #[error(transparent)]

@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 //! Supervise-helper tests: PID-start identity, death detection (pidfd and
 //! the /proc fallback), the fuse marker that gates watchdog restarts, and
 //! the settled ownership algorithm's refusal paths (marker identity verified

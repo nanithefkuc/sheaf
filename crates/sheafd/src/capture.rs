@@ -83,7 +83,9 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::{Arc, mpsc};
@@ -1417,15 +1419,13 @@ fn plan_err(err: sheaf_core::timeline::PlanError) -> CaptureFailure {
 }
 
 fn rel_path(path: &Path) -> Result<RelPath, CaptureFailure> {
-    match path.to_str() {
-        Some(text) => RelPath::new(text).map_err(|err| {
+    sheaf_core::path_policy::normalize_native_rel_path(path).map_err(|err| {
+        if err.reason.contains("UTF-8") {
+            CaptureFailure::new("path_not_utf8", err.to_string())
+        } else {
             CaptureFailure::new("invalid_path", format!("invalid capture path: {err}"))
-        }),
-        None => Err(CaptureFailure::new(
-            "path_not_utf8",
-            format!("path is not valid UTF-8: {}", path.display()),
-        )),
-    }
+        }
+    })
 }
 
 fn path_state(store: &Store) -> Result<Arc<PathState>, CaptureFailure> {
@@ -1447,7 +1447,7 @@ fn entry_kind(store: &Store, file: u64) -> Result<EntryKind, CaptureFailure> {
 /// Whether `rel` currently holds a regular file or symlink (never followed).
 /// Absence is `false`; any other stat failure fails the event (retained).
 fn holds_file_image(root: &Path, rel: &RelPath) -> Result<bool, CaptureFailure> {
-    let path = root.join(rel.as_str());
+    let path = sheaf_core::path_policy::join_rel_path(root, rel);
     match std::fs::symlink_metadata(&path) {
         Ok(meta) => Ok(meta.is_file() || meta.file_type().is_symlink()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -1459,7 +1459,7 @@ fn holds_file_image(root: &Path, rel: &RelPath) -> Result<bool, CaptureFailure> 
 }
 
 fn holds_dir(root: &Path, rel: &RelPath) -> Result<bool, CaptureFailure> {
-    let path = root.join(rel.as_str());
+    let path = sheaf_core::path_policy::join_rel_path(root, rel);
     match std::fs::symlink_metadata(&path) {
         Ok(meta) => Ok(meta.is_dir()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -1470,21 +1470,62 @@ fn holds_dir(root: &Path, rel: &RelPath) -> Result<bool, CaptureFailure> {
     }
 }
 
+fn meta_mode_and_reparse(meta: &std::fs::Metadata) -> (u32, bool) {
+    #[cfg(unix)]
+    {
+        (
+            meta.permissions().mode() & PERMISSION_MASK,
+            meta.file_type().is_symlink(),
+        )
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        let is_reparse = meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        let mode = if is_reparse {
+            0o777
+        } else if meta.is_dir() {
+            0o755
+        } else {
+            0o644
+        };
+        (mode, is_reparse)
+    }
+}
+
+fn symlink_target_bytes(path: &Path) -> Result<Vec<u8>, CaptureFailure> {
+    let target = std::fs::read_link(path)
+        .map_err(|err| CaptureFailure::new("symlink_read_failed", format!("{path:?}: {err}")))?;
+    #[cfg(unix)]
+    let bytes = target.as_os_str().as_bytes().to_vec();
+    #[cfg(windows)]
+    let bytes = target
+        .to_str()
+        .map(|s| s.as_bytes().to_vec())
+        .ok_or_else(|| {
+            CaptureFailure::new(
+                "symlink_read_failed",
+                format!("{}: non-UTF-8 symlink target on Windows", path.display()),
+            )
+        })?;
+    Ok(bytes)
+}
+
 /// Reads the current image at `rel` (bytes, symlink flag, permission bits).
 /// Symlink "bytes" are the link target (§3.1). Bounded by [`MAX_IMAGE_BYTES`].
 fn read_disk_image(root: &Path, rel: &RelPath) -> Result<(Vec<u8>, bool, u32), CaptureFailure> {
-    let path = root.join(rel.as_str());
+    let path = sheaf_core::path_policy::join_rel_path(root, rel);
     let meta = std::fs::symlink_metadata(&path).map_err(|err| {
         CaptureFailure::new(
             "image_read_failed",
             format!("{}: {err}", path.display()),
         )
     })?;
-    let mode = meta.permissions().mode() & PERMISSION_MASK;
-    if meta.file_type().is_symlink() {
-        let target = std::fs::read_link(&path)
-            .map_err(|err| CaptureFailure::new("symlink_read_failed", format!("{path:?}: {err}")))?;
-        let bytes = target.as_os_str().as_bytes().to_vec();
+    let (mode, is_symlink) = meta_mode_and_reparse(&meta);
+    if is_symlink {
+        let bytes = symlink_target_bytes(&path)?;
         if bytes.len() as u64 > MAX_IMAGE_BYTES {
             return Err(CaptureFailure::new(
                 "image_too_large",

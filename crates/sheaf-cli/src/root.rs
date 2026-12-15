@@ -32,7 +32,9 @@ pub fn resolve_store_root(explicit: Option<&Path>) -> Result<PathBuf, CliError> 
     if let Some(path) = explicit {
         let path = canonical_dir(path)?;
         return match probe(&path) {
-            Ok(StoreProbe::V2 { .. }) => Ok(path),
+            Ok(StoreProbe::V2 { .. }) => {
+                Ok(sheaf_protocol::resolve_mount_backing_root(&path).unwrap_or(path))
+            }
             Ok(StoreProbe::Legacy) => Err(legacy_error(&path)),
             Ok(StoreProbe::Unrecognized { reason }) => Err(CliError::new(
                 "unrecognized_store",
@@ -57,7 +59,10 @@ pub fn resolve_store_root(explicit: Option<&Path>) -> Result<PathBuf, CliError> 
     let mut unrecognized: Option<(PathBuf, String)> = None;
     for ancestor in cwd.ancestors() {
         match probe(ancestor) {
-            Ok(StoreProbe::V2 { .. }) => return Ok(ancestor.to_path_buf()),
+            Ok(StoreProbe::V2 { .. }) => {
+                return Ok(sheaf_protocol::resolve_mount_backing_root(ancestor)
+                    .unwrap_or_else(|| ancestor.to_path_buf()));
+            }
             Ok(StoreProbe::Legacy) => return Err(legacy_error(ancestor)),
             Ok(StoreProbe::Unrecognized { reason }) => {
                 if unrecognized.is_none() {
@@ -93,17 +98,63 @@ fn legacy_error(root: &Path) -> CliError {
 }
 
 fn canonical_dir(path: &Path) -> Result<PathBuf, CliError> {
-    let canonical = path.canonicalize().map_err(|e| {
-        CliError::new(
-            "root_missing",
-            format!("cannot resolve root path {}: {e}", path.display()),
-        )
-    })?;
-    if !canonical.is_dir() {
-        return Err(CliError::new(
-            "root_missing",
-            format!("root path is not a directory: {}", canonical.display()),
-        ));
+    if let Some(backing) = sheaf_protocol::resolve_mount_backing_root(path) {
+        return Ok(backing);
     }
-    Ok(canonical)
+    match path.canonicalize() {
+        Ok(canonical) => {
+            if !canonical.is_dir() {
+                return Err(CliError::new(
+                    "root_missing",
+                    format!("root path is not a directory: {}", canonical.display()),
+                ));
+            }
+            Ok(canonical)
+        }
+        Err(e) => {
+            // On Windows WinFsp directory mounts, `GetFinalPathNameByHandleW` (`canonicalize`)
+            // can fail with ERROR_UNRECOGNIZED_VOLUME (1005); accept an existing directory path.
+            if path.is_dir() {
+                let abs = if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    std::env::current_dir()
+                        .map_err(|ioe| {
+                            CliError::new("io", format!("current directory unavailable: {ioe}"))
+                        })?
+                        .join(path)
+                };
+                return Ok(abs);
+            }
+            Err(CliError::new(
+                "root_missing",
+                format!("cannot resolve root path {}: {e}", path.display()),
+            ))
+        }
+    }
+}
+
+/// Target root resolver for `recover --mount` and `doctor --mount`. Never
+/// requires the directory to be canonicalizable or to contain `.sheaf/FORMAT`
+/// (an interrupted `--in-place` mount may leave a dead mountpoint or missing
+/// original path whose external ledger still exists).
+pub fn resolve_mount_target_root(explicit: Option<&Path>) -> Result<PathBuf, CliError> {
+    let raw = match explicit {
+        Some(path) => {
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                let cwd = std::env::current_dir().map_err(|e| {
+                    CliError::new("io", format!("current directory unavailable: {e}"))
+                })?;
+                cwd.join(path)
+            }
+        }
+        None => std::env::current_dir()
+            .map_err(|e| CliError::new("io", format!("current directory unavailable: {e}")))?,
+    };
+    if let Ok(canon) = raw.canonicalize() {
+        return Ok(canon);
+    }
+    Ok(raw)
 }

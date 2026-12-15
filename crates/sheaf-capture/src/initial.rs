@@ -30,7 +30,6 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     io::{self, Read},
-    os::linux::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -56,18 +55,61 @@ pub struct InitialEntry {
     pub is_dir: bool,
 }
 
-/// Convert a walked relative path to [`RelPath`], preserving bytes exactly
-/// and failing explicitly on non-UTF-8 (an explicit error, never a lossy
-/// conversion).
+/// Convert a walked relative path to [`RelPath`], normalizing native directory
+/// separators and failing explicitly on non-UTF-8 or invalid path syntax.
 fn rel_path(rel: &Path) -> io::Result<RelPath> {
-    let text = rel.as_os_str().to_str().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("path is not valid UTF-8: {}", rel.display()),
-        )
-    })?;
-    RelPath::new(text)
+    sheaf_core::path_policy::normalize_native_rel_path(rel)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+}
+
+#[cfg(unix)]
+fn is_reparse_point(_meta: &fs::Metadata) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+#[cfg(unix)]
+fn file_mode(meta: &fs::Metadata) -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    meta.mode()
+}
+
+#[cfg(windows)]
+fn file_mode(meta: &fs::Metadata) -> u32 {
+    if is_reparse_point(meta) {
+        0o120777
+    } else if meta.is_dir() {
+        0o040755
+    } else if meta.is_file() {
+        0o100644
+    } else {
+        0
+    }
+}
+
+#[cfg(unix)]
+fn encode_link_target(target: &Path) -> io::Result<Vec<u8>> {
+    use std::os::unix::ffi::OsStrExt;
+    Ok(target.as_os_str().as_bytes().to_vec())
+}
+
+#[cfg(windows)]
+fn encode_link_target(target: &Path) -> io::Result<Vec<u8>> {
+    target
+        .to_str()
+        .map(|s| s.as_bytes().to_vec())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("symlink target is not valid UTF-8: {}", target.display()),
+            )
+        })
 }
 
 /// One directory being drained: its sorted child names are this directory's
@@ -136,15 +178,16 @@ impl<'a> InitialWalk<'a> {
             Ok(m) => m,
             Err(e) => return Some(Err(e)),
         };
+        let reparse = is_reparse_point(&meta);
         // Shared classifier: live ignore rules apply per path (design §4.3).
-        match self.classifier.classify(&abs_child, meta.is_dir()) {
+        match self.classifier.classify(&abs_child, meta.is_dir() && !reparse) {
             PathClass::Tracked => {}
             // Volatile bytes belong to the ring; litter waits out its grace
             // window; both are classified out of the import (design §4.3).
             PathClass::Volatile | PathClass::HardIgnored | PathClass::Litter => return None,
         }
         let file_type = meta.file_type();
-        if !file_type.is_symlink() && !file_type.is_dir() && !file_type.is_file() {
+        if !reparse && !file_type.is_symlink() && !file_type.is_dir() && !file_type.is_file() {
             // Special files (FIFO/socket/device): skipped rather than blocking
             // a read; passthrough is not tracked content.
             return None;
@@ -155,17 +198,22 @@ impl<'a> InitialWalk<'a> {
             Ok(p) => p,
             Err(e) => return Some(Err(e)),
         };
-        if file_type.is_symlink() {
+        let mode = file_mode(&meta);
+        if reparse || file_type.is_symlink() {
             // Record the raw target bytes; never follow, never descend.
             let target = match fs::read_link(&abs_child) {
                 Ok(t) => t,
                 Err(e) => return Some(Err(e)),
             };
+            let bytes = match encode_link_target(&target) {
+                Ok(b) => b,
+                Err(e) => return Some(Err(e)),
+            };
             return Some(Ok(InitialEntry {
                 path,
-                bytes: target.as_os_str().as_encoded_bytes().to_vec(),
+                bytes,
                 is_symlink: true,
-                mode: meta.st_mode(),
+                mode,
                 is_dir: false,
             }));
         }
@@ -176,7 +224,7 @@ impl<'a> InitialWalk<'a> {
                 path,
                 bytes: Vec::new(),
                 is_symlink: false,
-                mode: meta.st_mode(),
+                mode,
                 is_dir: true,
             }));
         }
@@ -189,7 +237,7 @@ impl<'a> InitialWalk<'a> {
             path,
             bytes,
             is_symlink: false,
-            mode: meta.st_mode(),
+            mode,
             is_dir: false,
         }))
     }

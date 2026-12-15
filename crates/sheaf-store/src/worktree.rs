@@ -22,7 +22,6 @@
 //! for [`matches()`] and for recovery to recognize the write state.
 
 use std::io;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,7 +33,7 @@ use sheaf_core::sheet::ContentKind;
 use sheaf_core::txn::FileImage;
 
 use crate::blobs::{BlobStore, BlobStoreError};
-use crate::fs::{Fs, PERMISSION_MASK};
+use crate::fs::{Fs, PERMISSION_MASK, PublishMode, bytes_to_os_string, os_str_to_bytes, publish_file};
 use crate::record::{DriftImage, ManifestEntry, ManifestImage, TreeManifest};
 
 /// Permission bits used by directories created implicitly as parents.
@@ -200,7 +199,7 @@ impl Worktree {
                 Err(err) => return Err(io_error("read_link", &abs, err)),
             };
             return Ok(Some(ObservedImage::Symlink {
-                blob: hash_bytes(target.as_os_str().as_bytes()),
+                blob: hash_bytes(&os_str_to_bytes(target.as_os_str()).map_err(|err| io_error("read_link", &abs, err))?),
                 mode: mode_bits(meta.mode),
             }));
         }
@@ -254,12 +253,8 @@ impl Worktree {
             self.fs
                 .sync_file(&tmp)
                 .map_err(|err| io_error("sync_file", &tmp, err))?;
-            self.fs
-                .rename(&tmp, &abs)
-                .map_err(|err| io_error("rename", &abs, err))?;
-            self.fs
-                .sync_dir(&parent)
-                .map_err(|err| io_error("sync_dir", &parent, err))
+            publish_file(&*self.fs, &tmp, &abs, PublishMode::ReplaceOwned)
+                .map_err(|err| io_error("publish_file", &abs, err))
         })();
         if result.is_err() {
             let _ = self.fs.remove_file(&tmp);
@@ -284,17 +279,18 @@ impl Worktree {
         let abs = self.abs(path);
         let parent = self.ensure_parent(path)?;
         let tmp = self.temp_path(&parent)?;
-        let target = Path::new(std::ffi::OsStr::from_bytes(target));
+        let target_os = bytes_to_os_string(target)
+            .map_err(|_| WorktreeError::InvalidTarget {
+                path: path.clone(),
+                reason: "target is not valid UTF-8",
+            })?;
+        let target = Path::new(&target_os);
         let result = (|| {
             self.fs
                 .symlink(target, &tmp)
                 .map_err(|err| io_error("symlink", &tmp, err))?;
-            self.fs
-                .rename(&tmp, &abs)
-                .map_err(|err| io_error("rename", &abs, err))?;
-            self.fs
-                .sync_dir(&parent)
-                .map_err(|err| io_error("sync_dir", &parent, err))
+            publish_file(&*self.fs, &tmp, &abs, PublishMode::ReplaceOwned)
+                .map_err(|err| io_error("publish_file", &abs, err))
         })();
         if result.is_err() {
             let _ = self.fs.remove_file(&tmp);
@@ -305,29 +301,27 @@ impl Worktree {
     /// Removes a file or symlink and makes the removal durable.
     pub fn remove(&self, path: &RelPath) -> Result<(), WorktreeError> {
         let abs = self.abs(path);
-        let parent = self.parent(&abs);
         self.fs
-            .remove_file(&abs)
-            .map_err(|err| io_error("remove_file", &abs, err))?;
-        self.fs
-            .sync_dir(&parent)
-            .map_err(|err| io_error("sync_dir", &parent, err))
+            .remove_file_durable(&abs)
+            .map_err(|err| io_error("remove_file_durable", &abs, err))
     }
 
     /// Creates a directory (and missing parents) with `mode`, or updates the
     /// mode of an existing directory. Durably.
     pub fn create_dir(&self, path: &RelPath, mode: u32) -> Result<(), WorktreeError> {
         let abs = self.abs(path);
-        let parent = self.ensure_parent(path)?;
+        let _parent = self.ensure_parent(path)?;
         match self.fs.metadata(&abs) {
             Ok(meta) if meta.is_dir => {
                 if mode_bits(meta.mode) != mode_bits(mode) {
                     self.fs
                         .set_mode(&abs, mode_bits(mode))
                         .map_err(|err| io_error("set_mode", &abs, err))?;
-                    self.fs
-                        .sync_dir(&abs)
-                        .map_err(|err| io_error("sync_dir", &abs, err))?;
+                    if self.fs.supports_dir_sync() {
+                        self.fs
+                            .sync_dir(&abs)
+                            .map_err(|err| io_error("sync_dir", &abs, err))?;
+                    }
                 }
                 Ok(())
             }
@@ -338,17 +332,24 @@ impl Worktree {
             )),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 self.fs
-                    .create_dir(&abs)
-                    .map_err(|err| io_error("create_dir", &abs, err))?;
-                self.fs
-                    .set_mode(&abs, mode_bits(mode))
-                    .map_err(|err| io_error("set_mode", &abs, err))?;
-                self.fs
-                    .sync_dir(&abs)
-                    .map_err(|err| io_error("sync_dir", &abs, err))?;
-                self.fs
-                    .sync_dir(&parent)
-                    .map_err(|err| io_error("sync_dir", &parent, err))
+                    .create_dir_durable(&abs)
+                    .map_err(|err| io_error("create_dir_durable", &abs, err))?;
+                let created_mode = self
+                    .fs
+                    .metadata(&abs)
+                    .map(|m| mode_bits(m.mode))
+                    .unwrap_or(DEFAULT_DIR_MODE);
+                if created_mode != mode_bits(mode) {
+                    self.fs
+                        .set_mode(&abs, mode_bits(mode))
+                        .map_err(|err| io_error("set_mode", &abs, err))?;
+                    if self.fs.supports_dir_sync() {
+                        self.fs
+                            .sync_dir(&abs)
+                            .map_err(|err| io_error("sync_dir", &abs, err))?;
+                    }
+                }
+                Ok(())
             }
             Err(err) => Err(io_error("metadata", &abs, err)),
         }
@@ -357,13 +358,9 @@ impl Worktree {
     /// Removes an empty directory and makes the removal durable.
     pub fn remove_dir(&self, path: &RelPath) -> Result<(), WorktreeError> {
         let abs = self.abs(path);
-        let parent = self.parent(&abs);
         self.fs
-            .remove_dir(&abs)
-            .map_err(|err| io_error("remove_dir", &abs, err))?;
-        self.fs
-            .sync_dir(&parent)
-            .map_err(|err| io_error("sync_dir", &parent, err))
+            .remove_dir_durable(&abs)
+            .map_err(|err| io_error("remove_dir_durable", &abs, err))
     }
 
     /// Whether `path` is a directory with no entries.
@@ -377,13 +374,7 @@ impl Worktree {
     }
 
     fn abs(&self, path: &RelPath) -> PathBuf {
-        self.root.join(path.as_str())
-    }
-
-    fn parent(&self, abs: &Path) -> PathBuf {
-        abs.parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| self.root.clone())
+        sheaf_core::path_policy::join_rel_path(&self.root, path)
     }
 
     /// Creates missing ancestors of `path` and makes every new entry durable.
@@ -405,18 +396,8 @@ impl Worktree {
                 }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
                     self.fs
-                        .create_dir(&current)
-                        .map_err(|err| io_error("create_dir", &current, err))?;
-                    self.fs
-                        .set_mode(&current, DEFAULT_DIR_MODE)
-                        .map_err(|err| io_error("set_mode", &current, err))?;
-                    self.fs
-                        .sync_dir(&current)
-                        .map_err(|err| io_error("sync_dir", &current, err))?;
-                    let parent = self.parent(&current);
-                    self.fs
-                        .sync_dir(&parent)
-                        .map_err(|err| io_error("sync_dir", &parent, err))?;
+                        .create_dir_durable(&current)
+                        .map_err(|err| io_error("create_dir_durable", &current, err))?;
                 }
                 Err(err) => return Err(io_error("metadata", &current, err)),
             }
@@ -457,7 +438,8 @@ impl Worktree {
                 .read_link(&abs)
                 .map_err(|err| io_error("read_link", &abs, err))?;
             return Ok(DriftImage::Symlink {
-                target: target.as_os_str().as_bytes().to_vec(),
+                target: os_str_to_bytes(target.as_os_str())
+                    .map_err(|err| io_error("read_link", &abs, err))?,
             });
         }
         if meta.is_file {
@@ -518,7 +500,7 @@ impl Worktree {
             let relative = path.strip_prefix(base).map_err(|_| {
                 io_error("strip_prefix", &path, io::Error::other("entry not under base"))
             })?;
-            let relative = RelPath::new(relative.to_string_lossy().as_ref()).map_err(|_| {
+            let relative = sheaf_core::path_policy::normalize_native_rel_path(relative).map_err(|_| {
                 io_error("relpath", &path, io::Error::other("invalid relative path"))
             })?;
             let image = if meta.is_symlink {
@@ -527,7 +509,8 @@ impl Worktree {
                     .read_link(&path)
                     .map_err(|err| io_error("read_link", &path, err))?;
                 ManifestImage::Symlink {
-                    target: target.as_os_str().as_bytes().to_vec(),
+                    target: os_str_to_bytes(target.as_os_str())
+                        .map_err(|err| io_error("read_link", &path, err))?,
                 }
             } else if meta.is_file {
                 let bytes = self
@@ -840,6 +823,7 @@ mod tests {
         assert_eq!(err.io_kind(), Some(io::ErrorKind::Other));
     }
 
+    #[cfg(unix)]
     #[test]
     fn rejects_a_socket_path_on_the_real_filesystem() {
         let tmp = tempfile::tempdir().unwrap();

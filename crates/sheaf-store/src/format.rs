@@ -14,12 +14,13 @@
 //! except [`read_format`], which takes the `.sheaf/` directory itself.
 
 use std::fmt;
-use std::fs::{self, File};
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::fs::{Fs, RealFs};
+use crate::fs::{Fs, PublishMode, RealFs, publish_file};
+use crate::profile::{PROFILE_FILE, StoreProfile};
 
 /// Name of the store directory under the repository root.
 pub const SHEAF_DIR: &str = ".sheaf";
@@ -29,8 +30,10 @@ pub const LEGACY_DIR: &str = ".sheaf-v1";
 pub const FORMAT_FILE: &str = "FORMAT";
 /// First line of `FORMAT`; identifies v2 stores without a version number.
 pub const FORMAT_MAGIC: &str = "sheaf-v2-store";
-/// Major format version this build writes and reads.
+/// Major format version for implicit-POSIX stores (existing Linux v2 stores).
 pub const FORMAT_MAJOR: u16 = 1;
+/// Major format version for profile-aware stores (`.sheaf/PROFILE` required).
+pub const FORMAT_MAJOR_PROFILED: u16 = 2;
 /// Minor format version this build writes.
 pub const FORMAT_MINOR: u16 = 0;
 /// Top-level directories created by [`init_store`] inside `.sheaf/` (§6.3).
@@ -60,11 +63,18 @@ impl FormatVersion {
         minor: FORMAT_MINOR,
     };
 
-    /// True for the major version this build understands. Minor versions are
+    /// True for any major version this build understands. Minor versions are
     /// additive (§6.1); higher minors are readable, and migration is explicit.
     pub fn is_supported(self) -> bool {
-        self.major == FORMAT_MAJOR
+        self.major == FORMAT_MAJOR || self.major == FORMAT_MAJOR_PROFILED
     }
+}
+
+/// Validated `FORMAT` version and immutable store profile returned when opening a store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenFormat {
+    pub version: FormatVersion,
+    pub profile: StoreProfile,
 }
 
 impl fmt::Display for FormatVersion {
@@ -125,6 +135,16 @@ pub enum FormatError {
     NotLegacy { path: PathBuf, reason: String },
     #[error("legacy archive target already exists: {0}")]
     ArchiveTargetExists(PathBuf),
+    #[error("invalid store profile {path}: {reason}")]
+    InvalidProfile { path: PathBuf, reason: String },
+    #[error(
+        "store at {path} targets platform {store_platform}, incompatible with host platform {host_platform}"
+    )]
+    IncompatiblePlatform {
+        path: PathBuf,
+        store_platform: String,
+        host_platform: String,
+    },
 }
 
 /// Probes `root` for a sheaf store without modifying anything.
@@ -174,30 +194,89 @@ pub fn read_format(sheaf_dir: &Path) -> Result<FormatVersion, FormatError> {
     })
 }
 
-/// Probes `root` and refuses anything that is not a supported v2 store.
-pub fn require_v2(root: &Path) -> Result<FormatVersion, FormatError> {
+/// Probes `root` and validates both `FORMAT` and (for major >= 2) `.sheaf/PROFILE`,
+/// failing closed on missing/invalid profiles or incompatible host platforms.
+pub fn open_format_fs(fs: &dyn Fs, root: &Path) -> Result<OpenFormat, FormatError> {
     let sheaf = root.join(SHEAF_DIR);
-    match probe(root)? {
-        StoreProbe::V2 { major, minor } => {
-            let version = FormatVersion { major, minor };
-            if version.is_supported() {
-                Ok(version)
-            } else {
-                Err(FormatError::UnsupportedMajor {
+    let format_path = sheaf.join(FORMAT_FILE);
+    let bytes = match fs.read(&format_path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return match fs.metadata(&sheaf) {
+                Ok(meta) if meta.is_dir => {
+                    if is_legacy_fs(fs, &sheaf)? {
+                        Err(FormatError::Legacy { path: sheaf })
+                    } else {
+                        Err(FormatError::Unrecognized {
+                            path: sheaf,
+                            reason: "no FORMAT file".to_owned(),
+                        })
+                    }
+                }
+                Ok(_) => Err(FormatError::Unrecognized {
                     path: sheaf,
-                    major,
-                    minor,
-                    supported: FORMAT_MAJOR,
-                })
-            }
+                    reason: format!("{SHEAF_DIR} exists but is not a directory"),
+                }),
+                Err(inner) if inner.kind() == io::ErrorKind::NotFound => {
+                    Err(FormatError::StoreMissing { path: sheaf })
+                }
+                Err(inner) => Err(inner.into()),
+            };
         }
-        StoreProbe::Absent => Err(FormatError::StoreMissing { path: sheaf }),
-        StoreProbe::Legacy => Err(FormatError::Legacy { path: sheaf }),
-        StoreProbe::Unrecognized { reason } => Err(FormatError::Unrecognized {
+        Err(err) => return Err(err.into()),
+    };
+
+    let version = parse_format_bytes(&format_path, &bytes)?;
+    let profile = match version.major {
+        FORMAT_MAJOR => StoreProfile::posix_v1(),
+        FORMAT_MAJOR_PROFILED => {
+            let profile_path = sheaf.join(PROFILE_FILE);
+            let profile_bytes = match fs.read(&profile_path) {
+                Ok(b) => b,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    return Err(FormatError::InvalidProfile {
+                        path: profile_path,
+                        reason: "PROFILE file is required for format major 2".to_owned(),
+                    });
+                }
+                Err(err) => return Err(err.into()),
+            };
+            StoreProfile::from_toml_bytes(&profile_bytes).map_err(|reason| {
+                FormatError::InvalidProfile {
+                    path: profile_path,
+                    reason,
+                }
+            })?
+        }
+        _ => {
+            return Err(FormatError::UnsupportedMajor {
+                path: sheaf,
+                major: version.major,
+                minor: version.minor,
+                supported: FORMAT_MAJOR_PROFILED,
+            });
+        }
+    };
+
+    if !profile.is_host_compatible() {
+        return Err(FormatError::IncompatiblePlatform {
             path: sheaf,
-            reason,
-        }),
+            store_platform: profile.platform.as_str().to_owned(),
+            host_platform: StoreProfile::host_name().to_owned(),
+        });
     }
+
+    Ok(OpenFormat { version, profile })
+}
+
+/// Convenience wrapper over [`open_format_fs`] using [`RealFs`].
+pub fn open_format(root: &Path) -> Result<OpenFormat, FormatError> {
+    open_format_fs(&RealFs, root)
+}
+
+/// Probes `root` and refuses anything that is not a supported, host-compatible v2 store.
+pub fn require_v2(root: &Path) -> Result<FormatVersion, FormatError> {
+    open_format(root).map(|open| open.version)
 }
 
 /// Creates the v2 store skeleton under `root`, including `.sheaf/FORMAT`.
@@ -215,12 +294,13 @@ pub fn init_store(root: &Path) -> Result<PathBuf, FormatError> {
         StoreProbe::Absent => {}
         StoreProbe::Legacy => return Err(FormatError::Legacy { path: sheaf }),
         StoreProbe::V2 { major, minor } => {
-            if major != FORMAT_MAJOR {
+            let version = FormatVersion { major, minor };
+            if !version.is_supported() {
                 return Err(FormatError::UnsupportedMajor {
                     path: sheaf,
                     major,
                     minor,
-                    supported: FORMAT_MAJOR,
+                    supported: FORMAT_MAJOR_PROFILED,
                 });
             }
             return Err(FormatError::AlreadyExists { path: sheaf });
@@ -281,8 +361,7 @@ pub fn archive_legacy(root: &Path) -> Result<PathBuf, FormatError> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(err.into()),
     }
-    fs::rename(&sheaf, &target)?;
-    sync_dir(root)?;
+    publish_file(&RealFs, &sheaf, &target, PublishMode::NoReplace)?;
     Ok(target)
 }
 
@@ -294,11 +373,15 @@ fn read_format_bytes(path: &Path) -> Result<Option<FormatVersion>, FormatError> 
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err.into()),
     };
+    parse_format_bytes(path, &bytes).map(Some)
+}
+
+fn parse_format_bytes(path: &Path, bytes: &[u8]) -> Result<FormatVersion, FormatError> {
     let invalid = |reason: &str| FormatError::InvalidFormat {
         path: path.to_path_buf(),
         reason: reason.to_owned(),
     };
-    let text = std::str::from_utf8(&bytes).map_err(|_| invalid("not valid UTF-8"))?;
+    let text = std::str::from_utf8(bytes).map_err(|_| invalid("not valid UTF-8"))?;
     let mut lines = text.lines();
     let magic = lines.next().unwrap_or("");
     if magic != FORMAT_MAGIC {
@@ -311,7 +394,7 @@ fn read_format_bytes(path: &Path) -> Result<Option<FormatVersion>, FormatError> 
     if lines.any(|line| !line.trim().is_empty()) {
         return Err(invalid("unexpected content after the version line"));
     }
-    Ok(Some(version))
+    Ok(version)
 }
 
 fn parse_version(line: &str) -> Result<FormatVersion, &'static str> {
@@ -333,15 +416,21 @@ fn parse_version(line: &str) -> Result<FormatVersion, &'static str> {
 }
 
 fn is_legacy(sheaf: &Path) -> Result<bool, FormatError> {
+    is_legacy_fs(&RealFs, sheaf)
+}
+
+fn is_legacy_fs(fs: &dyn Fs, sheaf: &Path) -> Result<bool, FormatError> {
     let config = sheaf.join("config.toml");
-    if let Ok(text) = fs::read_to_string(&config) {
-        if config_has_top_level_format_version(&text) {
-            return Ok(true);
+    if let Ok(bytes) = fs.read(&config) {
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            if config_has_top_level_format_version(text) {
+                return Ok(true);
+            }
         }
     }
     for dir in ["store", "state"] {
-        match fs::symlink_metadata(sheaf.join(dir)) {
-            Ok(meta) if meta.is_dir() => return Ok(true),
+        match fs.metadata(&sheaf.join(dir)) {
+            Ok(meta) if meta.is_dir => return Ok(true),
             Ok(_) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
@@ -409,10 +498,6 @@ fn strip_toml_comment(line: &str) -> &str {
     line
 }
 
-fn sync_dir(path: &Path) -> io::Result<()> {
-    File::open(path)?.sync_all()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -455,10 +540,13 @@ mod tests {
 
     #[test]
     fn probe_propagates_io_errors() {
-        let tmp = tempfile::tempdir().unwrap();
-        let file = tmp.path().join("not-a-dir");
-        fs::write(&file, b"x").unwrap();
-        assert!(matches!(probe(&file), Err(FormatError::Io(_))));
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let file = tmp.path().join("not-a-dir");
+            fs::write(&file, b"x").unwrap();
+            assert!(matches!(probe(&file), Err(FormatError::Io(_))));
+        }
 
         let tmp = tempfile::tempdir().unwrap();
         fs::create_dir_all(tmp.path().join(".sheaf/FORMAT")).unwrap();
@@ -469,15 +557,29 @@ mod tests {
     fn init_creates_skeleton_and_probes_v2() {
         let tmp = tempfile::tempdir().unwrap();
         let sheaf = init_store(tmp.path()).unwrap();
+        #[cfg(unix)]
+        let expected_version = FormatVersion { major: 1, minor: 0 };
+        #[cfg(windows)]
+        let expected_version = FormatVersion { major: 2, minor: 0 };
+
         assert_eq!(
             probe(tmp.path()).unwrap(),
-            StoreProbe::V2 { major: 1, minor: 0 }
+            StoreProbe::V2 {
+                major: expected_version.major,
+                minor: expected_version.minor,
+            }
         );
-        assert_eq!(read_format(&sheaf).unwrap(), FormatVersion::CURRENT);
+        assert_eq!(read_format(&sheaf).unwrap(), expected_version);
         assert_eq!(
             fs::read_to_string(sheaf.join("FORMAT")).unwrap(),
-            "sheaf-v2-store\n1.0\n"
+            format!("sheaf-v2-store\n{}.{}\n", expected_version.major, expected_version.minor)
         );
+        #[cfg(windows)]
+        {
+            let profile_bytes = fs::read(sheaf.join(crate::profile::PROFILE_FILE)).unwrap();
+            let profile = crate::profile::StoreProfile::from_toml_bytes(&profile_bytes).unwrap();
+            assert_eq!(profile, crate::profile::StoreProfile::windows_ntfs_v1());
+        }
         for dir in ["derived", "views", "volatile/ring", "run", "ingress"] {
             assert!(sheaf.join(dir).is_dir(), "{dir} missing");
         }
@@ -487,10 +589,7 @@ mod tests {
         let gen1 = sheaf.join("gen-1");
         assert!(gen1.join("wal").is_dir(), "gen-1/wal missing");
         assert!(gen1.join("blobs").is_dir(), "gen-1/blobs missing");
-        assert_eq!(
-            require_v2(tmp.path()).unwrap(),
-            FormatVersion { major: 1, minor: 0 }
-        );
+        assert_eq!(require_v2(tmp.path()).unwrap(), expected_version);
     }
 
     #[test]
@@ -525,20 +624,59 @@ mod tests {
     fn init_refuses_unknown_major() {
         let tmp = tempfile::tempdir().unwrap();
         fs::create_dir_all(tmp.path().join(".sheaf")).unwrap();
-        fs::write(tmp.path().join(".sheaf/FORMAT"), "sheaf-v2-store\n2.0\n").unwrap();
+        fs::write(tmp.path().join(".sheaf/FORMAT"), "sheaf-v2-store\n99.0\n").unwrap();
         assert_eq!(
             probe(tmp.path()).unwrap(),
-            StoreProbe::V2 { major: 2, minor: 0 }
+            StoreProbe::V2 { major: 99, minor: 0 }
         );
         let err = init_store(tmp.path()).unwrap_err();
         assert!(matches!(
             err,
-            FormatError::UnsupportedMajor { major: 2, .. }
+            FormatError::UnsupportedMajor { major: 99, .. }
         ));
         assert!(matches!(
             require_v2(tmp.path()).unwrap_err(),
-            FormatError::UnsupportedMajor { major: 2, .. }
+            FormatError::UnsupportedMajor { major: 99, .. }
         ));
+    }
+
+    #[test]
+    fn format_major_2_requires_valid_host_compatible_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sheaf = tmp.path().join(".sheaf");
+        fs::create_dir_all(&sheaf).unwrap();
+        fs::write(sheaf.join("FORMAT"), "sheaf-v2-store\n2.0\n").unwrap();
+
+        // Missing PROFILE is rejected explicitly.
+        assert!(matches!(
+            open_format(tmp.path()).unwrap_err(),
+            FormatError::InvalidProfile { .. }
+        ));
+
+        // Malformed / unknown field PROFILE is rejected explicitly.
+        fs::write(sheaf.join("PROFILE"), "bogus = 1\n").unwrap();
+        assert!(matches!(
+            open_format(tmp.path()).unwrap_err(),
+            FormatError::InvalidProfile { .. }
+        ));
+
+        // Opposite-platform PROFILE is rejected with IncompatiblePlatform.
+        #[cfg(unix)]
+        let foreign = StoreProfile::windows_ntfs_v1();
+        #[cfg(windows)]
+        let foreign = StoreProfile::posix_v1();
+        fs::write(sheaf.join("PROFILE"), foreign.to_toml()).unwrap();
+        assert!(matches!(
+            open_format(tmp.path()).unwrap_err(),
+            FormatError::IncompatiblePlatform { .. }
+        ));
+
+        // Host-matching PROFILE opens cleanly.
+        let host = StoreProfile::host_default();
+        fs::write(sheaf.join("PROFILE"), host.to_toml()).unwrap();
+        let opened = open_format(tmp.path()).unwrap();
+        assert_eq!(opened.version, FormatVersion { major: 2, minor: 0 });
+        assert_eq!(opened.profile, host);
     }
 
     #[test]
@@ -564,12 +702,29 @@ mod tests {
     #[test]
     fn higher_minor_is_supported() {
         let tmp = tempfile::tempdir().unwrap();
-        fs::create_dir_all(tmp.path().join(".sheaf")).unwrap();
-        fs::write(tmp.path().join(".sheaf/FORMAT"), "sheaf-v2-store\n1.7\n").unwrap();
-        assert_eq!(
-            require_v2(tmp.path()).unwrap(),
-            FormatVersion { major: 1, minor: 7 }
-        );
+        let sheaf = tmp.path().join(".sheaf");
+        fs::create_dir_all(&sheaf).unwrap();
+        #[cfg(unix)]
+        {
+            fs::write(sheaf.join("FORMAT"), "sheaf-v2-store\n1.7\n").unwrap();
+            assert_eq!(
+                require_v2(tmp.path()).unwrap(),
+                FormatVersion { major: 1, minor: 7 }
+            );
+        }
+        #[cfg(windows)]
+        {
+            fs::write(sheaf.join("FORMAT"), "sheaf-v2-store\n2.7\n").unwrap();
+            fs::write(
+                sheaf.join(crate::profile::PROFILE_FILE),
+                crate::profile::StoreProfile::windows_ntfs_v1().to_toml(),
+            )
+            .unwrap();
+            assert_eq!(
+                require_v2(tmp.path()).unwrap(),
+                FormatVersion { major: 2, minor: 7 }
+            );
+        }
     }
 
     #[test]

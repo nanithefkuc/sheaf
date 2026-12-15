@@ -19,7 +19,6 @@ sheaf-core.workspace = true
 sheaf-store.workspace = true
 sheaf-protocol = { path = "../sheaf-protocol" }
 sheaf-capture = { path = "../sheaf-capture" }
-libc = "0.2"
 serde.workspace = true
 serde_json = "1"
 thiserror.workspace = true
@@ -32,6 +31,24 @@ regex-syntax.workspace = true
 roaring.workspace = true
 blake3.workspace = true
 postcard.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+crc32c.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 tempfile.workspace = true

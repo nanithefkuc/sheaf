@@ -1142,6 +1142,20 @@ Budgets bind on the CI runner. They are kept in a checked-in budget file, enforc
 * Daemon RSS idle with 100k tracked files: **≤ 200 MB**
 * Store growth per 8 h agent session: reported, no budget until measured
 
+#### Empirical Dogfooding Snapshot (Single Day, 2026-12-13)
+Observed on an active Tier F (`fuse.sheaf` on ext4, no reflinks) multi-agent Rust workspace (`fgf5`, 581 watched files, ~20.5 MiB initial import) over a single ~10.1 h day of View-based subagent cherry-picking (20 Views spawned, 19 dropped, 1 active; 18 Chapters; 3,271 WAL records; 966 Sheets — 516 import + 450 post-import including 261 `text_ops` delta Sheets with 8,420 ops and 9 unignored QEMU `.core` dumps totaling 169.0 MiB raw; 945 DirOps):
+
+| Component | On-Disk (`du -sh`) | Logical (`du -sb`) | Notes |
+| :--- | ---: | ---: | :--- |
+| `.sheaf/gen-1/blobs/` | 7.1 MiB | 4.01 MiB | 895 zstd-compressed blobs (includes the 20.5 MiB import + 169.0 MiB raw `.core` dumps; ~190 MiB total captured) |
+| `.sheaf/gen-1/wal/` | 484 KiB | 473 KiB | Single segment (`0000000000000000.log`), 3,271 records (~148 B/record) |
+| `.sheaf/volatile/ring/` | 56 KiB | 47 KiB | 1 retained ignored file |
+| **Persistent store subtotal** | **~7.6 MiB** | **~4.5 MiB** | What remains once active Views are dropped |
+| `.sheaf/views/<active>/` | 25 MiB | 22.4 MiB | Full worktree copy on ext4 (no reflinks); drives the ~32.6 MiB total `.sheaf/` footprint while a View is open |
+| **Total `.sheaf/` (1 active View)** | **~32.6 MiB** | **~26.7 MiB** | Single-day sample only; not yet a multi-week growth baseline |
+
+* **Daemon RSS (Tier F):** `sheafd` observed at ~249–363 MiB RSS (473 MiB HWM) during active FUSE + View traffic on 581 watched files — above the idle 100k-file budget (`≤ 200 MB`) and worth profiling separately.
+
 ---
 
 ## 11. Relationship to Sheaf v1

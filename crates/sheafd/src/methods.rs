@@ -10,15 +10,22 @@
 //! every mutation is refused with `store_commit_uncertain` until an operator
 //! intervenes.
 
+#[cfg(target_os = "linux")]
 use std::io;
+#[cfg(not(any(target_os = "linux", windows)))]
+use std::path::Path;
+#[cfg(any(target_os = "linux", windows))]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
 use std::sync::atomic::Ordering;
+#[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+#[cfg(target_os = "linux")]
 use sheaf_capture::ring::RecoveryRing;
 use sheaf_core::chapter::{ActorScope, SessionKey};
 use sheaf_core::content::Resolved;
@@ -40,6 +47,7 @@ use crate::error::{
 };
 use crate::refs;
 use crate::runtime::Runtime;
+#[cfg(target_os = "linux")]
 use crate::watchdog;
 use crate::views;
 
@@ -244,12 +252,16 @@ struct DiscardParams {
     count: Option<usize>,
 }
 
+#[cfg(any(target_os = "linux", windows))]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UpParams {
     force: Option<bool>,
+    mount: Option<String>,
+    in_place: Option<bool>,
 }
 
+#[cfg(any(target_os = "linux", windows))]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DownParams {
@@ -349,6 +361,7 @@ impl Runtime {
         // Holder scan is best-effort and time-bounded: a failed or timed-out
         // scan reports null, never fakes an empty list and never stalls the
         // single-threaded control loop.
+        #[cfg(target_os = "linux")]
         let holders = match sheaf_capture::fuse::busy_holders_best_effort(
             &root,
             Duration::from_millis(500),
@@ -363,6 +376,9 @@ impl Runtime {
                 Value::Null
             }
         };
+        #[cfg(not(target_os = "linux"))]
+        let holders = Value::Null;
+        #[cfg(target_os = "linux")]
         let (backend, mount, watch_dirs) = match self.fuse_state() {
             None => ("watcher", json!(null), None),
             Some(state) => (
@@ -376,7 +392,26 @@ impl Runtime {
                 None,
             ),
         };
-        let watch_dirs = if backend == "watcher" {
+        #[cfg(windows)]
+        let (backend, mount, watch_dirs) = match self.winfsp_state() {
+            None => ("watcher", json!(null), None),
+            Some(state) => (
+                "winfsp",
+                json!({
+                    "mounted": state.handle.is_some(),
+                    "topology": state.topology_name(),
+                    "backing_root": state.backing_root.display().to_string(),
+                    "mount_root": state.mount_root.display().to_string(),
+                    "mount_id": state.mount_id,
+                    "bypass_watcher": true,
+                    "read_proof": "conservative",
+                }),
+                None,
+            ),
+        };
+        #[cfg(not(any(target_os = "linux", windows)))]
+        let (backend, mount, watch_dirs) = ("watcher", json!(null), None);
+        let watch_dirs = if backend == "watcher" || backend == "winfsp" {
             self.watcher_watch_count()
         } else {
             watch_dirs
@@ -824,7 +859,11 @@ impl Runtime {
         let rel = Path::new(rel_path.as_str());
         // Watcher mode: the active backend's ring. FUSE mode: open the ring
         // directory directly (the mount has no handle-level ring access yet).
+        #[cfg(target_os = "linux")]
         let fuse = self.fuse_state().is_some();
+        #[cfg(not(target_os = "linux"))]
+        let fuse = false;
+        #[cfg(target_os = "linux")]
         let bytes = if !fuse {
             let Some(ring) = self.watcher_ring_mut() else {
                 return Err(internal("watcher backend unavailable".to_owned()));
@@ -842,6 +881,15 @@ impl Runtime {
                 .join("volatile")
                 .join("ring");
             RecoveryRing::peek(&ring_dir, rel)
+                .map_err(|err| io_error_to_rpc("recovery ring read failed", err))?
+        };
+        #[cfg(not(target_os = "linux"))]
+        let bytes = {
+            let _ = fuse;
+            let Some(ring) = self.watcher_ring_mut() else {
+                return Err(internal("watcher backend unavailable".to_owned()));
+            };
+            ring.get(rel)
                 .map_err(|err| io_error_to_rpc("recovery ring read failed", err))?
         };
         match bytes {
@@ -2143,12 +2191,23 @@ impl Runtime {
     /// reconcile through the FUSE service (retained backing dirfd) — never a
     /// stub, never just a channel drain.
     fn method_reconcile(&mut self) -> Result<Value, sheaf_protocol::RpcError> {
+        #[cfg(target_os = "linux")]
         if self.fuse_state().is_some() {
             let events = self.reconcile_fuse_backing()?;
             self.drain_fuse_sink();
             return Ok(json!({
                 "root": root_json(self.root()),
                 "backend": "fuse",
+                "events": events,
+                "pending_events": self.pending.len(),
+            }));
+        }
+        #[cfg(windows)]
+        if self.winfsp_state().is_some() {
+            let events = self.reconcile_winfsp_full()?;
+            return Ok(json!({
+                "root": root_json(self.root()),
+                "backend": "winfsp",
                 "events": events,
                 "pending_events": self.pending.len(),
             }));
@@ -2209,9 +2268,103 @@ impl Runtime {
 
     // -- up / down ----------------------------------------------------------------------
 
-    /// Mounts FUSE (opt-in, §4.2): holder check, mount, marker, watchdog.
+    #[cfg(not(any(target_os = "linux", windows)))]
+    fn method_up(&mut self, _params: &Value) -> Result<Value, sheaf_protocol::RpcError> {
+        Err(sheaf_protocol::RpcError {
+            code: codes::UNSUPPORTED.to_owned(),
+            message: "Tier F mount (`up`/`down`) is not supported on this platform".to_owned(),
+            data: None,
+        })
+    }
+
+    #[cfg(not(any(target_os = "linux", windows)))]
+    fn method_down(&mut self, _params: &Value) -> Result<Value, sheaf_protocol::RpcError> {
+        Err(sheaf_protocol::RpcError {
+            code: codes::UNSUPPORTED.to_owned(),
+            message: "Tier F mount (`up`/`down`) is not supported on this platform".to_owned(),
+            data: None,
+        })
+    }
+
+    #[cfg(windows)]
     fn method_up(&mut self, params: &Value) -> Result<Value, sheaf_protocol::RpcError> {
         let params: UpParams = parse_params(params)?;
+        let force = params.force.unwrap_or(false);
+        let in_place = params.in_place.unwrap_or(false);
+        let requested_mount = params.mount.map(PathBuf::from);
+        if self.winfsp_state().is_some() {
+            return Err(sheaf_protocol::RpcError {
+                code: codes::ALREADY_MOUNTED.to_owned(),
+                message: "a WinFsp Tier F mount is already active for this root".to_owned(),
+                data: Some(json!({"backend": "winfsp"})),
+            });
+        }
+        if let Err(err) = sheaf_capture::winfsp::probe_winfsp() {
+            use sheaf_capture::winfsp::WinFspError;
+            let code = match err {
+                WinFspError::NotInstalled(_) | WinFspError::IncompatibleVersion { .. } => {
+                    codes::UNSUPPORTED
+                }
+                WinFspError::DllLoadFailed(_) | WinFspError::MissingExport(_) => codes::INTERNAL,
+            };
+            return Err(sheaf_protocol::RpcError {
+                code: code.to_owned(),
+                message: format!(
+                    "{err}. Tier W continues running. Attribution: WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos (https://github.com/winfsp/winfsp)."
+                ),
+                data: Some(json!({"backend": "watcher", "tier": "W"})),
+            });
+        }
+        let report = self
+            .mount_winfsp(requested_mount, in_place, force)
+            .map_err(daemon_error_to_rpc)?;
+        Ok(json!({
+            "root": root_json(self.root()),
+            "mounted": true,
+            "backend": "winfsp",
+            "tier": "F",
+            "topology": report.topology,
+            "backing_root": report.backing_root.display().to_string(),
+            "mount_root": report.mount_root.display().to_string(),
+            "mount_id": report.mount_id,
+            "watchdog_pid": report.watchdog_pid,
+            "bypass_watcher": true,
+            "read_proof": "conservative",
+        }))
+    }
+
+    #[cfg(windows)]
+    fn method_down(&mut self, params: &Value) -> Result<Value, sheaf_protocol::RpcError> {
+        let params: DownParams = parse_params(params)?;
+        let lazy = params.lazy.unwrap_or(false);
+        if self.winfsp_state().is_none() {
+            return Err(sheaf_protocol::RpcError {
+                code: codes::NOT_MOUNTED.to_owned(),
+                message: "no WinFsp mount is active for this root".to_owned(),
+                data: Some(json!({"backend": "watcher"})),
+            });
+        }
+        let report = self.unmount_winfsp().map_err(daemon_error_to_rpc)?;
+        Ok(json!({
+            "root": root_json(self.root()),
+            "unmounted": true,
+            "backend": "watcher",
+            "topology": report.topology,
+            "previous_mount_root": report.previous_mount_root.display().to_string(),
+            "lazy": lazy,
+        }))
+    }
+
+    /// Mounts FUSE (opt-in, §4.2): holder check, mount, marker, watchdog.
+    #[cfg(target_os = "linux")]
+    fn method_up(&mut self, params: &Value) -> Result<Value, sheaf_protocol::RpcError> {
+        let params: UpParams = parse_params(params)?;
+        if params.mount.is_some() || params.in_place.unwrap_or(false) {
+            return Err(invalid_params(
+                "`mount` and `in_place` are only applicable to Windows WinFsp Tier F mounts",
+                None,
+            ));
+        }
         let force = params.force.unwrap_or(false);
         if self.fuse_state().is_some() {
             return Err(sheaf_protocol::RpcError {
@@ -2249,6 +2402,7 @@ impl Runtime {
     /// draining the capture sink, so in-flight FUSE writes can never deadlock
     /// the store thread. A clean completion is reported; otherwise the result
     /// is honestly pending and the loop finishes it.
+    #[cfg(target_os = "linux")]
     fn method_down(&mut self, params: &Value) -> Result<Value, sheaf_protocol::RpcError> {
         let params: DownParams = parse_params(params)?;
         let lazy = params.lazy.unwrap_or(false);
@@ -2400,6 +2554,7 @@ impl Runtime {
     /// Exact typed fingerprints come from the Store's resolved projection;
     /// errors propagate (fail closed after the durable commit — never
     /// another hidden success).
+    #[cfg(target_os = "linux")]
     fn feed_mutation_projection(&mut self, report: &ExecReport) -> Result<(), sheaf_protocol::RpcError> {
         let feedback: Vec<(PathBuf, Option<String>)> = report
             .applied
@@ -2411,6 +2566,31 @@ impl Runtime {
             .map_err(daemon_error_to_rpc)?;
         self.note_projection_committed(&entries)
             .map_err(daemon_error_to_rpc)?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn feed_mutation_projection(&mut self, report: &ExecReport) -> Result<(), sheaf_protocol::RpcError> {
+        let mut notify_paths: Vec<PathBuf> = Vec::new();
+        let mut feedback: Vec<(PathBuf, Option<String>)> = Vec::new();
+        for path in report.applied.iter().chain(report.skipped.iter()) {
+            let pb = PathBuf::from(path.as_str());
+            feedback.push((pb.clone(), None));
+            notify_paths.push(pb);
+        }
+        for drift in &report.drift {
+            notify_paths.push(PathBuf::from(drift.path.as_str()));
+        }
+        let entries = crate::runtime::projection_entries_for_paths(&feedback, self.store())
+            .map_err(daemon_error_to_rpc)?;
+        self.note_projection_committed(&entries)
+            .map_err(daemon_error_to_rpc)?;
+        self.notify_winfsp_backing(&notify_paths);
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "linux", windows)))]
+    fn feed_mutation_projection(&mut self, _report: &ExecReport) -> Result<(), sheaf_protocol::RpcError> {
         Ok(())
     }
 }
@@ -2427,6 +2607,7 @@ fn internal(detail: String) -> sheaf_protocol::RpcError {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn holders_json(holders: &[(u32, String)]) -> Value {
     json!(holders
         .iter()

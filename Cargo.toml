@@ -46,6 +46,7 @@ inotify = "0.11"
 fuser = { version = "0.16", default-features = false, features = ["abi-7-31"] }
 regex = "1"
 regex-syntax = "0.8"
+windows-sys = "0.61"
 
 criterion = "0.8"
 proptest = "1.12"

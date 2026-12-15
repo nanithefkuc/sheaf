@@ -83,6 +83,44 @@ pub fn repair(root: &Path) -> Result<Value, CliError> {
     }))
 }
 
+/// Offline `sheaf recover --mount`: recovers an interrupted Windows `--in-place`
+/// WinFsp mount back to its backing repository using the external topology ledger.
+#[cfg(windows)]
+pub fn recover_mount(target_root: &Path) -> Result<Value, CliError> {
+    let report = sheafd::mount_windows::recover_in_place_mount(target_root).map_err(|err| match err {
+        sheafd::error::DaemonError::AlreadyRunning { path } => CliError::new(
+            "already_running",
+            format!("cannot recover mount while daemon or topology lock is active for {}", path.display()),
+        ),
+        other => CliError::new("mount_recovery", other.to_string()),
+    })?;
+    serde_json::to_value(report)
+        .map_err(|err| CliError::new("internal", format!("serialize mount report: {err}")))
+}
+
+#[cfg(not(windows))]
+pub fn recover_mount(_target_root: &Path) -> Result<Value, CliError> {
+    Err(CliError::new(
+        "unsupported",
+        "offline mount recovery (`recover --mount`) is only used for Windows WinFsp in-place mounts",
+    ))
+}
+
+/// `sheaf doctor --mount`: inspects Windows WinFsp driver availability,
+/// active mount descriptor, and external in-place ledger health.
+#[cfg(windows)]
+pub fn doctor_mount(target_root: &Path) -> Result<Value, CliError> {
+    Ok(sheafd::mount_windows::inspect_mount_health(target_root))
+}
+
+#[cfg(not(windows))]
+pub fn doctor_mount(_target_root: &Path) -> Result<Value, CliError> {
+    Err(CliError::new(
+        "unsupported",
+        "mount health inspection (`doctor --mount`) is only used for Windows WinFsp mounts",
+    ))
+}
+
 fn branch_list(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, CliError> {
     if params.get("action").and_then(Value::as_str) != Some("list") {
         return Err(CliError::new(

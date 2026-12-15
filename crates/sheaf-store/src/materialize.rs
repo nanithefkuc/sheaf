@@ -136,8 +136,11 @@ impl<'a> Materializer<'a> {
         step: u32,
         mat: &MaterializeStep,
     ) -> Result<StepOutcome, MaterializeError> {
+        if !self.fs.supports_rename_exchange() {
+            return self.apply_write_guarded(txn, step, mat);
+        }
         let path_rel = mat.path.clone();
-        let path_abs = self.worktree.root().join(path_rel.as_str());
+        let path_abs = sheaf_core::path_policy::join_rel_path(self.worktree.root(), &path_rel);
         let slot_abs = self.staging.slot_path(txn, step);
         let slot_rel = self.staging.slot_relpath(txn, step);
 
@@ -156,7 +159,7 @@ impl<'a> Materializer<'a> {
             if drift_image_matches_expect(&slot_image, mat.expect.as_ref())
                 && matches(observed.as_ref(), mat.write.as_ref())
             {
-                self.fsync_file_and_parent(&path_abs);
+                self.fsync_file_and_parent(&path_abs)?;
                 self.remove_entry(&slot_abs)?;
                 return Ok(StepOutcome::Skipped);
             }
@@ -182,7 +185,7 @@ impl<'a> Materializer<'a> {
         if matches(observed.as_ref(), mat.write.as_ref()) {
             // The path already holds the final image: fsync it and its parent
             // anyway (recovery rule), and drop our staged image if present.
-            self.fsync_file_and_parent(&path_abs);
+            self.fsync_file_and_parent(&path_abs)?;
             if self.fs.exists(&slot_abs) {
                 self.remove_entry(&slot_abs)?;
             }
@@ -205,7 +208,7 @@ impl<'a> Materializer<'a> {
             self.fs
                 .rename_noreplace(&path_abs, &slot_abs)
                 .map_err(|err| rename_err("rename_noreplace", &path_abs, &slot_abs, err))?;
-            self.fsync_rename_dirs(&path_abs, &slot_abs);
+            self.fsync_rename_dirs(&path_abs, &slot_abs)?;
             let displaced = self.worktree.drift_image(&slot_rel, self.blobs)?;
             if drift_image_matches_expect(&displaced, mat.expect.as_ref()) {
                 self.remove_entry(&slot_abs)?;
@@ -237,7 +240,7 @@ impl<'a> Materializer<'a> {
             // Create: no-replace move; an occupant is drift.
             match self.fs.rename_noreplace(&slot_abs, &path_abs) {
                 Ok(()) => {
-                    self.fsync_rename_dirs(&path_abs, &slot_abs);
+                    self.fsync_rename_dirs(&path_abs, &slot_abs)?;
                     Ok(StepOutcome::Applied)
                 }
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
@@ -255,7 +258,7 @@ impl<'a> Materializer<'a> {
             self.fs
                 .rename_exchange(&slot_abs, &path_abs)
                 .map_err(|err| rename_err("rename_exchange", &slot_abs, &path_abs, err))?;
-            self.fsync_rename_dirs(&path_abs, &slot_abs);
+            self.fsync_rename_dirs(&path_abs, &slot_abs)?;
             let displaced = self.worktree.drift_image(&slot_rel, self.blobs)?;
             if drift_image_matches_expect(&displaced, mat.expect.as_ref()) {
                 // Equals the expected initial image: delete it. A directory
@@ -379,7 +382,7 @@ impl<'a> Materializer<'a> {
             self.worktree.ensure_parent(path_rel)?;
             match self.fs.rename_noreplace(slot_abs, path_abs) {
                 Ok(()) => {
-                    self.fsync_rename_dirs(path_abs, slot_abs);
+                    self.fsync_rename_dirs(path_abs, slot_abs)?;
                     return Ok(SwapBack::Restored);
                 }
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
@@ -388,7 +391,7 @@ impl<'a> Materializer<'a> {
                     self.fs
                         .rename_exchange(slot_abs, path_abs)
                         .map_err(|err| rename_err("rename_exchange", slot_abs, path_abs, err))?;
-                    self.fsync_rename_dirs(path_abs, slot_abs);
+                    self.fsync_rename_dirs(path_abs, slot_abs)?;
                     // Publish a newly displaced *user* image before returning;
                     // our own staged image is not re-published.
                     let newly = self.worktree.drift_image(slot_rel, self.blobs)?;
@@ -410,6 +413,235 @@ impl<'a> Materializer<'a> {
         let visible = self.worktree.drift_image(path_rel, self.blobs)?;
         let observation = self.find_or_publish_exhausted(txn, step, visible)?;
         Ok(SwapBack::Exhausted(observation))
+    }
+
+    /// Windows/W4 guarded displacement + no-replace publication (§3.9):
+    /// never overwrites an unknown occupant, preserving displaced bytes in
+    /// `<step>.old` until post-image `<step>.new` is published cleanly.
+    fn apply_write_guarded(
+        &mut self,
+        txn: TxnId,
+        step: u32,
+        mat: &MaterializeStep,
+    ) -> Result<StepOutcome, MaterializeError> {
+        let path_rel = mat.path.clone();
+        let path_abs = sheaf_core::path_policy::join_rel_path(self.worktree.root(), &path_rel);
+        let new_abs = self.staging.slot_new_path(txn, step);
+        let new_rel = self.staging.slot_new_relpath(txn, step);
+        let old_abs = self.staging.slot_old_path(txn, step);
+        let old_rel = self.staging.slot_old_relpath(txn, step);
+
+        let observed = self.worktree.image(&path_rel)?;
+        if self.fs.exists(&old_abs) {
+            let old_image = self.worktree.drift_image(&old_rel, self.blobs)?;
+            if drift_image_matches_expect(&old_image, mat.expect.as_ref()) {
+                match mat.write.as_ref() {
+                    None => {
+                        self.remove_entry(&old_abs)?;
+                        return Ok(StepOutcome::Skipped);
+                    }
+                    Some(write) => {
+                        if matches(observed.as_ref(), Some(write)) {
+                            self.fsync_file_and_parent(&path_abs)?;
+                            self.remove_entry(&old_abs)?;
+                            if self.fs.exists(&new_abs) {
+                                self.remove_entry(&new_abs)?;
+                            }
+                            return Ok(StepOutcome::Skipped);
+                        }
+                        if observed.is_none() {
+                            if !self.slot_holds_post_image(&new_rel, &new_abs, write)? {
+                                let bytes = self.blobs.get(&write.blob)?;
+                                self.worktree.materialize(&new_rel, write, &bytes)?;
+                            }
+                            self.worktree.ensure_parent(&path_rel)?;
+                            return match crate::fs::publish_file(
+                                self.fs,
+                                &new_abs,
+                                &path_abs,
+                                crate::fs::PublishMode::NoReplace,
+                            ) {
+                                Ok(()) => {
+                                    self.remove_entry(&old_abs)?;
+                                    Ok(StepOutcome::Applied)
+                                }
+                                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                                    let image = self.worktree.drift_image(&path_rel, self.blobs)?;
+                                    let observation = self.publish_deduped(txn, step, image)?;
+                                    Ok(StepOutcome::Drift { observation })
+                                }
+                                Err(err) => {
+                                    Err(rename_err("publish_file", &new_abs, &path_abs, err))
+                                }
+                            };
+                        }
+                        let image = self.worktree.drift_image(&path_rel, self.blobs)?;
+                        let observation = self.publish_deduped(txn, step, image)?;
+                        return Ok(StepOutcome::Drift { observation });
+                    }
+                }
+            }
+            return self.restore_displaced_guarded(
+                txn,
+                step,
+                &old_abs,
+                &new_abs,
+                &path_abs,
+                &path_rel,
+                old_image,
+            );
+        }
+
+        if matches(observed.as_ref(), mat.write.as_ref()) {
+            self.fsync_file_and_parent(&path_abs)?;
+            if self.fs.exists(&new_abs) {
+                self.remove_entry(&new_abs)?;
+            }
+            return Ok(StepOutcome::Skipped);
+        }
+        if !matches(observed.as_ref(), mat.expect.as_ref()) {
+            let image = self.worktree.drift_image(&path_rel, self.blobs)?;
+            let observation = self.publish_deduped(txn, step, image)?;
+            return Ok(StepOutcome::Drift { observation });
+        }
+
+        if mat.write.is_none() {
+            match crate::fs::publish_file(
+                self.fs,
+                &path_abs,
+                &old_abs,
+                crate::fs::PublishMode::NoReplace,
+            ) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    let image = self.worktree.drift_image(&path_rel, self.blobs)?;
+                    let observation = self.publish_deduped(txn, step, image)?;
+                    return Ok(StepOutcome::Drift { observation });
+                }
+                Err(err) => return Err(rename_err("publish_file", &path_abs, &old_abs, err)),
+            }
+            let displaced = self.worktree.drift_image(&old_rel, self.blobs)?;
+            if drift_image_matches_expect(&displaced, mat.expect.as_ref()) {
+                self.remove_entry(&old_abs)?;
+                return Ok(StepOutcome::Applied);
+            }
+            return self.restore_displaced_guarded(
+                txn,
+                step,
+                &old_abs,
+                &new_abs,
+                &path_abs,
+                &path_rel,
+                displaced,
+            );
+        }
+
+        let write = mat.write.clone().expect("checked above");
+        if !self.slot_holds_post_image(&new_rel, &new_abs, &write)? {
+            let bytes = self.blobs.get(&write.blob)?;
+            self.worktree.materialize(&new_rel, &write, &bytes)?;
+        }
+        if mat.expect.is_none() {
+            self.worktree.ensure_parent(&path_rel)?;
+            return match crate::fs::publish_file(
+                self.fs,
+                &new_abs,
+                &path_abs,
+                crate::fs::PublishMode::NoReplace,
+            ) {
+                Ok(()) => Ok(StepOutcome::Applied),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    let image = self.worktree.drift_image(&path_rel, self.blobs)?;
+                    let observation = self.publish_deduped(txn, step, image)?;
+                    Ok(StepOutcome::Drift { observation })
+                }
+                Err(err) => Err(rename_err("publish_file", &new_abs, &path_abs, err)),
+            };
+        }
+
+        match crate::fs::publish_file(
+            self.fs,
+            &path_abs,
+            &old_abs,
+            crate::fs::PublishMode::NoReplace,
+        ) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let image = self.worktree.drift_image(&path_rel, self.blobs)?;
+                let observation = self.publish_deduped(txn, step, image)?;
+                return Ok(StepOutcome::Drift { observation });
+            }
+            Err(err) => return Err(rename_err("publish_file", &path_abs, &old_abs, err)),
+        }
+        let displaced = self.worktree.drift_image(&old_rel, self.blobs)?;
+        if drift_image_matches_expect(&displaced, mat.expect.as_ref()) {
+            match crate::fs::publish_file(
+                self.fs,
+                &new_abs,
+                &path_abs,
+                crate::fs::PublishMode::NoReplace,
+            ) {
+                Ok(()) => {
+                    self.remove_entry(&old_abs)?;
+                    Ok(StepOutcome::Applied)
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    let image = self.worktree.drift_image(&path_rel, self.blobs)?;
+                    let observation = self.publish_deduped(txn, step, image)?;
+                    Ok(StepOutcome::Drift { observation })
+                }
+                Err(err) => Err(rename_err("publish_file", &new_abs, &path_abs, err)),
+            }
+        } else {
+            self.restore_displaced_guarded(
+                txn,
+                step,
+                &old_abs,
+                &new_abs,
+                &path_abs,
+                &path_rel,
+                displaced,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn restore_displaced_guarded(
+        &mut self,
+        txn: TxnId,
+        step: u32,
+        old_abs: &Path,
+        new_abs: &Path,
+        path_abs: &Path,
+        path_rel: &RelPath,
+        image: DriftImage,
+    ) -> Result<StepOutcome, MaterializeError> {
+        if self.observations.is_exhausted(txn, step) {
+            let visible = self.worktree.drift_image(path_rel, self.blobs)?;
+            let observation = self.find_or_publish_exhausted(txn, step, visible)?;
+            return Ok(StepOutcome::Exhausted { observation });
+        }
+        let observation = self.publish_deduped(txn, step, image)?;
+        self.worktree.ensure_parent(path_rel)?;
+        match crate::fs::publish_file(
+            self.fs,
+            old_abs,
+            path_abs,
+            crate::fs::PublishMode::NoReplace,
+        ) {
+            Ok(()) => {
+                if self.fs.exists(new_abs) {
+                    self.remove_entry(new_abs)?;
+                }
+                Ok(StepOutcome::Drift { observation })
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                let visible = self.worktree.drift_image(path_rel, self.blobs)?;
+                let observation = self.find_or_publish_exhausted(txn, step, visible)?;
+                Ok(StepOutcome::Exhausted { observation })
+            }
+            Err(err) => Err(rename_err("publish_file", old_abs, path_abs, err)),
+        }
     }
 
     /// Finds an existing identical observation or publishes this one.
@@ -492,34 +724,49 @@ impl<'a> Materializer<'a> {
     fn remove_entry(&self, path: &Path) -> Result<(), MaterializeError> {
         match self.fs.metadata(path) {
             Ok(meta) if meta.is_dir => {
-                self.fs.remove_dir(path)?;
+                self.fs.remove_dir_durable(path)?;
             }
             _ => {
-                self.fs.remove_file(path)?;
+                self.fs.remove_file_durable(path)?;
             }
-        }
-        if let Some(parent) = path.parent() {
-            let _ = self.fs.sync_dir(parent);
         }
         Ok(())
     }
 
-    fn fsync_file_and_parent(&self, path: &Path) {
-        let _ = self.fs.sync_file(path);
-        if let Some(parent) = path.parent() {
-            let _ = self.fs.sync_dir(parent);
+    fn fsync_file_and_parent(&self, path: &Path) -> Result<(), MaterializeError> {
+        match self.fs.metadata(path) {
+            Ok(meta) if !meta.is_symlink => {
+                self.fs.sync_file(path)?;
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
         }
+        if self.fs.supports_dir_sync() {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    self.fs.sync_dir(parent)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// fsync the destination directory and the source directory when they
     /// differ (§3.9 durability).
-    fn fsync_rename_dirs(&self, dest: &Path, source: &Path) {
+    fn fsync_rename_dirs(&self, dest: &Path, source: &Path) -> Result<(), MaterializeError> {
+        if !self.fs.supports_dir_sync() {
+            return Ok(());
+        }
         let dest_parent = dest.parent().unwrap_or(dest);
         let source_parent = source.parent().unwrap_or(source);
-        let _ = self.fs.sync_dir(dest_parent);
-        if dest_parent != source_parent {
-            let _ = self.fs.sync_dir(source_parent);
+        if !dest_parent.as_os_str().is_empty() {
+            self.fs.sync_dir(dest_parent)?;
         }
+        if dest_parent != source_parent && !source_parent.as_os_str().is_empty() {
+            self.fs.sync_dir(source_parent)?;
+        }
+        Ok(())
     }
 }
 
@@ -964,5 +1211,202 @@ mod tests {
         assert_eq!(fx.worktree.image(&rel("a")).unwrap(), None);
         assert!(!fx.fs.exists(&fx.staging.slot_path(TXN, 0)));
         assert!(fx.published().is_empty());
+    }
+
+    #[test]
+    fn guarded_replace_create_and_remove_succeed() {
+        let mut fx = setup();
+        fx.fs.set_guarded_displacement(true);
+        fx.reserve();
+        fx.blobs.put(b"v1").unwrap();
+        fx.blobs.put(b"v2").unwrap();
+        fx.blobs.put(b"created").unwrap();
+
+        fx.worktree.write_file(&rel("a"), b"v1", 0o644).unwrap();
+        let replace = MaterializeStep {
+            path: rel("a"),
+            expect: Some(image(ContentKind::Text, b"v1", 0o644)),
+            write: Some(image(ContentKind::Text, b"v2", 0o644)),
+        };
+        assert_eq!(
+            fx.materializer(3).apply_write(TXN, 0, &replace).unwrap(),
+            StepOutcome::Applied
+        );
+        assert_eq!(fx.worktree.image(&rel("a")).unwrap(), Some(ObservedImage::File { blob: hash_bytes(b"v2"), mode: 0o644 }));
+        assert!(!fx.fs.exists(&fx.staging.slot_old_path(TXN, 0)));
+        assert!(!fx.fs.exists(&fx.staging.slot_new_path(TXN, 0)));
+
+        let create = MaterializeStep {
+            path: rel("sub/b"),
+            expect: None,
+            write: Some(image(ContentKind::Text, b"created", 0o644)),
+        };
+        assert_eq!(
+            fx.materializer(3).apply_write(TXN, 1, &create).unwrap(),
+            StepOutcome::Applied
+        );
+        assert_eq!(fx.worktree.image(&rel("sub/b")).unwrap(), Some(ObservedImage::File { blob: hash_bytes(b"created"), mode: 0o644 }));
+
+        let remove = MaterializeStep {
+            path: rel("a"),
+            expect: Some(image(ContentKind::Text, b"v2", 0o644)),
+            write: None,
+        };
+        assert_eq!(
+            fx.materializer(3).apply_write(TXN, 2, &remove).unwrap(),
+            StepOutcome::Applied
+        );
+        assert_eq!(fx.worktree.image(&rel("a")).unwrap(), None);
+        assert!(!fx.fs.exists(&fx.staging.slot_old_path(TXN, 2)));
+    }
+
+    #[test]
+    fn guarded_replace_pre_displacement_race_restores_unexpected_entry() {
+        let mut fx = setup();
+        fx.fs.set_guarded_displacement(true);
+        fx.reserve();
+        fx.blobs.put(b"old").unwrap();
+        fx.blobs.put(b"new").unwrap();
+        fx.worktree.write_file(&rel("a"), b"raced", 0o644).unwrap();
+        let step = MaterializeStep {
+            path: rel("a"),
+            expect: Some(image(ContentKind::Text, b"old", 0o644)),
+            write: Some(image(ContentKind::Text, b"new", 0o644)),
+        };
+        let outcome = fx.materializer(3).apply_write(TXN, 0, &step).unwrap();
+        assert!(matches!(outcome, StepOutcome::Drift { observation: Some(_) }));
+        assert_eq!(
+            fx.fs.content(&fx.worktree.root().join("a")).unwrap(),
+            b"raced"
+        );
+    }
+
+    #[test]
+    fn guarded_replace_mid_gap_race_preserves_new_occupant_and_both_images() {
+        let mut fx = setup();
+        fx.fs.set_guarded_displacement(true);
+        fx.reserve();
+        fx.blobs.put(b"old").unwrap();
+        fx.blobs.put(b"new").unwrap();
+        // Simulate crash/gap where expected "old" sits in 0.old, "new" sits in 0.new,
+        // and another writer placed "gap_user" at path a.
+        fx.worktree.write_file(&rel("a"), b"gap_user", 0o644).unwrap();
+        fx.worktree
+            .materialize(
+                &fx.staging.slot_old_relpath(TXN, 0),
+                &image(ContentKind::Text, b"old", 0o644),
+                b"old",
+            )
+            .unwrap();
+        fx.worktree
+            .materialize(
+                &fx.staging.slot_new_relpath(TXN, 0),
+                &image(ContentKind::Text, b"new", 0o644),
+                b"new",
+            )
+            .unwrap();
+
+        let step = MaterializeStep {
+            path: rel("a"),
+            expect: Some(image(ContentKind::Text, b"old", 0o644)),
+            write: Some(image(ContentKind::Text, b"new", 0o644)),
+        };
+        let outcome = fx.materializer(3).apply_write(TXN, 0, &step).unwrap();
+        assert!(matches!(outcome, StepOutcome::Drift { observation: Some(_) }));
+        assert_eq!(fx.fs.content(&fx.worktree.root().join("a")).unwrap(), b"gap_user");
+        assert!(fx.fs.exists(&fx.staging.slot_old_path(TXN, 0)));
+        assert!(fx.fs.exists(&fx.staging.slot_new_path(TXN, 0)));
+    }
+
+    #[test]
+    fn guarded_replace_crash_in_gap_rolls_forward_to_applied() {
+        let mut fx = setup();
+        fx.fs.set_guarded_displacement(true);
+        fx.reserve();
+        fx.blobs.put(b"old").unwrap();
+        fx.blobs.put(b"new").unwrap();
+        fx.worktree
+            .materialize(
+                &fx.staging.slot_old_relpath(TXN, 0),
+                &image(ContentKind::Text, b"old", 0o644),
+                b"old",
+            )
+            .unwrap();
+        fx.worktree
+            .materialize(
+                &fx.staging.slot_new_relpath(TXN, 0),
+                &image(ContentKind::Text, b"new", 0o644),
+                b"new",
+            )
+            .unwrap();
+
+        let step = MaterializeStep {
+            path: rel("a"),
+            expect: Some(image(ContentKind::Text, b"old", 0o644)),
+            write: Some(image(ContentKind::Text, b"new", 0o644)),
+        };
+        let outcome = fx.materializer(3).apply_write(TXN, 0, &step).unwrap();
+        assert_eq!(outcome, StepOutcome::Applied);
+        assert_eq!(fx.fs.content(&fx.worktree.root().join("a")).unwrap(), b"new");
+        assert!(!fx.fs.exists(&fx.staging.slot_old_path(TXN, 0)));
+        assert!(!fx.fs.exists(&fx.staging.slot_new_path(TXN, 0)));
+    }
+
+    #[test]
+    fn guarded_replace_crash_after_publish_before_old_cleanup_skips_cleanly() {
+        let mut fx = setup();
+        fx.fs.set_guarded_displacement(true);
+        fx.reserve();
+        fx.blobs.put(b"old").unwrap();
+        fx.blobs.put(b"new").unwrap();
+        fx.worktree.write_file(&rel("a"), b"new", 0o644).unwrap();
+        fx.worktree
+            .materialize(
+                &fx.staging.slot_old_relpath(TXN, 0),
+                &image(ContentKind::Text, b"old", 0o644),
+                b"old",
+            )
+            .unwrap();
+
+        let step = MaterializeStep {
+            path: rel("a"),
+            expect: Some(image(ContentKind::Text, b"old", 0o644)),
+            write: Some(image(ContentKind::Text, b"new", 0o644)),
+        };
+        let outcome = fx.materializer(3).apply_write(TXN, 0, &step).unwrap();
+        assert_eq!(outcome, StepOutcome::Skipped);
+        assert!(!fx.fs.exists(&fx.staging.slot_old_path(TXN, 0)));
+        assert!(fx.published().is_empty());
+    }
+
+    #[test]
+    fn guarded_restore_double_race_marks_exhausted_and_preserves_both() {
+        let mut fx = setup();
+        fx.fs.set_guarded_displacement(true);
+        fx.reserve();
+        fx.blobs.put(b"old").unwrap();
+        fx.blobs.put(b"new").unwrap();
+        // Displaced user image U is parked in 0.old, while V occupies path a.
+        fx.worktree
+            .materialize(
+                &fx.staging.slot_old_relpath(TXN, 0),
+                &image(ContentKind::Text, b"user_u", 0o644),
+                b"user_u",
+            )
+            .unwrap();
+        fx.worktree.write_file(&rel("a"), b"user_v", 0o644).unwrap();
+
+        let step = MaterializeStep {
+            path: rel("a"),
+            expect: Some(image(ContentKind::Text, b"old", 0o644)),
+            write: Some(image(ContentKind::Text, b"new", 0o644)),
+        };
+        let outcome = fx.materializer(3).apply_write(TXN, 0, &step).unwrap();
+        assert!(matches!(outcome, StepOutcome::Exhausted { observation: Some(_) }));
+        assert_eq!(fx.fs.content(&fx.worktree.root().join("a")).unwrap(), b"user_v");
+        assert_eq!(
+            fx.fs.content(&fx.staging.slot_old_path(TXN, 0)).unwrap(),
+            b"user_u"
+        );
     }
 }

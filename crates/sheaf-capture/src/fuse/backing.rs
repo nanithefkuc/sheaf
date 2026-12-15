@@ -12,8 +12,7 @@
 //! `/` or NUL) joined under `dirfd`. Directory walks use `O_NOFOLLOW` so
 //! symlinked directories are never descended; final-component reads use
 //! `O_NOFOLLOW` so a racing symlink swap cannot redirect I/O outside the
-//! backing tree. `statfs` uses the raw `SYS_fstatfs` syscall because glibc
-//! exposes no `fstatfs` wrapper.
+//! backing tree. `statfs` uses `libc::fstatfs` on the retained `dirfd`.
 
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::io;
@@ -328,17 +327,10 @@ impl Backing {
         }
     }
 
-    /// `statfs` on the retained dirfd via the raw syscall (glibc has no
-    /// `fstatfs` wrapper).
+    /// `statfs` on the retained dirfd via `libc::fstatfs`.
     pub fn statfs(&self) -> io::Result<libc::statfs> {
         let mut buf: libc::statfs = unsafe { std::mem::zeroed() };
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_fstatfs,
-                self.raw(),
-                &mut buf as *mut libc::statfs,
-            )
-        };
+        let rc = unsafe { libc::fstatfs(self.raw(), &mut buf) };
         if rc < 0 {
             Err(io::Error::last_os_error())
         } else {
@@ -485,8 +477,8 @@ fn parse_dirents(buf: &[u8]) -> Vec<RawDirent> {
     let mut out = Vec::new();
     let mut off = 0usize;
     while off + 19 <= buf.len() {
-        let ino = u64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
-        let reclen = u16::from_le_bytes(buf[off + 16..off + 18].try_into().unwrap()) as usize;
+        let ino = u64::from_ne_bytes(buf[off..off + 8].try_into().unwrap());
+        let reclen = u16::from_ne_bytes(buf[off + 16..off + 18].try_into().unwrap()) as usize;
         if reclen < 19 || off + reclen > buf.len() {
             break;
         }
@@ -512,4 +504,29 @@ pub fn is_hard_ignored(name: &OsStr) -> bool {
 /// Convert raw symlink target bytes back to a `Path`.
 pub fn os_string_to_path_target(target: Vec<u8>) -> PathBuf {
     PathBuf::from(OsString::from_vec(target))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn statfs_and_listdir_work_on_backing_dirfd() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("hello.txt"), b"world").unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+
+        let backing = Backing::open(dir.path()).unwrap();
+        let st = backing.statfs().unwrap();
+        assert!(st.f_bsize > 0, "f_bsize must be positive");
+        assert!(st.f_namelen > 0, "f_namelen must be positive");
+
+        let entries = backing.listdir(Path::new("")).unwrap();
+        let names: Vec<String> = entries
+            .iter()
+            .map(|e| e.name.to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().any(|n| n == "hello.txt"));
+        assert!(names.iter().any(|n| n == "sub"));
+    }
 }

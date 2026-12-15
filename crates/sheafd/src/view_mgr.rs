@@ -17,6 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -141,12 +142,25 @@ pub fn resolve_view_root(repo_root: &Path, template: &str, name: &str) -> PathBu
     let expanded = template
         .replace("{view}", name)
         .replace("{repo}", repo_name);
-    let path = PathBuf::from(expanded);
+    #[cfg(windows)]
+    let normalized = expanded.replace('/', "\\");
+    #[cfg(not(windows))]
+    let normalized = expanded.clone();
+    let path = PathBuf::from(&normalized);
     if path.is_absolute() {
-        path
-    } else {
-        repo_root.join(path)
+        return path;
     }
+    let mut out = repo_root.to_path_buf();
+    for seg in expanded.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            part => out.push(part),
+        }
+    }
+    out
 }
 
 /// Spawns a new View from View 0, writes the boundary `.git` file/worktree,
@@ -244,7 +258,7 @@ fn materialize_view_tree(store: &Store, view_id: ViewId, view_root: &Path) -> Re
     entries.sort_by(|a, b| a.1.as_str().cmp(b.1.as_str()));
 
     for (file_id, rel, kind) in entries {
-        let dst = view_root.join(rel.as_str());
+        let dst = sheaf_core::path_policy::join_rel_path(view_root, &rel);
         if kind == EntryKind::Dir {
             fs::create_dir_all(&dst)
                 .map_err(|err| format!("create dir {}: {err}", dst.display()))?;
@@ -269,16 +283,29 @@ fn materialize_view_tree(store: &Store, view_id: ViewId, view_root: &Path) -> Re
         }
         match resolved.kind {
             ContentKind::Symlink => {
-                use std::os::unix::ffi::OsStrExt;
-                let target = std::ffi::OsStr::from_bytes(&resolved.bytes);
-                symlink(target, &dst)
-                    .map_err(|err| format!("create symlink {}: {err}", dst.display()))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::ffi::OsStrExt;
+                    let target = std::ffi::OsStr::from_bytes(&resolved.bytes);
+                    symlink(target, &dst)
+                        .map_err(|err| format!("create symlink {}: {err}", dst.display()))?;
+                }
+                #[cfg(windows)]
+                {
+                    return Err(format!(
+                        "symlink materialization into Views is unsupported on Windows ({})",
+                        dst.display()
+                    ));
+                }
             }
             _ => {
                 fs::write(&dst, &resolved.bytes)
                     .map_err(|err| format!("write {}: {err}", dst.display()))?;
-                let perms = fs::Permissions::from_mode(resolved.mode.unwrap_or(0o644) & 0o7777);
-                let _ = fs::set_permissions(&dst, perms);
+                #[cfg(unix)]
+                {
+                    let perms = fs::Permissions::from_mode(resolved.mode.unwrap_or(0o644) & 0o7777);
+                    let _ = fs::set_permissions(&dst, perms);
+                }
             }
         }
     }
@@ -393,18 +420,45 @@ fn walk_view_dir(
         };
         let full = root.join(&child_rel);
         let meta = fs::symlink_metadata(&full)?;
-        if meta.file_type().is_symlink() {
-            use std::os::unix::ffi::OsStrExt;
+        #[cfg(unix)]
+        let is_reparse = meta.file_type().is_symlink();
+        #[cfg(windows)]
+        let is_reparse = {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+            meta.file_type().is_symlink()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        };
+        if is_reparse {
             let target = fs::read_link(&full)?;
-            if let Ok(rp) = RelPath::new(child_rel.to_string_lossy().as_ref()) {
-                out.insert(rp, (target.as_os_str().as_bytes().to_vec(), true, 0o777));
+            #[cfg(unix)]
+            let target_bytes = {
+                use std::os::unix::ffi::OsStrExt;
+                target.as_os_str().as_bytes().to_vec()
+            };
+            #[cfg(windows)]
+            let target_bytes = target
+                .to_str()
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "non-UTF-8 symlink target in view",
+                    )
+                })?
+                .as_bytes()
+                .to_vec();
+            if let Ok(rp) = sheaf_core::path_policy::normalize_native_rel_path(&child_rel) {
+                out.insert(rp, (target_bytes, true, 0o777));
             }
         } else if meta.is_dir() {
             walk_view_dir(root, &child_rel, out)?;
         } else if meta.is_file() {
             let bytes = fs::read(&full)?;
+            #[cfg(unix)]
             let mode = meta.permissions().mode() & 0o7777;
-            if let Ok(rp) = RelPath::new(child_rel.to_string_lossy().as_ref()) {
+            #[cfg(windows)]
+            let mode = 0o644;
+            if let Ok(rp) = sheaf_core::path_policy::normalize_native_rel_path(&child_rel) {
                 out.insert(rp, (bytes, false, mode));
             }
         }
@@ -539,8 +593,19 @@ pub fn run_verify_hook(
         return Err("no [verify].command configured".to_owned());
     }
     let started = Instant::now();
-    let mut child = Command::new("/bin/sh")
-        .args(["-c", command])
+    #[cfg(unix)]
+    let mut cmd = {
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", command]);
+        c
+    };
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = Command::new("cmd.exe");
+        c.args(["/C", command]);
+        c
+    };
+    let mut child = cmd
         .current_dir(cwd)
         .env("GIT_CEILING_DIRECTORIES", repo_root)
         .stdin(Stdio::null())

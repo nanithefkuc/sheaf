@@ -48,6 +48,26 @@ impl RelPath {
         &self.0
     }
 
+    /// Joins normalized non-empty components with `/` into a validated [`RelPath`].
+    pub fn from_components<'a>(
+        components: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Self, RelPathError> {
+        let mut joined = String::new();
+        for part in components {
+            if part.is_empty() || part == "." || part == ".." || part.contains('/') {
+                return Err(RelPathError {
+                    path: part.to_owned(),
+                    reason: "empty, `.`, `..`, or `/` inside component",
+                });
+            }
+            if !joined.is_empty() {
+                joined.push('/');
+            }
+            joined.push_str(part);
+        }
+        RelPath::new(joined)
+    }
+
     /// `true` if `self` is `ancestor` or lies beneath it.
     pub fn starts_with(&self, ancestor: &RelPath) -> bool {
         self.0 == ancestor.0
