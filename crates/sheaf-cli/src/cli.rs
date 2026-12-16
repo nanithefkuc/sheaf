@@ -17,7 +17,7 @@ pub struct Cli {
     /// Repository root. Defaults to the nearest ancestor of the working
     /// directory containing .sheaf/FORMAT.
     #[arg(short = 'C', long = "root", value_name = "PATH", global = true)]
-    pub root: Option<PathBuf>,
+    pub root: Vec<PathBuf>,
 
     /// Emit machine-readable JSON on stdout (errors stay structured on stderr).
     #[arg(long, global = true)]
@@ -96,6 +96,10 @@ pub enum Command {
         /// Filter entries by external reference prefix.
         #[arg(long = "external-ref", value_name = "PREFIX")]
         external_ref: Option<String>,
+
+        /// Unfold Chapters collapsed into Git CommitFrames instead of showing folded summaries.
+        #[arg(long)]
+        expand: bool,
     },
 
     /// Delta between two references, or a reference and the live state
@@ -420,11 +424,47 @@ pub enum Command {
         view: Option<String>,
     },
 
-    /// Record a Sheaf commit frame and invoke `git commit`.
+    /// Record a Sheaf commit frame and invoke `git commit` (or commit selected Chapters cleanly).
     Commit {
         /// Optional timeline range `<from>..<to>` (defaults to last commit frame..@).
-        #[arg(value_name = "RANGE")]
+        #[arg(value_name = "RANGE", conflicts_with_all = ["chapters", "from", "to"])]
         range: Option<String>,
+
+        /// Range start reference (alternative to `<RANGE>`).
+        #[arg(long, value_name = "REF", conflicts_with_all = ["range", "chapters"])]
+        from: Option<String>,
+
+        /// Range end reference (alternative to `<RANGE>`).
+        #[arg(long, value_name = "REF", conflicts_with_all = ["range", "chapters"])]
+        to: Option<String>,
+
+        /// Commit selected Sheaf Chapters directly from their masks without touching `.git/index` or the live worktree (repeatable).
+        #[arg(long = "chapter", value_name = "LABEL", conflicts_with_all = ["range", "from", "to"])]
+        chapters: Vec<String>,
+
+        /// Create one Git commit per selected Chapter in order (default when `--chapter` is passed).
+        #[arg(long, conflicts_with = "squash", requires = "chapters")]
+        stack: bool,
+
+        /// Squash all selected Chapters into a single Git commit.
+        #[arg(long, conflicts_with = "stack", requires = "chapters")]
+        squash: bool,
+
+        /// Include edits by all actors within each selected Chapter span.
+        #[arg(long = "all-actors", requires = "chapters")]
+        all_actors: bool,
+
+        /// Physically compact contiguous Sheets inside each committed Chapter when safe.
+        #[arg(long = "compact-chapters", requires = "chapters")]
+        compact_chapters: bool,
+
+        /// Physically squash Sheet history across all selected Chapters when safe.
+        #[arg(long = "squash-history", requires = "chapters")]
+        squash_history: bool,
+
+        /// Allow committing selected Chapters even when `.git/index` already has staged changes.
+        #[arg(long = "allow-staged", requires = "chapters")]
+        allow_staged: bool,
 
         /// Preview the commit span and changed files without running `git commit`.
         #[arg(long = "dry-run")]
@@ -530,6 +570,25 @@ pub enum Command {
         lazy: bool,
     },
 
+    /// Stream real-time daemon or hub events as compact NDJSON lines on stdout.
+    Subscribe {
+        /// Explicit control socket path (Unix) or endpoint file path (Windows).
+        #[arg(long, value_name = "PATH")]
+        socket: Option<PathBuf>,
+
+        /// Filter events to these repository roots (repeatable).
+        #[arg(id = "root", short = 'C', long = "root", value_name = "DIR")]
+        roots: Vec<PathBuf>,
+
+        /// Filter events by event kind (repeatable).
+        #[arg(long = "event", value_name = "KIND")]
+        events: Vec<String>,
+
+        /// Only stream events after this LSN.
+        #[arg(long = "since-lsn", value_name = "LSN")]
+        since_lsn: Option<u64>,
+    },
+
     /// Control the local sheafd daemon process.
     Daemon {
         #[command(subcommand)]
@@ -558,6 +617,74 @@ pub enum DaemonCommand {
 
     /// Report daemon status; fails when no daemon is running.
     Status {},
+
+    /// Control the multiplexed user-level sheafd hub daemon.
+    Hub {
+        #[command(subcommand)]
+        action: HubCommand,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubCommand {
+    /// Spawn the multiplexed user-level sheafd hub and wait until it answers `hub_status`.
+    Start {
+        /// Control socket path (Unix) or endpoint file path (Windows). Defaults to `hub_socket_path()`.
+        #[arg(long, value_name = "PATH")]
+        socket: Option<PathBuf>,
+
+        /// Initial repository roots to enroll at startup (repeatable).
+        #[arg(id = "root", short = 'C', long = "root", value_name = "PATH")]
+        roots: Vec<PathBuf>,
+
+        /// Idle seconds before unloading an inactive store while keeping its watcher armed.
+        #[arg(long = "idle-unload-s", default_value_t = 60, value_name = "SECONDS")]
+        idle_unload_s: u64,
+
+        /// Path to the sheafd binary; defaults to the sheafd next to this sheaf binary.
+        #[arg(long, value_name = "PATH")]
+        sheafd: Option<PathBuf>,
+
+        /// Milliseconds to wait for readiness before giving up and killing the child.
+        #[arg(long = "timeout-ms", value_name = "MS")]
+        timeout_ms: Option<u64>,
+    },
+
+    /// Ask the running hub daemon to shut down (protocol `shutdown`).
+    Stop {
+        /// Control socket path (Unix) or endpoint file path (Windows). Defaults to `hub_socket_path()`.
+        #[arg(long, value_name = "PATH")]
+        socket: Option<PathBuf>,
+    },
+
+    /// Report hub daemon status and enrolled roots; fails when no hub is running.
+    Status {
+        /// Control socket path (Unix) or endpoint file path (Windows). Defaults to `hub_socket_path()`.
+        #[arg(long, value_name = "PATH")]
+        socket: Option<PathBuf>,
+    },
+
+    /// Enroll a Sheaf v2 repository root into the running hub daemon (`hub_enroll`).
+    Enroll {
+        /// Control socket path (Unix) or endpoint file path (Windows). Defaults to `hub_socket_path()`.
+        #[arg(long, value_name = "PATH")]
+        socket: Option<PathBuf>,
+
+        /// Repository root to enroll (defaults to `--root/-C` or nearest `.sheaf/FORMAT` ancestor).
+        #[arg(id = "target_root", value_name = "ROOT")]
+        root: Option<PathBuf>,
+    },
+
+    /// Detach a repository root from the running hub daemon (`hub_detach`).
+    Detach {
+        /// Control socket path (Unix) or endpoint file path (Windows). Defaults to `hub_socket_path()`.
+        #[arg(long, value_name = "PATH")]
+        socket: Option<PathBuf>,
+
+        /// Repository root to detach (defaults to `--root/-C` or nearest `.sheaf/FORMAT` ancestor).
+        #[arg(id = "target_root", value_name = "ROOT")]
+        root: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -631,6 +758,28 @@ pub enum ViewCommand {
         /// Optional disconnect grace period in seconds.
         #[arg(long = "disconnect-grace-s", value_name = "SECONDS")]
         disconnect_grace_s: Option<u64>,
+
+        /// Optional timeline reference (`chapter:<label>`, `branch:<name>`, `@~N`, numeric LSN, or timestamp) to spawn from instead of live state.
+        #[arg(long, value_name = "REF")]
+        from: Option<String>,
+    },
+
+    /// Refresh an existing View in-place against the live workspace (`main`).
+    Refresh {
+        /// View name.
+        name: String,
+
+        /// Preview the refresh plan and diverged collisions without modifying disk or WAL.
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+
+        /// Reset these diverged View paths back to `main`'s version (repeatable).
+        #[arg(long = "reset-path", value_name = "PATH")]
+        reset_paths: Vec<String>,
+
+        /// Keep diverged View edits in place while still refreshing non-diverged paths.
+        #[arg(long = "keep-diverged")]
+        keep_diverged: bool,
     },
 
     /// Renew an active lease on a View.
@@ -991,6 +1140,304 @@ mod tests {
                 assert_eq!(disconnect_grace_s, Some(5));
             }
             _ => panic!("expected ViewCommand::RenewLease"),
+        }
+    }
+
+    #[test]
+    fn cli_command_tree_debug_assert_is_valid() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn phase_b_cli_flags_and_conflicts_parse() {
+        let sp = Cli::try_parse_from([
+            "sheaf",
+            "view",
+            "spawn",
+            "hist-v",
+            "--from",
+            "chapter:cp1",
+            "--no-git-worktree",
+        ])
+        .expect("parse view spawn --from");
+        match sp.command {
+            Command::View {
+                command:
+                    ViewCommand::Spawn {
+                        name,
+                        from,
+                        no_git_worktree,
+                        ..
+                    },
+            } => {
+                assert_eq!(name, "hist-v");
+                assert_eq!(from.as_deref(), Some("chapter:cp1"));
+                assert!(no_git_worktree);
+            }
+            _ => panic!("expected ViewCommand::Spawn"),
+        }
+
+        let rf = Cli::try_parse_from([
+            "sheaf",
+            "view",
+            "refresh",
+            "worker-1",
+            "--dry-run",
+            "--reset-path",
+            "a.txt",
+            "--reset-path",
+            "b/c.txt",
+            "--keep-diverged",
+        ])
+        .expect("parse view refresh");
+        match rf.command {
+            Command::View {
+                command:
+                    ViewCommand::Refresh {
+                        name,
+                        dry_run,
+                        reset_paths,
+                        keep_diverged,
+                    },
+            } => {
+                assert_eq!(name, "worker-1");
+                assert!(dry_run);
+                assert_eq!(reset_paths, vec!["a.txt", "b/c.txt"]);
+                assert!(keep_diverged);
+            }
+            _ => panic!("expected ViewCommand::Refresh"),
+        }
+
+        let cm = Cli::try_parse_from([
+            "sheaf",
+            "commit",
+            "--chapter",
+            "c1",
+            "--chapter",
+            "c2",
+            "--squash",
+            "--all-actors",
+            "--compact-chapters",
+            "--squash-history",
+            "--allow-staged",
+            "--dry-run",
+            "--",
+            "-m",
+            "squash work",
+        ])
+        .expect("parse commit --chapter");
+        match cm.command {
+            Command::Commit {
+                range,
+                from,
+                to,
+                chapters,
+                stack,
+                squash,
+                all_actors,
+                compact_chapters,
+                squash_history,
+                allow_staged,
+                dry_run,
+                git_args,
+            } => {
+                assert!(range.is_none());
+                assert!(from.is_none());
+                assert!(to.is_none());
+                assert_eq!(chapters, vec!["c1", "c2"]);
+                assert!(!stack);
+                assert!(squash);
+                assert!(all_actors);
+                assert!(compact_chapters);
+                assert!(squash_history);
+                assert!(allow_staged);
+                assert!(dry_run);
+                assert_eq!(git_args, vec!["-m", "squash work"]);
+            }
+            _ => panic!("expected Command::Commit"),
+        }
+
+        assert!(
+            Cli::try_parse_from(["sheaf", "commit", "--chapter", "c1", "--stack", "--squash"])
+                .is_err(),
+            "--stack and --squash must conflict"
+        );
+        assert!(
+            Cli::try_parse_from(["sheaf", "commit", "1..2", "--chapter", "c1"]).is_err(),
+            "range and --chapter must conflict"
+        );
+        assert!(
+            Cli::try_parse_from(["sheaf", "commit", "--from", "1", "--chapter", "c1"]).is_err(),
+            "--from and --chapter must conflict"
+        );
+        assert!(
+            Cli::try_parse_from(["sheaf", "commit", "--to", "2", "--chapter", "c1"]).is_err(),
+            "--to and --chapter must conflict"
+        );
+        for flag in [
+            "--stack",
+            "--squash",
+            "--all-actors",
+            "--compact-chapters",
+            "--squash-history",
+            "--allow-staged",
+        ] {
+            assert!(
+                Cli::try_parse_from(["sheaf", "commit", flag]).is_err(),
+                "{flag} without --chapter must be rejected"
+            );
+        }
+
+        let lg = Cli::try_parse_from(["sheaf", "log", "--expand"]).expect("parse log --expand");
+        match lg.command {
+            Command::Log { expand, .. } => assert!(expand),
+            _ => panic!("expected Command::Log"),
+        }
+
+        let hs = Cli::try_parse_from([
+            "sheaf",
+            "daemon",
+            "hub",
+            "start",
+            "--socket",
+            "/tmp/hub.sock",
+            "--root",
+            "/repo1",
+            "--root",
+            "/repo2",
+            "--idle-unload-s",
+            "30",
+            "--sheafd",
+            "/usr/bin/sheafd",
+            "--timeout-ms",
+            "2500",
+        ])
+        .expect("parse daemon hub start");
+        match hs.command {
+            Command::Daemon {
+                command:
+                    DaemonCommand::Hub {
+                        action:
+                            HubCommand::Start {
+                                socket,
+                                roots,
+                                idle_unload_s,
+                                sheafd,
+                                timeout_ms,
+                            },
+                    },
+            } => {
+                assert_eq!(socket, Some(PathBuf::from("/tmp/hub.sock")));
+                assert_eq!(
+                    roots,
+                    vec![PathBuf::from("/repo1"), PathBuf::from("/repo2")]
+                );
+                assert_eq!(idle_unload_s, 30);
+                assert_eq!(sheafd, Some(PathBuf::from("/usr/bin/sheafd")));
+                assert_eq!(timeout_ms, Some(2500));
+            }
+            _ => panic!("expected HubCommand::Start"),
+        }
+
+        for sub in ["stop", "status"] {
+            assert!(
+                Cli::try_parse_from(["sheaf", "daemon", "hub", sub, "--socket", "/tmp/hub.sock"])
+                    .is_ok()
+            );
+        }
+        let he = Cli::try_parse_from([
+            "sheaf",
+            "daemon",
+            "hub",
+            "enroll",
+            "--socket",
+            "/tmp/hub.sock",
+            "/repo1",
+        ])
+        .expect("parse hub enroll");
+        match he.command {
+            Command::Daemon {
+                command:
+                    DaemonCommand::Hub {
+                        action: HubCommand::Enroll { socket, root },
+                    },
+            } => {
+                assert_eq!(socket, Some(PathBuf::from("/tmp/hub.sock")));
+                assert_eq!(root, Some(PathBuf::from("/repo1")));
+            }
+            _ => panic!("expected HubCommand::Enroll"),
+        }
+
+        let sub = Cli::try_parse_from([
+            "sheaf",
+            "subscribe",
+            "--socket",
+            "/tmp/hub.sock",
+            "--root",
+            "/repo1",
+            "--root",
+            "/repo2",
+            "--event",
+            "sheet_committed",
+            "--event",
+            "view_spawn",
+            "--since-lsn",
+            "12",
+        ])
+        .expect("parse subscribe");
+        match sub.command {
+            Command::Subscribe {
+                socket,
+                roots,
+                events,
+                since_lsn,
+            } => {
+                assert_eq!(socket, Some(PathBuf::from("/tmp/hub.sock")));
+                assert_eq!(
+                    roots,
+                    vec![PathBuf::from("/repo1"), PathBuf::from("/repo2")]
+                );
+                assert_eq!(events, vec!["sheet_committed", "view_spawn"]);
+                assert_eq!(since_lsn, Some(12));
+            }
+            _ => panic!("expected Command::Subscribe"),
+        }
+
+        let sub_c = Cli::try_parse_from(["sheaf", "-C", "/repo1", "subscribe"])
+            .expect("parse -C before subscribe");
+        match sub_c.command {
+            Command::Subscribe { roots, .. } => {
+                assert_eq!(roots, vec![PathBuf::from("/repo1")]);
+            }
+            _ => panic!("expected Command::Subscribe"),
+        }
+
+        let en_c = Cli::try_parse_from(["sheaf", "daemon", "hub", "enroll", "-C", "/repo1"])
+            .expect("parse hub enroll -C");
+        assert_eq!(en_c.root, vec![PathBuf::from("/repo1")]);
+
+        let dt_pos = Cli::try_parse_from([
+            "sheaf",
+            "daemon",
+            "hub",
+            "detach",
+            "--socket",
+            "/tmp/hub.sock",
+            "/repo2",
+        ])
+        .expect("parse hub detach");
+        match dt_pos.command {
+            Command::Daemon {
+                command:
+                    DaemonCommand::Hub {
+                        action: HubCommand::Detach { socket, root },
+                    },
+            } => {
+                assert_eq!(socket, Some(PathBuf::from("/tmp/hub.sock")));
+                assert_eq!(root, Some(PathBuf::from("/repo2")));
+            }
+            _ => panic!("expected HubCommand::Detach"),
         }
     }
 }

@@ -1904,3 +1904,264 @@ fn mcp_report_issue_annotations_reflect_publish_and_write_gates() {
     assert_eq!(pub_tool["annotations"]["openWorldHint"], json!(true));
 }
 
+#[test]
+fn mcp_phase_b_view_from_refresh_commit_chapters_and_log_expand() {
+    let repo = tempfile::tempdir().expect("temp dir");
+    std::fs::write(repo.path().join("alpha.txt"), "a1\n").unwrap();
+    std::fs::write(repo.path().join("beta.txt"), "b1\n").unwrap();
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.name", "Sheaf Test"][..],
+        &["config", "user.email", "sheaf@example.test"][..],
+        &["add", "alpha.txt", "beta.txt"][..],
+        &["commit", "-m", "initial"][..],
+    ] {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(args)
+            .output()
+            .expect("git setup");
+        assert!(out.status.success(), "git {:?} failed", args);
+    }
+    let init_out = Command::new(sheaf_bin())
+        .args(["-C", &repo.path().display().to_string(), "init"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("sheaf init");
+    assert!(init_out.status.success());
+
+    let mut daemon_cmd = Command::new(sheafd_bin());
+    let daemon = DaemonGuard(
+        daemon_cmd
+            .args([
+                "run",
+                "--root",
+                &repo.path().display().to_string(),
+                "--backend",
+                "watcher",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sheafd"),
+    );
+
+    let mut rw = spawn_server_with_env(
+        repo.path(),
+        &[
+            ("SHEAF_MCP_ALLOW_WRITE", "1"),
+            ("SHEAF_ACTOR", "agent/claude"),
+            ("SHEAF_SESSION", "agent/claude-phase-b-test"),
+        ],
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        send(
+            &mut rw,
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                     "params": { "name": "sheaf_v2_status", "arguments": {} } }),
+        );
+        let resp = recv(&rw);
+        if resp["result"]["isError"] == json!(false) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "daemon never ready: {resp}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let call_rw = |srv: &mut Server, id: u64, name: &str, args: Value| -> Value {
+        send(
+            srv,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": args }
+            }),
+        );
+        recv(srv)
+    };
+
+    // Record c1 (alpha), c2 (beta), and open chapter ch-open (gamma).
+    std::fs::write(repo.path().join("alpha.txt"), "a2\n").unwrap();
+    assert_eq!(call_rw(&mut rw, 2, "sheaf_v2_reconcile", json!({}))["result"]["isError"], json!(false));
+    assert_eq!(call_rw(&mut rw, 3, "sheaf_v2_chapter", json!({ "label": "c1" }))["result"]["isError"], json!(false));
+
+    std::fs::write(repo.path().join("beta.txt"), "b2\n").unwrap();
+    assert_eq!(call_rw(&mut rw, 4, "sheaf_v2_reconcile", json!({}))["result"]["isError"], json!(false));
+    assert_eq!(call_rw(&mut rw, 5, "sheaf_v2_chapter", json!({ "label": "c2" }))["result"]["isError"], json!(false));
+
+    std::fs::write(repo.path().join("gamma.txt"), "open\n").unwrap();
+    assert_eq!(call_rw(&mut rw, 6, "sheaf_v2_reconcile", json!({}))["result"]["isError"], json!(false));
+    assert_eq!(call_rw(&mut rw, 7, "sheaf_v2_chapter", json!({ "label": "ch-open" }))["result"]["isError"], json!(false));
+
+    // 1. sheaf_v2_view spawn with `from: "c1"` captures historical state at c1.
+    let spawn_hist = call_rw(
+        &mut rw,
+        8,
+        "sheaf_v2_view",
+        json!({ "action": "spawn", "name": "v-hist", "from": "c1" }),
+    );
+    assert_eq!(spawn_hist["result"]["isError"], json!(false), "{spawn_hist}");
+    let hist_root = PathBuf::from(
+        spawn_hist["result"]["structuredContent"]["view"]["root"]
+            .as_str()
+            .expect("v-hist root"),
+    );
+    assert_eq!(std::fs::read_to_string(hist_root.join("alpha.txt")).unwrap(), "a2\n");
+    assert_eq!(std::fs::read_to_string(hist_root.join("beta.txt")).unwrap(), "b1\n");
+    assert!(!hist_root.join("gamma.txt").exists());
+    assert_eq!(
+        call_rw(&mut rw, 9, "sheaf_v2_view", json!({ "action": "drop", "name": "v-hist" }))["result"]["isError"],
+        json!(false)
+    );
+
+    // 2. sheaf_v2_commit with chapters, mode, all_actors, compact_chapters, dry_run.
+    let dry_commit = call_rw(
+        &mut rw,
+        10,
+        "sheaf_v2_commit",
+        json!({
+            "chapters": ["c1", "c2"],
+            "mode": "squash",
+            "all_actors": true,
+            "dry_run": true,
+        }),
+    );
+    assert_eq!(dry_commit["result"]["isError"], json!(false), "{dry_commit}");
+    assert_eq!(dry_commit["result"]["structuredContent"]["dry_run"], json!(true));
+
+    let real_commit = call_rw(
+        &mut rw,
+        11,
+        "sheaf_v2_commit",
+        json!({
+            "chapters": ["c1", "c2"],
+            "mode": "stack",
+            "all_actors": true,
+            "compact_chapters": true,
+            "allow_staged": false,
+        }),
+    );
+    assert_eq!(real_commit["result"]["isError"], json!(false), "{real_commit}");
+    let commit_sc = &real_commit["result"]["structuredContent"];
+    assert_eq!(commit_sc["committed"], json!(true));
+    assert_eq!(commit_sc["commits"].as_array().unwrap().len(), 2);
+    assert_eq!(commit_sc["live_worktree_preserved"], json!(true));
+    assert_eq!(std::fs::read_to_string(repo.path().join("gamma.txt")).unwrap(), "open\n");
+
+    // 3. sheaf_v2_log with `expand` via read-only server (folds by default, unfolds with expand=true).
+    let mut ro = spawn_server(repo.path());
+    send(
+        &mut ro,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                 "params": { "name": "sheaf_v2_log", "arguments": {} } }),
+    );
+    let folded_resp = recv(&ro);
+    assert_eq!(folded_resp["result"]["isError"], json!(false), "{folded_resp}");
+    let folded_sc = &folded_resp["result"]["structuredContent"];
+    assert_eq!(folded_sc["expanded"], json!(false));
+    let folded_chapters: Vec<&str> = folded_sc["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "chapter")
+        .filter_map(|e| e["label"].as_str())
+        .collect();
+    assert_eq!(folded_chapters, vec!["ch-open"]);
+
+    send(
+        &mut ro,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                 "params": { "name": "sheaf_v2_log", "arguments": { "expand": true } } }),
+    );
+    let expanded_resp = recv(&ro);
+    assert_eq!(expanded_resp["result"]["isError"], json!(false), "{expanded_resp}");
+    let expanded_sc = &expanded_resp["result"]["structuredContent"];
+    assert_eq!(expanded_sc["expanded"], json!(true));
+    let expanded_chapters: Vec<&str> = expanded_sc["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "chapter")
+        .filter_map(|e| e["label"].as_str())
+        .collect();
+    assert!(expanded_chapters.contains(&"c1"));
+    assert!(expanded_chapters.contains(&"c2"));
+    assert!(expanded_chapters.contains(&"ch-open"));
+    drop(ro);
+
+    // 4. sheaf_v2_view action `refresh` with dry_run, keep_diverged, reset_paths.
+    let spawn_live = call_rw(
+        &mut rw,
+        12,
+        "sheaf_v2_view",
+        json!({ "action": "spawn", "name": "v-live" }),
+    );
+    assert_eq!(spawn_live["result"]["isError"], json!(false), "{spawn_live}");
+    let live_root = PathBuf::from(
+        spawn_live["result"]["structuredContent"]["view"]["root"]
+            .as_str()
+            .expect("v-live root"),
+    );
+
+    // Advance trunk on alpha.txt and beta.txt; collide only on beta.txt inside v-live.
+    std::fs::write(repo.path().join("alpha.txt"), "a3\n").unwrap();
+    std::fs::write(repo.path().join("beta.txt"), "b3\n").unwrap();
+    assert_eq!(call_rw(&mut rw, 13, "sheaf_v2_reconcile", json!({}))["result"]["isError"], json!(false));
+    std::fs::write(live_root.join("beta.txt"), "view-b\n").unwrap();
+
+    let refresh_dry = call_rw(
+        &mut rw,
+        14,
+        "sheaf_v2_view",
+        json!({
+            "action": "refresh",
+            "name": "v-live",
+            "keep_diverged": true,
+            "dry_run": true,
+        }),
+    );
+    assert_eq!(refresh_dry["result"]["isError"], json!(false), "{refresh_dry}");
+    let dry_sc = &refresh_dry["result"]["structuredContent"];
+    assert_eq!(dry_sc["action"], json!("refresh"));
+    assert_eq!(dry_sc["dry_run"], json!(true));
+    assert!(dry_sc["kept_diverged_paths"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("beta.txt")));
+    assert_eq!(std::fs::read_to_string(live_root.join("alpha.txt")).unwrap(), "a2\n");
+
+    let refresh_reset = call_rw(
+        &mut rw,
+        15,
+        "sheaf_v2_view",
+        json!({
+            "action": "refresh",
+            "name": "v-live",
+            "reset_paths": ["beta.txt"],
+        }),
+    );
+    assert_eq!(refresh_reset["result"]["isError"], json!(false), "{refresh_reset}");
+    let reset_sc = &refresh_reset["result"]["structuredContent"];
+    assert_eq!(reset_sc["action"], json!("refresh"));
+    assert_eq!(reset_sc["reset_paths"], json!(["beta.txt"]));
+    assert!(reset_sc["refreshed_paths"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("alpha.txt")));
+    assert_eq!(std::fs::read_to_string(live_root.join("alpha.txt")).unwrap(), "a3\n");
+    assert_eq!(std::fs::read_to_string(live_root.join("beta.txt")).unwrap(), "b3\n");
+
+    assert_eq!(
+        call_rw(&mut rw, 16, "sheaf_v2_view", json!({ "action": "abandon", "name": "v-live" }))["result"]["isError"],
+        json!(false)
+    );
+
+    drop(rw);
+    drop(daemon);
+}
+

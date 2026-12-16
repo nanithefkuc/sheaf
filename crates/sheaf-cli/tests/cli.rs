@@ -1631,7 +1631,485 @@ fn daemon_stop_then_immediate_start_succeeds_across_cycles() {
     );
 }
 
+#[test]
+fn phase_b_view_spawn_from_and_view_refresh_cli_flows() {
+    let repo = tmp_repo(&[
+        ("a.txt", "a0\n"),
+        ("b.txt", "b0\n"),
+        ("c.txt", "c0\n"),
+    ]);
+    init_repo(repo.path());
+    std::fs::write(
+        repo.path().join(".sheaf/config.toml"),
+        "[capture]\nsettle_ms = 20\nreconcile_interval_s = 3600\n",
+    )
+    .unwrap();
+    let root_arg = repo_arg(repo.path());
+    let _daemon = spawn_daemon(repo.path());
+    wait_for_daemon(&root_arg, Instant::now() + Duration::from_secs(15));
 
+    // Edit a.txt -> wait for capture -> stamp chapter `cp1` -> advance a.txt again.
+    let base_status: Value =
+        serde_json::from_str(&stdout_str(&run_sheaf(&[&root_arg, "--json", "status"]))).unwrap();
+    let lsn0 = base_status["last_lsn"].as_u64().unwrap();
 
+    std::fs::write(repo.path().join("a.txt"), "a1\n").unwrap();
+    let lsn_a1 = wait_for_entry(&root_arg, "a.txt", lsn0, Instant::now() + Duration::from_secs(10));
+    let cp = run_sheaf(&[&root_arg, "--json", "chapter", "cp1"]);
+    assert!(cp.status.success(), "chapter cp1: {}", stderr_str(&cp));
 
+    std::fs::write(repo.path().join("a.txt"), "a2\n").unwrap();
+    let _lsn_a2 = wait_for_entry(&root_arg, "a.txt", lsn_a1, Instant::now() + Duration::from_secs(10));
+
+    // `view spawn --from chapter:cp1` and numeric `--from <LSN>` spawn historical snapshots.
+    let sp_ch = run_sheaf(&[
+        &root_arg,
+        "--json",
+        "view",
+        "spawn",
+        "hist-ch",
+        "--from",
+        "chapter:cp1",
+        "--no-git-worktree",
+    ]);
+    assert!(sp_ch.status.success(), "view spawn --from chapter: {}", stderr_str(&sp_ch));
+    let sp_ch_val: Value = serde_json::from_str(&stdout_str(&sp_ch)).unwrap();
+    let hist_ch_root = PathBuf::from(sp_ch_val["view"]["root"].as_str().unwrap());
+    assert_eq!(std::fs::read_to_string(hist_ch_root.join("a.txt")).unwrap(), "a1\n");
+
+    let sp_num = run_sheaf(&[
+        &root_arg,
+        "--json",
+        "view",
+        "spawn",
+        "hist-num",
+        "--from",
+        &lsn0.to_string(),
+        "--no-git-worktree",
+    ]);
+    assert!(sp_num.status.success(), "view spawn --from numeric: {}", stderr_str(&sp_num));
+    let sp_num_val: Value = serde_json::from_str(&stdout_str(&sp_num)).unwrap();
+    let hist_num_root = PathBuf::from(sp_num_val["view"]["root"].as_str().unwrap());
+    assert_eq!(std::fs::read_to_string(hist_num_root.join("a.txt")).unwrap(), "a0\n");
+
+    // Spawn live view `v_work`, create clean main update on `a.txt` and collision on `b.txt`.
+    let sp_live = run_sheaf(&[
+        &root_arg,
+        "--json",
+        "view",
+        "spawn",
+        "v_work",
+        "--no-git-worktree",
+    ]);
+    assert!(sp_live.status.success(), "spawn v_work: {}", stderr_str(&sp_live));
+    let sp_live_val: Value = serde_json::from_str(&stdout_str(&sp_live)).unwrap();
+    let live_root = PathBuf::from(sp_live_val["view"]["root"].as_str().unwrap());
+
+    std::fs::write(live_root.join("b.txt"), "view-b\n").unwrap();
+    std::fs::write(live_root.join("c.txt"), "view-c\n").unwrap();
+
+    let st_pre: Value =
+        serde_json::from_str(&stdout_str(&run_sheaf(&[&root_arg, "--json", "status"]))).unwrap();
+    let lsn_pre = st_pre["last_lsn"].as_u64().unwrap();
+    std::fs::write(repo.path().join("a.txt"), "a3-main\n").unwrap();
+    std::fs::write(repo.path().join("b.txt"), "b1-main\n").unwrap();
+    std::fs::write(repo.path().join("c.txt"), "c1-main\n").unwrap();
+    let _ = wait_for_entry(&root_arg, "c.txt", lsn_pre, Instant::now() + Duration::from_secs(10));
+    let _ = wait_for_entry(&root_arg, "b.txt", lsn_pre, Instant::now() + Duration::from_secs(10));
+    let _ = wait_for_entry(&root_arg, "a.txt", lsn_pre, Instant::now() + Duration::from_secs(10));
+
+    // `--dry-run` succeeds (exit 0) and reports `aborted: true` + `diverged` without modifying disk.
+    let dry = run_sheaf(&[&root_arg, "--json", "view", "refresh", "v_work", "--dry-run"]);
+    assert!(dry.status.success(), "dry-run refresh failed: {}", stderr_str(&dry));
+    let dry_val: Value = serde_json::from_str(&stdout_str(&dry)).unwrap();
+    assert_eq!(dry_val["dry_run"], json!(true));
+    assert_eq!(dry_val["aborted"], json!(true));
+    assert!(dry_val["diverged"].as_array().unwrap().iter().any(|v| v == "b.txt"));
+    assert_eq!(std::fs::read_to_string(live_root.join("a.txt")).unwrap(), "a2\n");
+
+    // Non-dry-run refresh with collisions exits non-zero cleanly, emitting `--json` on stdout + error on stderr.
+    let aborted_json = run_sheaf(&[&root_arg, "--json", "view", "refresh", "v_work"]);
+    assert!(!aborted_json.status.success(), "aborted refresh must exit non-zero");
+    let ab_out: Value = serde_json::from_str(&stdout_str(&aborted_json)).expect("stdout JSON on aborted refresh");
+    assert_eq!(ab_out["aborted"], json!(true));
+    let ab_err: Value = serde_json::from_str(&stderr_str(&aborted_json)).expect("stderr error JSON");
+    assert_eq!(ab_err["error"]["code"], json!("view_diverged"));
+
+    // Human mode also prints diverged paths and exits non-zero.
+    let aborted_human = run_sheaf(&[&root_arg, "view", "refresh", "v_work"]);
+    assert!(!aborted_human.status.success());
+    assert!(stdout_str(&aborted_human).contains("b.txt"), "{}", stdout_str(&aborted_human));
+    assert!(stdout_str(&aborted_human).contains("aborted"), "{}", stdout_str(&aborted_human));
+
+    // Resolve `c.txt` via `--reset-path` while keeping `b.txt` via `--keep-diverged`.
+    let resolved = run_sheaf(&[
+        &root_arg,
+        "--json",
+        "view",
+        "refresh",
+        "v_work",
+        "--reset-path",
+        "c.txt",
+        "--keep-diverged",
+    ]);
+    assert!(resolved.status.success(), "refresh keep+reset failed: {}", stderr_str(&resolved));
+    let res_val: Value = serde_json::from_str(&stdout_str(&resolved)).unwrap();
+    assert_eq!(res_val["aborted"], json!(false));
+    assert_eq!(res_val["reset_paths"], json!(["c.txt"]));
+    assert_eq!(res_val["kept_diverged_paths"], json!(["b.txt"]));
+    assert!(res_val["refreshed_paths"].as_array().unwrap().iter().any(|v| v == "a.txt"));
+    assert_eq!(std::fs::read_to_string(live_root.join("a.txt")).unwrap(), "a3-main\n");
+    assert_eq!(std::fs::read_to_string(live_root.join("b.txt")).unwrap(), "view-b\n");
+    assert_eq!(std::fs::read_to_string(live_root.join("c.txt")).unwrap(), "c1-main\n");
+
+    assert!(run_sheaf(&[&root_arg, "daemon", "stop"]).status.success());
+}
+
+#[test]
+fn phase_b_commit_chapters_and_log_expand_cli_flows() {
+    let repo = tmp_repo(&[("seed.txt", "seed\n")]);
+    let git = |args: &[&str]| {
+        let st = Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .status()
+            .expect("run git");
+        assert!(st.success(), "git {args:?} failed");
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.name", "Tester"]);
+    git(&["config", "user.email", "tester@example.com"]);
+    git(&["add", "seed.txt"]);
+    git(&["commit", "-m", "initial commit"]);
+
+    init_repo(repo.path());
+    std::fs::write(
+        repo.path().join(".sheaf/config.toml"),
+        "[capture]\nsettle_ms = 20\nreconcile_interval_s = 3600\n",
+    )
+    .unwrap();
+    let root_arg = repo_arg(repo.path());
+    let _daemon = spawn_daemon(repo.path());
+    wait_for_daemon(&root_arg, Instant::now() + Duration::from_secs(15));
+
+    let st0: Value =
+        serde_json::from_str(&stdout_str(&run_sheaf(&[&root_arg, "--json", "status"]))).unwrap();
+    let mut lsn = st0["last_lsn"].as_u64().unwrap();
+
+    // Chapter c1: a.txt with external-ref
+    std::fs::write(repo.path().join("a.txt"), "alpha\n").unwrap();
+    lsn = wait_for_entry(&root_arg, "a.txt", lsn, Instant::now() + Duration::from_secs(10));
+    assert!(
+        run_sheaf(&[&root_arg, "chapter", "c1", "--external-ref", "pr-101"])
+            .status
+            .success()
+    );
+
+    // Chapter c2: b.txt
+    std::fs::write(repo.path().join("b.txt"), "beta\n").unwrap();
+    lsn = wait_for_entry(&root_arg, "b.txt", lsn, Instant::now() + Duration::from_secs(10));
+    assert!(run_sheaf(&[&root_arg, "chapter", "c2"]).status.success());
+
+    // Live WIP file after c2 must stay preserved on disk.
+    std::fs::write(repo.path().join("wip.txt"), "uncommitted wip\n").unwrap();
+    let _ = wait_for_entry(&root_arg, "wip.txt", lsn, Instant::now() + Duration::from_secs(10));
+
+    // Dry-run chapter commit defaults to `mode: "stack"`.
+    let dry = Command::new(sheaf_bin())
+        .args([&root_arg, "--json", "commit", "--chapter", "c1", "--chapter", "c2", "--dry-run"])
+        .env("GIT_AUTHOR_NAME", "Tester")
+        .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+        .env("GIT_COMMITTER_NAME", "Tester")
+        .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+        .output()
+        .unwrap();
+    assert!(dry.status.success(), "dry-run commit: {}", stderr_str(&dry));
+    let dry_val: Value = serde_json::from_str(&stdout_str(&dry)).unwrap();
+    assert_eq!(dry_val["mode"], json!("stack"));
+    assert_eq!(dry_val["commits"].as_array().unwrap().len(), 2);
+    assert_eq!(dry_val["live_worktree_preserved"], json!(true));
+
+    // Real stack commit (human output) creates 2 commits and preserves wip.txt.
+    let commit_out = Command::new(sheaf_bin())
+        .args([&root_arg, "commit", "--chapter", "c1", "--chapter", "c2"])
+        .env("GIT_AUTHOR_NAME", "Tester")
+        .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+        .env("GIT_COMMITTER_NAME", "Tester")
+        .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+        .output()
+        .unwrap();
+    assert!(commit_out.status.success(), "commit: {}", stderr_str(&commit_out));
+    let commit_txt = stdout_str(&commit_out);
+    assert!(commit_txt.contains("committed 2 commit(s) (stack mode)"), "{commit_txt}");
+    assert!(commit_txt.contains("chapters=[c1]"), "{commit_txt}");
+    assert!(commit_txt.contains("chapters=[c2]"), "{commit_txt}");
+    assert!(commit_txt.contains("Sheaf-Chapter: c1"), "{commit_txt}");
+    assert!(commit_txt.contains("Sheaf-External-Ref: pr-101"), "{commit_txt}");
+    assert!(commit_txt.contains("collapsed chapters:"), "{commit_txt}");
+    assert!(commit_txt.contains("live worktree: preserved"), "{commit_txt}");
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("wip.txt")).unwrap(),
+        "uncommitted wip\n"
+    );
+
+    // Default `sheaf log` folds collapsed chapters and hints `--expand`.
+    let folded_out = run_sheaf(&[&root_arg, "log"]);
+    assert!(folded_out.status.success(), "log: {}", stderr_str(&folded_out));
+    let folded_txt = stdout_str(&folded_out);
+    assert!(folded_txt.contains("folded 1 chapter(s)"), "{folded_txt}");
+    assert!(folded_txt.contains("sheet(s)"), "{folded_txt}");
+    assert!(folded_txt.contains("--expand"), "{folded_txt}");
+    assert!(!folded_txt.contains("chapter 1 \"c1\""), "{folded_txt}");
+
+    // `sheaf log --expand` unfolds collapsed chapters and omits the `--expand` hint.
+    let expanded_out = run_sheaf(&[&root_arg, "log", "--expand"]);
+    assert!(expanded_out.status.success(), "log --expand: {}", stderr_str(&expanded_out));
+    let expanded_txt = stdout_str(&expanded_out);
+    assert!(expanded_txt.contains("[collapsed in "), "{expanded_txt}");
+    assert!(expanded_txt.contains("\"c1\""), "{expanded_txt}");
+    assert!(expanded_txt.contains("\"c2\""), "{expanded_txt}");
+    assert!(!expanded_txt.contains("--expand"), "{expanded_txt}");
+
+    // Stop daemon and verify offline `sheaf log` and `sheaf log --expand` match!
+    assert!(run_sheaf(&[&root_arg, "daemon", "stop"]).status.success());
+    let off_folded = run_sheaf(&[&root_arg, "--json", "log"]);
+    assert!(off_folded.status.success(), "offline log: {}", stderr_str(&off_folded));
+    let off_val: Value = serde_json::from_str(&stdout_str(&off_folded)).unwrap();
+    assert_eq!(off_val["expanded"], json!(false));
+
+    let off_exp = run_sheaf(&[&root_arg, "--json", "log", "--expand"]);
+    assert!(off_exp.status.success(), "offline log --expand: {}", stderr_str(&off_exp));
+    let off_exp_val: Value = serde_json::from_str(&stdout_str(&off_exp)).unwrap();
+    assert_eq!(off_exp_val["expanded"], json!(true));
+    assert!(
+        off_exp_val["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "chapter" && e["label"] == "c1" && e["collapsed"] == json!(true))
+    );
+}
+
+#[test]
+fn phase_b_daemon_hub_and_subscribe_cli_flows() {
+    let repo_a = tmp_repo(&[("a.txt", "alpha\n")]);
+    let repo_b = tmp_repo(&[("b.txt", "beta\n")]);
+    let outside = tempfile::tempdir().unwrap();
+    let sock_dir = tempfile::tempdir().unwrap();
+    let hub_sock = sock_dir.path().join("hub-v2.sock");
+    let hub_sock_str = hub_sock.to_str().unwrap().to_owned();
+    let sheafd = sheafd_bin();
+    let sheafd_str = sheafd.to_str().unwrap().to_owned();
+
+    init_repo(repo_a.path());
+    init_repo(repo_b.path());
+    let canon_a = repo_a.path().canonicalize().unwrap();
+    let canon_b = repo_b.path().canonicalize().unwrap();
+
+    struct HubStopGuard {
+        sheaf: PathBuf,
+        sock: String,
+    }
+    impl Drop for HubStopGuard {
+        fn drop(&mut self) {
+            let _ = Command::new(&self.sheaf)
+                .args(["daemon", "hub", "stop", "--socket", &self.sock])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    let _hub_guard = HubStopGuard {
+        sheaf: sheaf_bin(),
+        sock: hub_sock_str.clone(),
+    };
+
+    // Start hub from OUTSIDE any .sheaf repository!
+    let start = Command::new(sheaf_bin())
+        .current_dir(outside.path())
+        .args([
+            "--json",
+            "daemon",
+            "hub",
+            "start",
+            "--socket",
+            &hub_sock_str,
+            "--root",
+            repo_a.path().to_str().unwrap(),
+            "--idle-unload-s",
+            "60",
+            "--sheafd",
+            &sheafd_str,
+            "--timeout-ms",
+            "15000",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(start.status.success(), "hub start failed: {}", stderr_str(&start));
+    let start_val: Value = serde_json::from_str(&stdout_str(&start)).unwrap();
+    assert_eq!(start_val["ready"], json!(true));
+    assert_eq!(start_val["socket"], json!(hub_sock_str));
+
+    // Starting a second hub on the same answering socket must be refused.
+    let dup = Command::new(sheaf_bin())
+        .current_dir(outside.path())
+        .args([
+            "--json",
+            "daemon",
+            "hub",
+            "start",
+            "--socket",
+            &hub_sock_str,
+            "--sheafd",
+            &sheafd_str,
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!dup.status.success(), "duplicate hub start must fail");
+    let dup_err: Value = serde_json::from_str(&stderr_str(&dup)).unwrap();
+    assert_eq!(dup_err["error"]["code"], json!("already_running"));
+
+    // Hub status from outside any repo.
+    let st1 = Command::new(sheaf_bin())
+        .current_dir(outside.path())
+        .args(["daemon", "hub", "status", "--socket", &hub_sock_str])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(st1.status.success(), "hub status: {}", stderr_str(&st1));
+    let st1_txt = stdout_str(&st1);
+    assert!(st1_txt.contains(&canon_a.display().to_string()), "{st1_txt}");
+    assert!(st1_txt.contains("state: loaded"), "{st1_txt}");
+    assert!(st1_txt.contains("compat_socket:"), "{st1_txt}");
+
+    // Enroll repo_b via explicit path from outside any repo.
+    let en = Command::new(sheaf_bin())
+        .current_dir(outside.path())
+        .args([
+            "--json",
+            "daemon",
+            "hub",
+            "enroll",
+            "--socket",
+            &hub_sock_str,
+            repo_b.path().to_str().unwrap(),
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(en.status.success(), "hub enroll: {}", stderr_str(&en));
+    let en_val: Value = serde_json::from_str(&stdout_str(&en)).unwrap();
+    assert_eq!(en_val["enrolled"], json!(true));
+    assert_eq!(en_val["root"], json!(canon_b.display().to_string()));
+
+    // Spawn `sheaf subscribe` filtering to `repo_b` and `chapter_open` on the hub socket.
+    let mut sub_child = Command::new(sheaf_bin())
+        .current_dir(outside.path())
+        .args([
+            "subscribe",
+            "--socket",
+            &hub_sock_str,
+            "--root",
+            repo_b.path().to_str().unwrap(),
+            "--event",
+            "chapter_open",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn sheaf subscribe");
+    let sub_stdout = sub_child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let reader_handle = std::thread::spawn(move || {
+        use std::io::BufRead;
+        let reader = std::io::BufReader::new(sub_stdout);
+        for line in reader.lines() {
+            match line {
+                Ok(l) => {
+                    if tx.send(l).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // Give subscribe a brief moment to complete the initial subscribe handshake before emitting.
+    std::thread::sleep(Duration::from_millis(150));
+
+    // Stamp a chapter on repo_a (must be filtered out) then on repo_b (must arrive).
+    assert!(
+        run_sheaf(&[&repo_arg(repo_a.path()), "chapter", "ch-a"])
+            .status
+            .success()
+    );
+    assert!(
+        run_sheaf(&[&repo_arg(repo_b.path()), "chapter", "ch-b"])
+            .status
+            .success()
+    );
+
+    let line = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("expected StreamEvent NDJSON line from sheaf subscribe");
+    let ev: Value = serde_json::from_str(&line).expect("valid StreamEvent JSON line");
+    assert_eq!(ev["version"], json!(2));
+    assert_eq!(ev["event"], json!("chapter_open"));
+    assert_eq!(ev["root"], json!(canon_b.display().to_string()));
+    assert_eq!(ev["data"]["label"], json!("ch-b"));
+
+    // Cleanly stop subscribe child, detach repo_b, and stop hub.
+    let _ = sub_child.kill();
+    let _ = sub_child.wait();
+    let _ = reader_handle.join();
+
+    let det = Command::new(sheaf_bin())
+        .current_dir(outside.path())
+        .args([
+            "--json",
+            "daemon",
+            "hub",
+            "detach",
+            "--socket",
+            &hub_sock_str,
+            repo_b.path().to_str().unwrap(),
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(det.status.success(), "hub detach: {}", stderr_str(&det));
+    assert_eq!(
+        serde_json::from_str::<Value>(&stdout_str(&det)).unwrap()["detached"],
+        json!(true)
+    );
+
+    let stop = Command::new(sheaf_bin())
+        .current_dir(outside.path())
+        .args(["--json", "daemon", "hub", "stop", "--socket", &hub_sock_str])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(stop.status.success(), "hub stop: {}", stderr_str(&stop));
+    assert!(!hub_sock.exists(), "hub socket should be cleaned up after stop");
+
+    let after_stop = Command::new(sheaf_bin())
+        .current_dir(outside.path())
+        .args(["--json", "daemon", "hub", "status", "--socket", &hub_sock_str])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!after_stop.status.success());
+    let err_val: Value = serde_json::from_str(&stderr_str(&after_stop)).unwrap();
+    assert_eq!(err_val["error"]["code"], json!("daemon_not_running"));
+}
 

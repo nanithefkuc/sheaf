@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 // ---------------------------------------------------------------------------
-// Request parameter DTOs (24 schemas matching `sheafd::methods`)
+// Request parameter DTOs (matching `sheafd::methods`)
 // ---------------------------------------------------------------------------
 
 /// Parameters for `log`.
@@ -28,6 +28,8 @@ pub struct LogParams {
     pub git_branch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub external_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expand: Option<bool>,
 }
 
 /// Parameters for `diff`.
@@ -405,6 +407,12 @@ pub struct ViewParams {
     pub disconnect_grace_s: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub external_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset_paths: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_diverged: Option<bool>,
 }
 
 impl ViewParams {
@@ -447,6 +455,9 @@ impl ViewParams {
             bind_connection: None,
             disconnect_grace_s: None,
             external_ref: None,
+            from: None,
+            reset_paths: None,
+            keep_diverged: None,
         }
     }
 }
@@ -479,6 +490,18 @@ pub struct CommitParams {
     pub git_args: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dry_run: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chapters: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub all_actors: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compact_chapters: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub squash_history: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_staged: Option<bool>,
 }
 
 /// Parameters for `purge`.
@@ -551,6 +574,195 @@ pub struct StatusParams {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct EmptyParams {}
+
+/// Expected path and BLAKE3 content digest pair for `reconcile_and_attribute`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpectedWrite {
+    pub path: String,
+    pub blake3: String,
+}
+
+impl ExpectedWrite {
+    /// Creates an expected write assertion with relative `path` and hex `blake3` digest.
+    pub fn new(path: impl Into<String>, blake3: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            blake3: blake3.into(),
+        }
+    }
+}
+
+/// Parameters for `reconcile_and_attribute`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReconcileAndAttributeParams {
+    pub actor: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    pub expected_writes: Vec<ExpectedWrite>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_deletes: Option<Vec<String>>,
+}
+
+impl ReconcileAndAttributeParams {
+    /// Creates `reconcile_and_attribute` params with required actor and expected writes.
+    pub fn new(actor: impl Into<String>, expected_writes: Vec<ExpectedWrite>) -> Self {
+        Self {
+            actor: actor.into(),
+            session: None,
+            expected_writes,
+            expected_deletes: None,
+        }
+    }
+}
+
+/// Parameters for `attribution_lease`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttributionLeaseParams {
+    pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lease_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttl_s: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub full_scan: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bind_connection: Option<bool>,
+}
+
+impl AttributionLeaseParams {
+    /// Creates `attribution_lease` params with a required action and all optional fields unset.
+    pub fn new(action: impl Into<String>) -> Self {
+        Self {
+            action: action.into(),
+            actor: None,
+            session: None,
+            lease_id: None,
+            ttl_s: None,
+            full_scan: None,
+            bind_connection: None,
+        }
+    }
+}
+
+/// Parameters for `subscribe`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SubscribeParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub roots: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub events: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since_lsn: Option<u64>,
+}
+
+/// One operation entry inside [`UndoBatchParams`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UndoBatchOperation {
+    pub root: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sheets: Option<Vec<u64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chapter: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub op_group: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub all_actors: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub force: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dry_run: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caller_actor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enforce_agent_policy: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_token: Option<String>,
+}
+
+impl UndoBatchOperation {
+    /// Creates an `undo_batch` operation targeting `root` with all toggle options unset.
+    pub fn new(root: impl Into<String>) -> Self {
+        Self {
+            root: root.into(),
+            sheets: None,
+            chapter: None,
+            op_group: None,
+            path: None,
+            all_actors: None,
+            force: None,
+            dry_run: None,
+            caller_actor: None,
+            session: None,
+            enforce_agent_policy: None,
+            plan_token: None,
+        }
+    }
+}
+
+/// Parameters for `undo_batch`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UndoBatchParams {
+    pub operations: Vec<UndoBatchOperation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dry_run: Option<bool>,
+}
+
+impl UndoBatchParams {
+    /// Creates `undo_batch` params with required operations and `dry_run` unset.
+    pub fn new(operations: Vec<UndoBatchOperation>) -> Self {
+        Self {
+            operations,
+            dry_run: None,
+        }
+    }
+}
+
+/// Parameters for `hub_enroll`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubEnrollParams {
+    pub root: String,
+}
+
+impl HubEnrollParams {
+    /// Creates `hub_enroll` params for `root`.
+    pub fn new(root: impl Into<String>) -> Self {
+        Self { root: root.into() }
+    }
+}
+
+/// Parameters for `hub_detach`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubDetachParams {
+    pub root: String,
+}
+
+impl HubDetachParams {
+    /// Creates `hub_detach` params for `root`.
+    pub fn new(root: impl Into<String>) -> Self {
+        Self { root: root.into() }
+    }
+}
+
+/// Parameters for `hub_status`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HubStatusParams {}
 
 // ---------------------------------------------------------------------------
 // Response DTOs (forward-compatible: no deny_unknown_fields)
@@ -909,6 +1121,95 @@ pub struct LogResult {
     pub extra: BTreeMap<String, Value>,
 }
 
+/// Result payload returned by `reconcile_and_attribute`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconcileAndAttributeResult {
+    pub root: String,
+    pub attributed_sheets: Vec<u64>,
+    pub attributed_paths: Vec<String>,
+    #[serde(default)]
+    pub unmatched_paths: Vec<String>,
+    #[serde(default)]
+    pub deleted_paths: Vec<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// Result payload returned by `attribution_lease`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttributionLeaseResult {
+    pub root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_id: Option<String>,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub trusted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_actor: Option<String>,
+    #[serde(default)]
+    pub attributed_sheets: Vec<u64>,
+    #[serde(default)]
+    pub ambiguous_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downgrade_reason: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// Result payload returned by `view` (`action: "refresh"`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewRefreshResult {
+    pub root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub view_id: u32,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub refreshed_paths: Vec<String>,
+    #[serde(default)]
+    pub removed_paths: Vec<String>,
+    #[serde(default)]
+    pub reset_paths: Vec<String>,
+    #[serde(default)]
+    pub kept_diverged_paths: Vec<String>,
+    #[serde(default)]
+    pub unchanged_count: usize,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// Streaming event frame emitted over an open `subscribe` connection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamEvent {
+    pub version: u32,
+    pub event: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lsn: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped: Option<u64>,
+    #[serde(default)]
+    pub data: Value,
+}
+
+/// Result payload returned by `undo_batch`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UndoBatchResult {
+    pub dry_run: bool,
+    pub results: Vec<Value>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -946,6 +1247,8 @@ mod tests {
         check_empty_roundtrip::<UsageParams>();
         check_empty_roundtrip::<StatusParams>();
         check_empty_roundtrip::<EmptyParams>();
+        check_empty_roundtrip::<SubscribeParams>();
+        check_empty_roundtrip::<HubStatusParams>();
     }
 
     #[test]
@@ -1165,5 +1468,242 @@ mod tests {
         .unwrap();
         assert_eq!(view_apply.plan_token.as_deref(), Some("tok-1"));
         assert_eq!(view_apply.extra.get("selective"), Some(&json!(true)));
+    }
+
+    #[test]
+    fn phase_b_request_and_response_dtos_round_trip_and_validate() {
+        // P6: reconcile_and_attribute + attribution_lease
+        assert!(serde_json::from_value::<ExpectedWrite>(json!({"path": "a.rs"})).is_err());
+        assert!(
+            serde_json::from_value::<ExpectedWrite>(
+                json!({"path": "a.rs", "blake3": "abcd", "extra": 1})
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<ReconcileAndAttributeParams>(json!({"actor": "codex"})).is_err()
+        );
+        assert!(
+            serde_json::from_value::<ReconcileAndAttributeParams>(json!({
+                "actor": "codex",
+                "expected_writes": [],
+                "unknown": true
+            }))
+            .is_err()
+        );
+
+        let mut rec_attr = ReconcileAndAttributeParams::new(
+            "agent/codex",
+            vec![ExpectedWrite::new("src/lib.rs", "deadbeef")],
+        );
+        rec_attr.session = Some("sess-1".into());
+        rec_attr.expected_deletes = Some(vec!["old.rs".into()]);
+        let rec_attr_json = serde_json::to_value(&rec_attr).unwrap();
+        assert_eq!(
+            rec_attr_json,
+            json!({
+                "actor": "agent/codex",
+                "session": "sess-1",
+                "expected_writes": [{"path": "src/lib.rs", "blake3": "deadbeef"}],
+                "expected_deletes": ["old.rs"]
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<ReconcileAndAttributeParams>(rec_attr_json).unwrap(),
+            rec_attr
+        );
+
+        let rec_attr_min = ReconcileAndAttributeParams::new("human", vec![]);
+        let rec_attr_min_json = serde_json::to_value(&rec_attr_min).unwrap();
+        assert!(rec_attr_min_json.get("session").is_none());
+        assert!(rec_attr_min_json.get("expected_deletes").is_none());
+
+        let rec_attr_res: ReconcileAndAttributeResult = serde_json::from_value(json!({
+            "root": "/repo",
+            "attributed_sheets": [11, 12],
+            "attributed_paths": ["src/lib.rs"],
+            "future_field": 99
+        }))
+        .unwrap();
+        assert_eq!(rec_attr_res.attributed_sheets, vec![11, 12]);
+        assert!(rec_attr_res.unmatched_paths.is_empty());
+        assert!(rec_attr_res.deleted_paths.is_empty());
+        assert_eq!(rec_attr_res.extra.get("future_field"), Some(&json!(99)));
+
+        assert!(serde_json::from_value::<AttributionLeaseParams>(json!({})).is_err());
+        assert!(
+            serde_json::from_value::<AttributionLeaseParams>(
+                json!({"action": "begin", "extra": 1})
+            )
+            .is_err()
+        );
+        let mut lease = AttributionLeaseParams::new("begin");
+        lease.actor = Some("agent/codex".into());
+        lease.session = Some("sess-2".into());
+        lease.lease_id = Some("lease-1".into());
+        lease.ttl_s = Some(60);
+        lease.full_scan = Some(true);
+        lease.bind_connection = Some(true);
+        let lease_json = serde_json::to_value(&lease).unwrap();
+        assert_eq!(
+            serde_json::from_value::<AttributionLeaseParams>(lease_json).unwrap(),
+            lease
+        );
+
+        let lease_res: AttributionLeaseResult = serde_json::from_value(json!({
+            "root": "/repo",
+            "action": "commit",
+            "lease_id": "lease-1",
+            "active": false,
+            "trusted": false,
+            "actor": "agent/codex",
+            "effective_actor": "human",
+            "attributed_sheets": [15],
+            "ambiguous_paths": ["src/main.rs"],
+            "downgrade_reason": "concurrent_external_write",
+            "extra_metric": 3
+        }))
+        .unwrap();
+        assert_eq!(lease_res.attributed_sheets, vec![15]);
+        assert_eq!(
+            lease_res.downgrade_reason.as_deref(),
+            Some("concurrent_external_write")
+        );
+        assert_eq!(lease_res.extra.get("extra_metric"), Some(&json!(3)));
+
+        // P7: ViewParams refresh fields + ViewRefreshResult
+        let view_refresh = ViewParams {
+            name: Some("worker-1".into()),
+            from: Some(json!({"lsn": 42})),
+            reset_paths: Some(vec!["src/a.rs".into()]),
+            keep_diverged: Some(true),
+            ..ViewParams::new("refresh")
+        };
+        let view_refresh_json = serde_json::to_value(&view_refresh).unwrap();
+        assert_eq!(
+            serde_json::from_value::<ViewParams>(view_refresh_json).unwrap(),
+            view_refresh
+        );
+
+        let refresh_res: ViewRefreshResult = serde_json::from_value(json!({
+            "root": "/repo",
+            "action": "refresh",
+            "name": "worker-1",
+            "view_id": 2,
+            "dry_run": false,
+            "refreshed_paths": ["src/b.rs"],
+            "removed_paths": ["src/old.rs"],
+            "reset_paths": ["src/a.rs"],
+            "kept_diverged_paths": ["src/c.rs"],
+            "unchanged_count": 10,
+            "additive": "ok"
+        }))
+        .unwrap();
+        assert_eq!(refresh_res.view_id, 2);
+        assert_eq!(refresh_res.unchanged_count, 10);
+        assert_eq!(refresh_res.extra.get("additive"), Some(&json!("ok")));
+
+        // P8: CommitParams + LogParams extensions
+        let commit = CommitParams {
+            chapters: Some(vec!["c1".into(), "c2".into()]),
+            mode: Some("squash".into()),
+            all_actors: Some(true),
+            compact_chapters: Some(true),
+            squash_history: Some(false),
+            allow_staged: Some(true),
+            ..Default::default()
+        };
+        let commit_json = serde_json::to_value(&commit).unwrap();
+        assert_eq!(
+            serde_json::from_value::<CommitParams>(commit_json).unwrap(),
+            commit
+        );
+
+        let log = LogParams {
+            expand: Some(true),
+            ..Default::default()
+        };
+        let log_json = serde_json::to_value(&log).unwrap();
+        assert_eq!(log_json, json!({ "expand": true }));
+        assert_eq!(serde_json::from_value::<LogParams>(log_json).unwrap(), log);
+
+        // P9: subscribe, StreamEvent, undo_batch, hub_*
+        let sub = SubscribeParams {
+            roots: Some(vec!["/repo-a".into()]),
+            events: Some(vec!["sheet_committed".into()]),
+            since_lsn: Some(12),
+        };
+        let sub_json = serde_json::to_value(&sub).unwrap();
+        assert_eq!(
+            serde_json::from_value::<SubscribeParams>(sub_json).unwrap(),
+            sub
+        );
+
+        let ev: StreamEvent = serde_json::from_value(json!({
+            "version": 2,
+            "event": "lagged",
+            "dropped": 7
+        }))
+        .unwrap();
+        assert_eq!(ev.version, 2);
+        assert_eq!(ev.event, "lagged");
+        assert_eq!(ev.dropped, Some(7));
+        assert_eq!(ev.data, Value::Null);
+
+        assert!(serde_json::from_value::<UndoBatchOperation>(json!({})).is_err());
+        assert!(
+            serde_json::from_value::<UndoBatchOperation>(json!({"root": "/r", "bogus": 1}))
+                .is_err()
+        );
+        assert!(serde_json::from_value::<UndoBatchParams>(json!({})).is_err());
+        assert!(
+            serde_json::from_value::<UndoBatchParams>(json!({"operations": [], "bogus": 1}))
+                .is_err()
+        );
+
+        let op = UndoBatchOperation {
+            sheets: Some(vec![1, 2]),
+            plan_token: Some("tok-batch".into()),
+            ..UndoBatchOperation::new("/repo-a")
+        };
+        let mut batch = UndoBatchParams::new(vec![op]);
+        batch.dry_run = Some(true);
+        let batch_json = serde_json::to_value(&batch).unwrap();
+        assert_eq!(
+            serde_json::from_value::<UndoBatchParams>(batch_json).unwrap(),
+            batch
+        );
+
+        let batch_res: UndoBatchResult = serde_json::from_value(json!({
+            "dry_run": true,
+            "results": [{"root": "/repo-a", "empty": false}],
+            "txn": 55
+        }))
+        .unwrap();
+        assert!(batch_res.dry_run);
+        assert_eq!(batch_res.results.len(), 1);
+        assert_eq!(batch_res.extra.get("txn"), Some(&json!(55)));
+
+        assert!(serde_json::from_value::<HubEnrollParams>(json!({})).is_err());
+        assert!(
+            serde_json::from_value::<HubEnrollParams>(json!({"root": "/r", "extra": 1})).is_err()
+        );
+        let enroll = HubEnrollParams::new("/repo-a");
+        assert_eq!(
+            serde_json::from_value::<HubEnrollParams>(serde_json::to_value(&enroll).unwrap())
+                .unwrap(),
+            enroll
+        );
+
+        assert!(serde_json::from_value::<HubDetachParams>(json!({})).is_err());
+        assert!(
+            serde_json::from_value::<HubDetachParams>(json!({"root": "/r", "extra": 1})).is_err()
+        );
+        let detach = HubDetachParams::new("/repo-a");
+        assert_eq!(
+            serde_json::from_value::<HubDetachParams>(serde_json::to_value(&detach).unwrap())
+                .unwrap(),
+            detach
+        );
     }
 }

@@ -71,12 +71,12 @@ fn parse_params<'de, T: serde::Deserialize<'de>>(params: &'de Value) -> Result<T
 impl Runtime {
     /// Routes one decoded request to its method without a connection ID.
     #[allow(dead_code)]
-    pub(crate) fn dispatch(&mut self, request: &Request) -> Response {
+    pub fn dispatch(&mut self, request: &Request) -> Response {
         self.dispatch_with_conn(request, None)
     }
 
     /// Routes one decoded request to its method with optional persistent connection context.
-    pub(crate) fn dispatch_with_conn(
+    pub fn dispatch_with_conn(
         &mut self,
         request: &Request,
         conn_id: Option<u64>,
@@ -114,6 +114,9 @@ impl Runtime {
             "redo" => self.method_toggle(params, false),
             "rewind" => self.method_rewind(params),
             "reconcile" => self.method_reconcile(),
+            "reconcile_and_attribute" => self.method_reconcile_and_attribute(params),
+            "attribution_lease" => self.method_attribution_lease(params, conn_id),
+            "subscribe" => self.method_subscribe(params),
             "shutdown" => self.method_shutdown(),
             "up" => self.method_up(params),
             "down" => self.method_down(params),
@@ -285,12 +288,13 @@ impl Runtime {
 
     // -- log ------------------------------------------------------------------
 
-    /// Real durable records: every Sheet, DirOp, Chapter, and Branch in the
-    /// store, newest first, optionally path-filtered and limited.
+    /// Real durable records: every Sheet, DirOp, Chapter, Branch, and CommitFrame
+    /// in the store, newest first, optionally filtered, limited, and folded.
     fn method_log(&self, params: &Value) -> Result<Value, sheaf_protocol::RpcError> {
         let params: LogParams = parse_params(params)?;
         let limit = params.limit.unwrap_or(DEFAULT_LOG_LIMIT).min(MAX_LOG_LIMIT);
         let follow = params.follow.unwrap_or(false);
+        let expand = params.expand.unwrap_or(false);
         let filter = match params.path.as_deref() {
             Some(path) => Some(
                 RelPath::new(path)
@@ -298,6 +302,7 @@ impl Runtime {
             ),
             None => None,
         };
+        let records = self.store().records();
         let timeline = self.store().timeline();
         let paths = timeline
             .path_state(0)
@@ -306,6 +311,7 @@ impl Runtime {
             .dir_mask(0)
             .map_err(|err| internal(format!("dir mask unavailable: {err}")))?;
         let actors = timeline.actors();
+        let fold = crate::git_interop::commit_frame_fold_info(records);
 
         // When `--follow` is requested with a path filter, track all FileIds
         // that currently or historically occupied that path/prefix.
@@ -341,13 +347,14 @@ impl Runtime {
                 continue;
             };
             for sheet in dag.iter() {
+                let eff_actor = timeline.sheet_effective_actor(sheet);
                 let mut entry = json!({
                     "lsn": sheet.id,
                     "kind": "sheet",
                     "file_id": file,
                     "path": path,
                     "on": live_mask.contains(sheet.id),
-                    "actor": actors.name(sheet.actor),
+                    "actor": actors.name(eff_actor),
                     "timestamp_ns": sheet.timestamp_ns,
                     "op_group": timeline.op_group_of(sheet.id).or(sheet.op_group),
                     "flags": {
@@ -374,6 +381,9 @@ impl Runtime {
             attach_annotation(&mut entry, timeline.dirop_annotation(op.id));
             entries.push(entry);
         }
+
+        let mut chapter_entries_by_id: std::collections::BTreeMap<u64, Value> =
+            std::collections::BTreeMap::new();
         for chapter in timeline.chapters() {
             let mut entry = json!({
                 "lsn": chapter.lsn,
@@ -385,8 +395,18 @@ impl Runtime {
                 "pinned": chapter.pinned,
             });
             attach_annotation(&mut entry, timeline.chapter_annotation(chapter.id));
-            entries.push(entry);
+            chapter_entries_by_id.insert(chapter.id, entry.clone());
+            if let Some(commit_sha) = fold.collapsed_chapters.get(&chapter.id) {
+                if expand {
+                    entry["collapsed"] = json!(true);
+                    entry["commit_sha"] = json!(commit_sha);
+                    entries.push(entry);
+                }
+            } else {
+                entries.push(entry);
+            }
         }
+
         for (name, branch) in timeline.branches() {
             let mut entry = json!({
                 "lsn": branch.at,
@@ -398,7 +418,8 @@ impl Runtime {
             attach_annotation(&mut entry, timeline.branch_annotation(name));
             entries.push(entry);
         }
-        for frame in crate::git_interop::commit_frames(self.store().records()) {
+
+        for frame in &fold.frames {
             let mut entry = json!({
                 "lsn": frame.lsn,
                 "kind": "commit_frame",
@@ -410,8 +431,25 @@ impl Runtime {
                 "amended": frame.amended,
             });
             attach_annotation(&mut entry, timeline.commit_frame_annotation(frame.lsn));
+            if let Some(cids) = fold.chapters_by_commit.get(&frame.sha) {
+                let mut folded_chapters = Vec::with_capacity(cids.len());
+                let mut labels = Vec::with_capacity(cids.len());
+                for cid in cids {
+                    if let Some(ch_val) = chapter_entries_by_id.get(cid) {
+                        if let Some(lbl) = ch_val["label"].as_str() {
+                            labels.push(lbl.to_owned());
+                        }
+                        folded_chapters.push(ch_val.clone());
+                    }
+                }
+                entry["collapsed_chapter_ids"] = json!(cids);
+                entry["collapsed_chapter_labels"] = json!(labels);
+                entry["collapsed_chapters"] = json!(folded_chapters);
+                entry["folded"] = json!(!expand);
+            }
             entries.push(entry);
         }
+
         // Newest first.
         entries.sort_by_key(|entry| entry["lsn"].as_u64().unwrap_or(0));
         entries.reverse();
@@ -444,6 +482,17 @@ impl Runtime {
                     AnnotationTarget::View(_) => {}
                 }
             }
+            if !expand && !fold.collapsed_chapters.is_empty() {
+                for cid in &chapter_ids {
+                    if let Some(sha) = fold.collapsed_chapters.get(cid) {
+                        for f in &fold.frames {
+                            if f.sha == *sha {
+                                commit_frame_lsns.insert(f.lsn);
+                            }
+                        }
+                    }
+                }
+            }
             entries.retain(|entry| match entry["kind"].as_str() {
                 Some("chapter") => entry["id"]
                     .as_u64()
@@ -464,8 +513,8 @@ impl Runtime {
             });
         }
         if let Some(ref req_branch) = params.git_branch {
-            let frames = crate::git_interop::commit_frames(self.store().records());
-            let spans: Vec<(Lsn, Lsn)> = frames
+            let spans: Vec<(Lsn, Lsn)> = fold
+                .frames
                 .iter()
                 .filter(|f| f.branch.as_deref() == Some(req_branch.as_str()))
                 .map(|f| (f.start_lsn, f.end_lsn.max(f.lsn)))
@@ -494,12 +543,22 @@ impl Runtime {
         }
         let total = entries.len();
         entries.truncate(limit);
-        Ok(json!({
+        let mut out = json!({
             "root": root_json(self.root()),
             "entries": entries,
             "total": total,
             "truncated": total > entries.len(),
-        }))
+        });
+        if !fold.collapsed_chapters.is_empty() {
+            out["expanded"] = json!(expand);
+            out["collapsed_chapters"] = json!(
+                fold.collapsed_chapters
+                    .iter()
+                    .map(|(cid, sha)| (cid.to_string(), json!(sha)))
+                    .collect::<serde_json::Map<String, Value>>()
+            );
+        }
+        Ok(out)
     }
 
     // -- diff -----------------------------------------------------------------
@@ -908,6 +967,7 @@ impl Runtime {
             &mut chapter_json,
             self.store().timeline().chapter_annotation(chapter.id),
         );
+        self.emit_stream_event("chapter_open", Some(chapter.lsn), || chapter_json.clone());
         Ok(json!({
             "root": root_json(self.root()),
             "chapter": chapter_json,
@@ -1186,6 +1246,15 @@ impl Runtime {
             true,
         )?;
         resp["actors_involved"] = json!(auth_summary.actors_involved);
+        if let Some(txn) = resp["txn"].as_u64() {
+            self.emit_stream_event(kind_tag, Some(txn), || {
+                json!({
+                    "txn": txn,
+                    "applied": resp["applied"],
+                    "actors_involved": resp["actors_involved"],
+                })
+            });
+        }
         Ok(resp)
     }
 
@@ -1308,6 +1377,16 @@ impl Runtime {
         let mut resp = self.commit_mutation(planned, "already at the requested state", true)?;
         resp["target_lsn"] = json!(target_lsn);
         resp["actors_involved"] = json!(auth_summary.actors_involved);
+        if let Some(txn) = resp["txn"].as_u64() {
+            self.emit_stream_event("rewind", Some(txn), || {
+                json!({
+                    "txn": txn,
+                    "target_lsn": target_lsn,
+                    "applied": resp["applied"],
+                    "actors_involved": resp["actors_involved"],
+                })
+            });
+        }
         Ok(resp)
     }
 
@@ -1803,6 +1882,7 @@ impl Runtime {
                     lease_id: params.lease_id.clone(),
                     lease_ttl_s: params.lease_ttl_s,
                     disconnect_grace_s: params.disconnect_grace_s,
+                    from: params.from.clone(),
                 };
                 let meta = crate::view_mgr::spawn_view(self.store_mut(), name, opts)
                     .map_err(|msg| invalid_params(msg, None))?;
@@ -1847,6 +1927,15 @@ impl Runtime {
                     &mut view_json,
                     now_mono,
                 );
+                let lsn_now = self.store().timeline().last_lsn();
+                self.emit_stream_event("view_spawn", Some(lsn_now), || {
+                    json!({
+                        "name": meta.name,
+                        "view_id": meta.id,
+                        "view_uid": meta.view_uid,
+                        "at_lsn": meta.at_lsn,
+                    })
+                });
                 let mut resp = json!({
                     "root": root_json(self.root()),
                     "action": "spawn",
@@ -1856,6 +1945,46 @@ impl Runtime {
                     resp["lease_id"] = json!(lid);
                 }
                 Ok(resp)
+            }
+            "refresh" => {
+                let dry_run = params.dry_run.unwrap_or(false);
+                if !dry_run && self.stats().commit_uncertain {
+                    return Err(store_uncertain_error());
+                }
+                let name = params
+                    .name
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| invalid_params("view refresh requires non-empty `name`", None))?;
+                if !dry_run {
+                    self.mutation_barrier()?;
+                }
+                let views = crate::view_mgr::active_views(self.store().records());
+                let meta = views
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| invalid_params(format!("unknown view {name:?}"), None))?;
+                let opts = crate::view_mgr::RefreshViewOpts {
+                    dry_run,
+                    reset_paths: params.reset_paths.clone().unwrap_or_default(),
+                    keep_diverged: params.keep_diverged.unwrap_or(false),
+                    actor: resolved_actor.or_else(|| params.caller_actor.clone()),
+                };
+                let mut res = crate::view_mgr::refresh_view(self.store_mut(), &meta, opts)
+                    .map_err(|msg| invalid_params(msg, None))?;
+                res.extra
+                    .insert("view_uid".to_owned(), json!(meta.view_uid));
+                let aborted = res
+                    .extra
+                    .get("aborted")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let val = serde_json::to_value(&res).map_err(|err| internal(err.to_string()))?;
+                if !dry_run && !aborted {
+                    let lsn_now = self.store().timeline().last_lsn();
+                    self.emit_stream_event("view_refresh", Some(lsn_now), || val.clone());
+                }
+                Ok(val)
             }
             "renew_lease" => {
                 let name = params
@@ -2057,6 +2186,16 @@ impl Runtime {
                         self.trigram_index.drop_view(vid);
                     }
                     self.view_leases.remove(name);
+                    if res["finished"] == json!(true) {
+                        let lsn_now = self.store().timeline().last_lsn();
+                        self.emit_stream_event("view_drop", Some(lsn_now), || {
+                            json!({
+                                "name": name,
+                                "view_id": view_id_opt,
+                                "reason": "finish",
+                            })
+                        });
+                    }
                 }
                 Ok(res)
             }
@@ -2095,6 +2234,16 @@ impl Runtime {
                         self.trigram_index.drop_view(vid);
                     }
                     self.view_leases.remove(name);
+                    if res["abandoned"] == json!(true) {
+                        let lsn_now = self.store().timeline().last_lsn();
+                        self.emit_stream_event("view_drop", Some(lsn_now), || {
+                            json!({
+                                "name": name,
+                                "view_id": view_id_opt,
+                                "reason": "abandon",
+                            })
+                        });
+                    }
                 }
                 Ok(res)
             }
@@ -2129,10 +2278,24 @@ impl Runtime {
                 )?;
                 if !dry_run {
                     let active_after = crate::view_mgr::active_views(self.store().records());
+                    let mut dropped_views = Vec::new();
                     for (vname, vmeta) in active_before {
                         if !active_after.contains_key(&vname) {
                             self.trigram_index.drop_view(vmeta.id);
                             self.view_leases.remove(&vname);
+                            dropped_views.push((vname, vmeta.id));
+                        }
+                    }
+                    if !dropped_views.is_empty() {
+                        let lsn_now = self.store().timeline().last_lsn();
+                        for (vname, vid) in dropped_views {
+                            self.emit_stream_event("view_drop", Some(lsn_now), || {
+                                json!({
+                                    "name": vname,
+                                    "view_id": vid,
+                                    "reason": "cleanup",
+                                })
+                            });
                         }
                     }
                 }
@@ -2361,6 +2524,15 @@ impl Runtime {
                 if !verify_json.is_null() {
                     resp["verify"] = verify_json;
                 }
+                if let Some(txn) = resp["txn"].as_u64() {
+                    self.emit_stream_event("view_apply", Some(txn), || {
+                        json!({
+                            "view": meta.name,
+                            "txn": txn,
+                            "applied": resp["applied"],
+                        })
+                    });
+                }
                 Ok(resp)
             }
             "drop" => {
@@ -2387,11 +2559,19 @@ impl Runtime {
                 )?;
                 self.trigram_index.drop_view(vid);
                 self.view_leases.remove(name);
+                let lsn_now = self.store().timeline().last_lsn();
+                self.emit_stream_event("view_drop", Some(lsn_now), || {
+                    json!({
+                        "name": name,
+                        "view_id": vid,
+                        "reason": "drop",
+                    })
+                });
                 Ok(res)
             }
             other => Err(invalid_params(
                 format!(
-                    "unknown view action {other:?}; expected list, spawn, diff, exec, apply, drop, session_summary, attach_worker, detach_worker, finish, abandon, orphans, cleanup, or renew_lease"
+                    "unknown view action {other:?}; expected list, spawn, refresh, diff, exec, apply, drop, session_summary, attach_worker, detach_worker, finish, abandon, orphans, cleanup, or renew_lease"
                 ),
                 None,
             )),
@@ -2508,10 +2688,98 @@ impl Runtime {
 
     fn method_commit(&mut self, params: &Value) -> Result<Value, sheaf_protocol::RpcError> {
         let params: CommitParams = parse_params(params)?;
+        if let Some(ref chapters) = params.chapters {
+            if chapters.is_empty() {
+                return Err(invalid_params(
+                    "commit `chapters` list must not be empty",
+                    None,
+                ));
+            }
+            if chapters.iter().any(|c| c.trim().is_empty()) {
+                return Err(invalid_params(
+                    "commit `chapters` entries must not be empty",
+                    None,
+                ));
+            }
+            if params.range.is_some() || params.from.is_some() || params.to.is_some() {
+                return Err(invalid_params(
+                    "commit `chapters` cannot be combined with `range`, `from`, or `to`",
+                    None,
+                ));
+            }
+        } else if params.mode.is_some()
+            || params.all_actors == Some(true)
+            || params.compact_chapters == Some(true)
+            || params.squash_history == Some(true)
+            || params.allow_staged == Some(true)
+        {
+            return Err(invalid_params(
+                "commit `mode`, `all_actors`, `compact_chapters`, `squash_history`, and `allow_staged` require `chapters`",
+                None,
+            ));
+        }
+
         let dry_run = params.dry_run.unwrap_or(false);
+        if !dry_run && self.stats().commit_uncertain {
+            return Err(store_uncertain_error());
+        }
         if !dry_run {
             self.mutation_barrier()?;
         }
+        let records_before = if !dry_run {
+            self.stream_records_cursor()
+        } else {
+            None
+        };
+
+        if let Some(chapters) = params.chapters.filter(|c| !c.is_empty()) {
+            let opts = crate::git_interop::ChapterCommitOpts {
+                chapters,
+                mode: params.mode.unwrap_or_else(|| "stack".to_owned()),
+                all_actors: params.all_actors.unwrap_or(false),
+                compact_chapters: params.compact_chapters.unwrap_or(false),
+                squash_history: params.squash_history.unwrap_or(false),
+                allow_staged: params.allow_staged.unwrap_or(false),
+                git_args: params.git_args.unwrap_or_default(),
+                dry_run,
+            };
+            let root = self.root().to_path_buf();
+            let mut git = std::mem::replace(
+                &mut self.git,
+                crate::git_interop::GitObserver::open(&root),
+            );
+            let res = crate::git_interop::run_sheaf_commit_chapters(
+                self.store_mut(),
+                &mut git,
+                opts,
+            );
+            self.git = git;
+            return match res {
+                Ok(val) => {
+                    self.emit_wal_events_since_opt(records_before);
+                    Ok(val)
+                }
+                Err(msg) => {
+                    let is_rejected = msg.contains("hazard")
+                        || msg.contains("verify hook")
+                        || msg.contains("staged changes")
+                        || msg.contains("paused")
+                        || msg.contains("in-progress")
+                        || msg.contains("index.lock")
+                        || msg.contains("refused");
+                    if is_rejected {
+                        Err(sheaf_protocol::RpcError {
+                            code: codes::REJECTED.to_owned(),
+                            message: msg,
+                            data: None,
+                        })
+                    } else {
+                        Err(invalid_params(msg, None))
+                    }
+                }
+            };
+        }
+
         let now = refs::now_ns();
         let frames = crate::git_interop::commit_frames(self.store().records());
         let default_from = frames.last().map(|f| f.end_lsn).unwrap_or(0);
@@ -2566,7 +2834,13 @@ impl Runtime {
             dry_run,
         );
         self.git = git;
-        res.map_err(|msg| invalid_params(msg, None))
+        match res {
+            Ok(val) => {
+                self.emit_wal_events_since_opt(records_before);
+                Ok(val)
+            }
+            Err(msg) => Err(invalid_params(msg, None)),
+        }
     }
 
     // -- purge (Privacy & Data Removal, §8.3) -------------------------------------
@@ -2693,6 +2967,7 @@ impl Runtime {
                     let events = self.reconcile_fuse_backing()?;
                     self.drain_fuse_sink();
                     self.flush_opgroups(true);
+                    self.emit_wal_events_since_opt(Some(records_before));
                     (
                         "fuse",
                         events.max(self.stats().events_processed - before_events),
@@ -2712,6 +2987,7 @@ impl Runtime {
                 if self.winfsp_state().is_some() {
                     let events = self.reconcile_winfsp_full()?;
                     self.flush_opgroups(true);
+                    self.emit_wal_events_since_opt(Some(records_before));
                     ("winfsp", events, self.pending.len())
                 } else {
                     self.reconcile_watcher_full()?;
@@ -2747,6 +3023,18 @@ impl Runtime {
             }
         }
 
+        self.emit_stream_event("reconcile", Some(last_lsn), || {
+            json!({
+                "backend": backend,
+                "lsn_before": lsn_before,
+                "last_lsn": last_lsn,
+                "events": events,
+                "commits": commits,
+                "committed_sheets": committed_sheets,
+                "committed_op_groups": committed_op_groups,
+            })
+        });
+
         Ok(json!({
             "root": root_json(self.root()),
             "backend": backend,
@@ -2757,6 +3045,195 @@ impl Runtime {
             "pending_events": pending_events,
             "committed_sheets": committed_sheets,
             "committed_op_groups": committed_op_groups,
+        }))
+    }
+
+    // -- reconcile_and_attribute (P6 Tier 1) ------------------------------------------
+
+    fn method_reconcile_and_attribute(
+        &mut self,
+        params: &Value,
+    ) -> Result<Value, sheaf_protocol::RpcError> {
+        let params: ReconcileAndAttributeParams = parse_params(params)?;
+        let res = self.run_reconcile_expected_writes(&params)?;
+        if !res.attributed_sheets.is_empty() || !res.deleted_paths.is_empty() {
+            let lsn_now = self.store().timeline().last_lsn();
+            self.emit_stream_event("reconcile", Some(lsn_now), || {
+                json!({
+                    "kind": "reconcile_and_attribute",
+                    "actor": params.actor,
+                    "attributed_sheets": res.attributed_sheets,
+                    "attributed_paths": res.attributed_paths,
+                    "deleted_paths": res.deleted_paths,
+                    "unmatched_paths": res.unmatched_paths,
+                })
+            });
+        }
+        serde_json::to_value(&res).map_err(|err| internal(err.to_string()))
+    }
+
+    // -- attribution_lease (P6 Tier 2) ------------------------------------------------
+
+    fn method_attribution_lease(
+        &mut self,
+        params: &Value,
+        conn_id: Option<u64>,
+    ) -> Result<Value, sheaf_protocol::RpcError> {
+        let params: AttributionLeaseParams = parse_params(params)?;
+        match params.action.as_str() {
+            "begin" => {
+                if self.stats().commit_uncertain {
+                    return Err(store_uncertain_error());
+                }
+                let actor = params
+                    .actor
+                    .clone()
+                    .ok_or_else(|| invalid_params("attribution_lease begin requires `actor`", None))?;
+                if actor.trim().is_empty() || actor == "unknown" {
+                    return Err(invalid_params(
+                        "attribution lease requires a non-empty, non-\"unknown\" actor",
+                        None,
+                    ));
+                }
+                if params.ttl_s == Some(0) {
+                    return Err(invalid_params(
+                        "attribution lease `ttl_s` must be at least 1 second",
+                        None,
+                    ));
+                }
+                let now = Instant::now();
+                if let Some(existing) = self.attribution_lease.active_lease() {
+                    if now < existing.expires_at
+                        && (existing.actor != actor || existing.session != params.session)
+                    {
+                        return Err(invalid_params(
+                            format!(
+                                "an active attribution lease ({}) is already held by actor {:?} (session {:?})",
+                                existing.lease_id, existing.actor, existing.session
+                            ),
+                            None,
+                        ));
+                    }
+                }
+                self.fast_queue_barrier()?;
+                let bound_conn = if params.bind_connection == Some(true) {
+                    conn_id
+                } else {
+                    None
+                };
+                let current_lsn = self.store().timeline().last_lsn();
+                let res = self
+                    .attribution_lease
+                    .begin(
+                        actor,
+                        params.session,
+                        bound_conn,
+                        current_lsn,
+                        params.ttl_s,
+                        params.full_scan.unwrap_or(false),
+                        Instant::now(),
+                    )
+                    .map_err(|msg| invalid_params(msg, None))?;
+                let val = serde_json::to_value(&res).map_err(|err| internal(err.to_string()))?;
+                self.emit_stream_event("attribution_lease", Some(current_lsn), || val.clone());
+                Ok(val)
+            }
+            "end" => {
+                if self.stats().commit_uncertain {
+                    return Err(store_uncertain_error());
+                }
+                let (full_scan, expired) = {
+                    let existing = self
+                        .attribution_lease
+                        .active_lease()
+                        .ok_or_else(|| invalid_params("no active attribution lease", None))?;
+                    if let Some(ref lid) = params.lease_id {
+                        if existing.lease_id != *lid {
+                            return Err(invalid_params(
+                                format!(
+                                    "attribution lease_id mismatch: expected {:?}, got {lid:?}",
+                                    existing.lease_id
+                                ),
+                                None,
+                            ));
+                        }
+                    }
+                    if let (Some(lease_sess), Some(caller_sess)) =
+                        (existing.session.as_deref(), params.session.as_deref())
+                    {
+                        if lease_sess != caller_sess {
+                            return Err(invalid_params(
+                                format!(
+                                    "attribution lease belongs to session {lease_sess:?}, not {caller_sess:?}"
+                                ),
+                                None,
+                            ));
+                        }
+                    }
+                    (existing.full_scan, Instant::now() >= existing.expires_at)
+                };
+                self.poll_git_state();
+                if !expired {
+                    if full_scan {
+                        self.mutation_barrier()?;
+                    } else {
+                        self.fast_queue_barrier()?;
+                    }
+                }
+                let (lease, store) = self.attribution_lease_store_ctx();
+                let res = lease
+                    .end(
+                        store,
+                        params.lease_id.as_deref(),
+                        params.session.as_deref(),
+                        Instant::now(),
+                    )
+                    .map_err(|msg| invalid_params(msg, None))?;
+                let lsn_now = self.store().timeline().last_lsn();
+                let val = serde_json::to_value(&res).map_err(|err| internal(err.to_string()))?;
+                self.emit_stream_event("attribution_lease", Some(lsn_now), || val.clone());
+                Ok(val)
+            }
+            "cancel" => {
+                let res = self
+                    .attribution_lease
+                    .cancel(params.lease_id.as_deref(), params.session.as_deref())
+                    .map_err(|msg| invalid_params(msg, None))?;
+                let lsn_now = self.store().timeline().last_lsn();
+                let val = serde_json::to_value(&res).map_err(|err| internal(err.to_string()))?;
+                self.emit_stream_event("attribution_lease", Some(lsn_now), || val.clone());
+                Ok(val)
+            }
+            "status" => {
+                if self.git.state_name() != "idle" {
+                    self.attribution_lease.note_downgrade(None, "git_active");
+                }
+                let res = self.attribution_lease.status(Instant::now());
+                serde_json::to_value(&res).map_err(|err| internal(err.to_string()))
+            }
+            other => Err(invalid_params(
+                format!(
+                    "unknown attribution_lease action {other:?}; expected begin, end, cancel, or status"
+                ),
+                None,
+            )),
+        }
+    }
+
+    // -- subscribe (P9 streaming) -----------------------------------------------------
+
+    fn method_subscribe(&mut self, params: &Value) -> Result<Value, sheaf_protocol::RpcError> {
+        let params: SubscribeParams = parse_params(params)?;
+        crate::server::validate_subscribe_params(&params)
+            .map_err(|msg| invalid_params(msg, None))?;
+        self.external_stream_active = true;
+        Ok(json!({
+            "subscribed": true,
+            "root": root_json(self.root()),
+            "roots": params.roots,
+            "events": params.events,
+            "since_lsn": params.since_lsn,
+            "max_queue": crate::server::MAX_SUBSCRIBER_QUEUE,
         }))
     }
 
@@ -3722,6 +4199,715 @@ mod tests {
         assert!(drop_v2.error.is_none(), "{drop_v2:?}");
 
         rt.finish();
+    }
+
+    fn git_cmd(root: &std::path::Path, args: &[&str]) -> std::process::Output {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    }
+
+    fn init_git_test_repo() -> TempDir {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        git_cmd(root, &["init", "-b", "main"]);
+        git_cmd(root, &["config", "user.name", "Test User"]);
+        git_cmd(root, &["config", "user.email", "test@example.com"]);
+        std::fs::write(root.join("a.txt"), "v1\n").unwrap();
+        std::fs::write(root.join("b.txt"), "b1\n").unwrap();
+        git_cmd(root, &["add", "a.txt", "b.txt"]);
+        git_cmd(root, &["commit", "-m", "initial"]);
+        let store = sheaf_store::store::Store::init(
+            Arc::new(sheaf_store::fs::RealFs),
+            root.to_path_buf(),
+        )
+        .unwrap();
+        drop(store);
+        dir
+    }
+
+    #[test]
+    fn view_spawn_from_and_refresh_modes_preserve_dto_compat() {
+        let dir = init_test_repo();
+        let mut rt = Runtime::startup(dir.path().to_path_buf(), BackendChoice::Watcher).unwrap();
+
+        // Create historical chapter `ch1` at a.txt="v2\n", then advance trunk to "v3\n".
+        std::fs::write(dir.path().join("a.txt"), "v2\n").unwrap();
+        assert!(call_rt(&mut rt, None, "reconcile", json!({})).error.is_none());
+        assert!(
+            call_rt(&mut rt, None, "chapter", json!({ "label": "ch1" }))
+                .error
+                .is_none()
+        );
+        std::fs::write(dir.path().join("a.txt"), "v3\n").unwrap();
+        assert!(call_rt(&mut rt, None, "reconcile", json!({})).error.is_none());
+
+        // Spawn view `v_hist` from historical chapter `ch1`.
+        let hist_spawn: ViewActionResult = call_rt(
+            &mut rt,
+            None,
+            "view",
+            json!({
+                "action": "spawn",
+                "name": "v_hist",
+                "from": "ch1",
+                "no_git_worktree": true,
+            }),
+        )
+        .into_typed()
+        .unwrap()
+        .unwrap();
+        let hist_root = std::path::PathBuf::from(
+            hist_spawn.view.as_ref().unwrap()["root"].as_str().unwrap(),
+        );
+        assert_eq!(std::fs::read_to_string(hist_root.join("a.txt")).unwrap(), "v2\n");
+
+        // Spawn live view `v_live` at trunk ("v3\n", "b1\n").
+        let live_spawn: ViewActionResult = call_rt(
+            &mut rt,
+            None,
+            "view",
+            json!({ "action": "spawn", "name": "v_live", "no_git_worktree": true }),
+        )
+        .into_typed()
+        .unwrap()
+        .unwrap();
+        let live_root = std::path::PathBuf::from(
+            live_spawn.view.as_ref().unwrap()["root"].as_str().unwrap(),
+        );
+
+        // Advance trunk on b.txt, while view edits both a.txt (clean) and b.txt (collision).
+        std::fs::write(dir.path().join("b.txt"), "b2\n").unwrap();
+        assert!(call_rt(&mut rt, None, "reconcile", json!({})).error.is_none());
+        std::fs::write(live_root.join("a.txt"), "view-a\n").unwrap();
+        std::fs::write(live_root.join("b.txt"), "view-b\n").unwrap();
+
+        // Default refresh aborts cleanly on diverged collision while preserving both DTO shapes.
+        let abort_resp = call_rt(
+            &mut rt,
+            None,
+            "view",
+            json!({ "action": "refresh", "name": "v_live" }),
+        );
+        assert!(abort_resp.error.is_none(), "{abort_resp:?}");
+        let abort_val = abort_resp.result.clone().unwrap();
+        let abort_refresh: ViewRefreshResult = serde_json::from_value(abort_val.clone()).unwrap();
+        let abort_action: ViewActionResult = serde_json::from_value(abort_val).unwrap();
+        assert_eq!(abort_action.action.as_deref(), Some("refresh"));
+        assert_eq!(abort_refresh.extra.get("aborted"), Some(&json!(true)));
+        let diverged = abort_refresh.extra["diverged"].as_array().unwrap();
+        assert!(diverged.iter().any(|v| v == "b.txt"), "{diverged:?}");
+        assert_eq!(
+            std::fs::read_to_string(live_root.join("b.txt")).unwrap(),
+            "view-b\n"
+        );
+
+        // Dry-run with keep_diverged reports kept_diverged_paths without touching disk.
+        let dry_keep: ViewRefreshResult = call_rt(
+            &mut rt,
+            None,
+            "view",
+            json!({
+                "action": "refresh",
+                "name": "v_live",
+                "dry_run": true,
+                "keep_diverged": true,
+            }),
+        )
+        .into_typed()
+        .unwrap()
+        .unwrap();
+        assert!(dry_keep.dry_run);
+        assert_eq!(dry_keep.kept_diverged_paths, vec!["b.txt"]);
+        assert_eq!(
+            std::fs::read_to_string(live_root.join("b.txt")).unwrap(),
+            "view-b\n"
+        );
+
+        // reset_paths resolves b.txt back to trunk while preserving clean view edit to a.txt.
+        let reset_res: ViewRefreshResult = call_rt(
+            &mut rt,
+            None,
+            "view",
+            json!({
+                "action": "refresh",
+                "name": "v_live",
+                "reset_paths": ["b.txt"],
+            }),
+        )
+        .into_typed()
+        .unwrap()
+        .unwrap();
+        assert!(!reset_res.dry_run);
+        assert_ne!(reset_res.extra.get("aborted"), Some(&json!(true)));
+        assert_eq!(reset_res.reset_paths, vec!["b.txt"]);
+        assert_eq!(std::fs::read_to_string(live_root.join("b.txt")).unwrap(), "b2\n");
+        assert_eq!(
+            std::fs::read_to_string(live_root.join("a.txt")).unwrap(),
+            "view-a\n"
+        );
+
+        // Clean FF refresh on v_clean updates non-diverged path automatically.
+        let _clean_spawn: ViewActionResult = call_rt(
+            &mut rt,
+            None,
+            "view",
+            json!({ "action": "spawn", "name": "v_clean", "no_git_worktree": true }),
+        )
+        .into_typed()
+        .unwrap()
+        .unwrap();
+        std::fs::write(dir.path().join("a.txt"), "v4\n").unwrap();
+        assert!(call_rt(&mut rt, None, "reconcile", json!({})).error.is_none());
+        let ff_res: ViewRefreshResult = call_rt(
+            &mut rt,
+            None,
+            "view",
+            json!({ "action": "refresh", "name": "v_clean" }),
+        )
+        .into_typed()
+        .unwrap()
+        .unwrap();
+        assert_eq!(ff_res.refreshed_paths, vec!["a.txt"]);
+        assert!(ff_res.extra.get("view_uid").and_then(Value::as_str).is_some());
+
+        for name in ["v_hist", "v_live", "v_clean"] {
+            assert!(
+                call_rt(&mut rt, None, "view", json!({ "action": "drop", "name": name }))
+                    .error
+                    .is_none()
+            );
+        }
+        rt.finish();
+    }
+
+    #[test]
+    fn commit_chapters_and_log_folding_work_end_to_end() {
+        let dir = init_git_test_repo();
+        let mut rt =
+            Runtime::startup_headless(dir.path().to_path_buf(), BackendChoice::Watcher).unwrap();
+
+        // Mutually exclusive / invalid combinations are rejected cleanly.
+        assert_eq!(
+            call_rt(&mut rt, None, "commit", json!({ "chapters": [] }))
+                .error
+                .unwrap()
+                .code,
+            codes::INVALID_PARAMS
+        );
+        assert_eq!(
+            call_rt(
+                &mut rt,
+                None,
+                "commit",
+                json!({ "chapters": ["c1"], "range": "1..2" }),
+            )
+            .error
+            .unwrap()
+            .code,
+            codes::INVALID_PARAMS
+        );
+        assert_eq!(
+            call_rt(&mut rt, None, "commit", json!({ "mode": "stack" }))
+                .error
+                .unwrap()
+                .code,
+            codes::INVALID_PARAMS
+        );
+
+        // Record c1, c2, and an uncommitted third chapter ch-open.
+        std::fs::write(dir.path().join("a.txt"), "v2\n").unwrap();
+        assert!(call_rt(&mut rt, None, "reconcile", json!({})).error.is_none());
+        assert!(
+            call_rt(
+                &mut rt,
+                None,
+                "chapter",
+                json!({ "label": "c1", "external_ref": "pr-42" }),
+            )
+            .error
+            .is_none()
+        );
+
+        std::fs::write(dir.path().join("b.txt"), "b2\n").unwrap();
+        assert!(call_rt(&mut rt, None, "reconcile", json!({})).error.is_none());
+        assert!(
+            call_rt(&mut rt, None, "chapter", json!({ "label": "c2" }))
+                .error
+                .is_none()
+        );
+
+        std::fs::write(dir.path().join("c.txt"), "open\n").unwrap();
+        assert!(call_rt(&mut rt, None, "reconcile", json!({})).error.is_none());
+        assert!(
+            call_rt(&mut rt, None, "chapter", json!({ "label": "ch-open" }))
+                .error
+                .is_none()
+        );
+
+        // Before CommitFrames exist, `log` keeps all chapters unfolded and has no commit_frame.
+        let pre_log: LogResult = call_rt(&mut rt, None, "log", json!({}))
+            .into_typed()
+            .unwrap()
+            .unwrap();
+        assert!(
+            !pre_log.entries.iter().any(|e| e["kind"] == "commit_frame"),
+            "unexpected commit_frame before commits"
+        );
+        let pre_chapters: Vec<&str> = pre_log
+            .entries
+            .iter()
+            .filter(|e| e["kind"] == "chapter")
+            .filter_map(|e| e["label"].as_str())
+            .collect();
+        assert!(pre_chapters.contains(&"c1") && pre_chapters.contains(&"c2") && pre_chapters.contains(&"ch-open"));
+
+        // Dry-run chapter commit leaves Git HEAD unchanged.
+        let dry_commit = call_rt(
+            &mut rt,
+            None,
+            "commit",
+            json!({ "chapters": ["c1", "c2"], "mode": "squash", "dry_run": true }),
+        );
+        assert!(dry_commit.error.is_none(), "{dry_commit:?}");
+        assert_eq!(dry_commit.result.unwrap()["dry_run"], json!(true));
+        let rev_count_before = git_cmd(dir.path(), &["rev-list", "--count", "HEAD"]);
+        assert_eq!(String::from_utf8_lossy(&rev_count_before.stdout).trim(), "1");
+
+        // Enable stream observation so we verify `commit_frame` event emission on durable commit.
+        rt.set_external_stream_active(true);
+
+        // Stack-commit c1 and c2 while leaving uncommitted live worktree intact.
+        let real_commit = call_rt(
+            &mut rt,
+            None,
+            "commit",
+            json!({ "chapters": ["c1", "c2"], "mode": "stack" }),
+        );
+        assert!(real_commit.error.is_none(), "{real_commit:?}");
+        let emitted = rt.drain_stream_events();
+        assert!(
+            emitted.iter().any(|e| e.event == "commit_frame"),
+            "expected commit_frame StreamEvent in {emitted:?}"
+        );
+        assert!(
+            emitted.iter().any(|e| e.event == "chapter_close"),
+            "expected chapter_close StreamEvent in {emitted:?}"
+        );
+        let commit_val = real_commit.result.unwrap();
+        assert_eq!(commit_val["committed"], json!(true));
+        assert_eq!(commit_val["commits"].as_array().unwrap().len(), 2);
+        assert_eq!(commit_val["live_worktree_preserved"], json!(true));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("c.txt")).unwrap(),
+            "open\n"
+        );
+        let rev_count_after = git_cmd(dir.path(), &["rev-list", "--count", "HEAD"]);
+        assert_eq!(String::from_utf8_lossy(&rev_count_after.stdout).trim(), "3");
+
+        // Default `log` (expand=false) folds c1/c2 under CommitFrames while ch-open stays top-level.
+        let folded_log: LogResult = call_rt(&mut rt, None, "log", json!({}))
+            .into_typed()
+            .unwrap()
+            .unwrap();
+        let frame_entries: Vec<&Value> = folded_log
+            .entries
+            .iter()
+            .filter(|e| e["kind"] == "commit_frame")
+            .collect();
+        assert_eq!(frame_entries.len(), 2);
+        assert!(frame_entries.iter().all(|e| e["folded"] == json!(true)));
+        let top_chapters_folded: Vec<&str> = folded_log
+            .entries
+            .iter()
+            .filter(|e| e["kind"] == "chapter")
+            .filter_map(|e| e["label"].as_str())
+            .collect();
+        assert_eq!(top_chapters_folded, vec!["ch-open"]);
+
+        // `log { expand: true }` unfolds collapsed chapters at top-level.
+        let expanded_log: LogResult = call_rt(&mut rt, None, "log", json!({ "expand": true }))
+            .into_typed()
+            .unwrap()
+            .unwrap();
+        let top_chapters_expanded: Vec<&str> = expanded_log
+            .entries
+            .iter()
+            .filter(|e| e["kind"] == "chapter")
+            .filter_map(|e| e["label"].as_str())
+            .collect();
+        assert!(top_chapters_expanded.contains(&"c1"));
+        assert!(top_chapters_expanded.contains(&"c2"));
+        assert!(top_chapters_expanded.contains(&"ch-open"));
+
+        rt.finish();
+    }
+
+    #[test]
+    fn reconcile_and_attribute_and_attribution_lease_phase_b_work() {
+        let dir = init_test_repo();
+        let mut rt = Runtime::startup(dir.path().to_path_buf(), BackendChoice::Watcher).unwrap();
+
+        // Tier 1: digest-verified attribution syncs observed state & updates effective actor.
+        let new_bytes = b"reconciled-by-agent\n";
+        std::fs::write(dir.path().join("a.txt"), new_bytes).unwrap();
+        let digest = sheaf_core::blob::hash_hex(&sheaf_core::blob::hash_bytes(new_bytes));
+        let attr_res: ReconcileAndAttributeResult = call_rt(
+            &mut rt,
+            None,
+            "reconcile_and_attribute",
+            json!({
+                "actor": "agent/reconciler",
+                "session": "sess-rec",
+                "expected_writes": [{ "path": "a.txt", "blake3": digest }],
+            }),
+        )
+        .into_typed()
+        .unwrap()
+        .unwrap();
+        assert_eq!(attr_res.attributed_paths, vec!["a.txt"]);
+        assert_eq!(attr_res.attributed_sheets.len(), 1);
+        assert!(attr_res.unmatched_paths.is_empty());
+        let attr_lsn = attr_res.attributed_sheets[0];
+
+        // Subsequent reconcile must not produce a duplicate sheet because sync_observed_path ran.
+        let rec_after: ReconcileResult = call_rt(&mut rt, None, "reconcile", json!({}))
+            .into_typed()
+            .unwrap()
+            .unwrap();
+        assert!(
+            rec_after.committed_sheets.is_empty(),
+            "sync_observed_path should prevent duplicate sheet: {:?}",
+            rec_after.committed_sheets
+        );
+
+        // `log` reflects effective actor (`sheet_effective_actor`) rather than raw `unknown`.
+        let log_res: LogResult = call_rt(&mut rt, None, "log", json!({}))
+            .into_typed()
+            .unwrap()
+            .unwrap();
+        let sheet_entry = log_res
+            .entries
+            .iter()
+            .find(|e| e["kind"] == "sheet" && e["lsn"] == json!(attr_lsn))
+            .expect("attributed sheet in log");
+        assert_eq!(sheet_entry["actor"], json!("agent/reconciler"));
+
+        // Tier 2: attribution_lease begin / watcher write capture / end + connection-close release.
+        let lease_begin: AttributionLeaseResult = call_rt(
+            &mut rt,
+            Some(10),
+            "attribution_lease",
+            json!({
+                "action": "begin",
+                "actor": "agent/leased",
+                "session": "s-lease",
+                "bind_connection": true,
+            }),
+        )
+        .into_typed()
+        .unwrap()
+        .unwrap();
+        assert!(lease_begin.active);
+        assert!(lease_begin.trusted);
+        assert_eq!(lease_begin.actor.as_deref(), Some("agent/leased"));
+        assert!(lease_begin.lease_id.is_some());
+
+        let lsn_before_write = rt.last_lsn();
+        std::fs::write(dir.path().join("b.txt"), "leased-write\n").unwrap();
+        for _ in 0..40 {
+            let _ = rt.fast_queue_barrier();
+            if rt.last_lsn() > lsn_before_write {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let lease_end: AttributionLeaseResult = call_rt(
+            &mut rt,
+            Some(10),
+            "attribution_lease",
+            json!({ "action": "end", "session": "s-lease", "lease_id": lease_begin.lease_id }),
+        )
+        .into_typed()
+        .unwrap()
+        .unwrap();
+        assert!(!lease_end.active);
+        assert!(lease_end.trusted);
+        assert!(!lease_end.attributed_sheets.is_empty());
+
+        let leased_lsn = lease_end.attributed_sheets[0];
+        let log_after_lease: LogResult = call_rt(&mut rt, None, "log", json!({}))
+            .into_typed()
+            .unwrap()
+            .unwrap();
+        let leased_entry = log_after_lease
+            .entries
+            .iter()
+            .find(|e| e["kind"] == "sheet" && e["lsn"] == json!(leased_lsn))
+            .expect("leased sheet in log");
+        assert_eq!(leased_entry["actor"], json!("agent/leased"));
+
+        // Foreign dirty buffer downgrades lease attribution.
+        assert!(
+            call_rt(
+                &mut rt,
+                None,
+                "dirty_buffers",
+                json!({ "session": "other-ed", "paths": ["a.txt"] }),
+            )
+            .error
+            .is_none()
+        );
+        let begin_dirty: AttributionLeaseResult = call_rt(
+            &mut rt,
+            Some(42),
+            "attribution_lease",
+            json!({
+                "action": "begin",
+                "actor": "agent/dirty-check",
+                "session": "s-dirty",
+                "bind_connection": true,
+            }),
+        )
+        .into_typed()
+        .unwrap()
+        .unwrap();
+        assert!(begin_dirty.active);
+        let lsn_before_dirty = rt.last_lsn();
+        std::fs::write(dir.path().join("a.txt"), "dirty-overlap-write\n").unwrap();
+        for _ in 0..40 {
+            let _ = rt.fast_queue_barrier();
+            if rt.last_lsn() > lsn_before_dirty {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let end_dirty: AttributionLeaseResult = call_rt(
+            &mut rt,
+            Some(42),
+            "attribution_lease",
+            json!({ "action": "end", "session": "s-dirty" }),
+        )
+        .into_typed()
+        .unwrap()
+        .unwrap();
+        assert!(!end_dirty.trusted, "{end_dirty:?}");
+        assert!(end_dirty.downgrade_reason.is_some(), "{end_dirty:?}");
+        assert!(
+            end_dirty.ambiguous_paths.iter().any(|p| p == "a.txt"),
+            "{end_dirty:?}"
+        );
+        assert!(
+            call_rt(
+                &mut rt,
+                None,
+                "dirty_buffers",
+                json!({ "session": "other-ed", "paths": [] }),
+            )
+            .error
+            .is_none()
+        );
+
+        // Disconnecting conn 42 releases its bound attribution lease via drain_closed_connections.
+        let begin_conn_close: AttributionLeaseResult = call_rt(
+            &mut rt,
+            Some(42),
+            "attribution_lease",
+            json!({
+                "action": "begin",
+                "actor": "agent/conn-close",
+                "session": "s-close",
+                "bind_connection": true,
+            }),
+        )
+        .into_typed()
+        .unwrap()
+        .unwrap();
+        assert!(begin_conn_close.active);
+        rt.drain_closed_connections(&[42]);
+        let after_disconnect: AttributionLeaseResult = call_rt(
+            &mut rt,
+            None,
+            "attribution_lease",
+            json!({ "action": "status" }),
+        )
+        .into_typed()
+        .unwrap()
+        .unwrap();
+        assert!(!after_disconnect.active);
+
+        // Cancel invalidates an active lease explicitly.
+        let begin_cancel: AttributionLeaseResult = call_rt(
+            &mut rt,
+            None,
+            "attribution_lease",
+            json!({ "action": "begin", "actor": "agent/cancel", "session": "s-cancel" }),
+        )
+        .into_typed()
+        .unwrap()
+        .unwrap();
+        assert!(begin_cancel.active);
+        let cancelled: AttributionLeaseResult = call_rt(
+            &mut rt,
+            None,
+            "attribution_lease",
+            json!({ "action": "cancel", "session": "s-cancel" }),
+        )
+        .into_typed()
+        .unwrap()
+        .unwrap();
+        assert!(!cancelled.active);
+
+        rt.finish();
+    }
+
+    #[test]
+    fn subscribe_streaming_and_lifecycle_events_work_with_runtime() {
+        // Part A: zero-work gate when subscriber_count == 0, and queued StreamEvents once active.
+        let dir = init_test_repo();
+        let mut rt = Runtime::startup_headless(dir.path().to_path_buf(), BackendChoice::Watcher).unwrap();
+
+        assert!(!rt.has_stream_subscribers());
+        std::fs::write(dir.path().join("a.txt"), "v2\n").unwrap();
+        assert!(call_rt(&mut rt, None, "reconcile", json!({})).error.is_none());
+        assert!(rt.drain_stream_events().is_empty());
+
+        let sub_resp = call_rt(&mut rt, Some(1), "subscribe", json!({}));
+        assert!(sub_resp.error.is_none(), "{sub_resp:?}");
+        assert_eq!(sub_resp.result.unwrap()["subscribed"], json!(true));
+        assert!(rt.has_stream_subscribers());
+
+        std::fs::write(dir.path().join("a.txt"), "v3\n").unwrap();
+        assert!(call_rt(&mut rt, None, "reconcile", json!({})).error.is_none());
+        assert!(
+            call_rt(&mut rt, None, "chapter", json!({ "label": "ch-stream" }))
+                .error
+                .is_none()
+        );
+        assert!(
+            call_rt(
+                &mut rt,
+                None,
+                "view",
+                json!({ "action": "spawn", "name": "v-stream", "no_git_worktree": true }),
+            )
+            .error
+            .is_none()
+        );
+        assert!(
+            call_rt(
+                &mut rt,
+                None,
+                "view",
+                json!({ "action": "refresh", "name": "v-stream" }),
+            )
+            .error
+            .is_none()
+        );
+        assert!(
+            call_rt(
+                &mut rt,
+                None,
+                "view",
+                json!({ "action": "drop", "name": "v-stream" }),
+            )
+            .error
+            .is_none()
+        );
+
+        let events = rt.drain_stream_events();
+        let kinds: Vec<&str> = events.iter().map(|e| e.event.as_str()).collect();
+        for expected in [
+            "sheet",
+            "reconcile",
+            "chapter_open",
+            "view_spawn",
+            "view_refresh",
+            "view_drop",
+        ] {
+            assert!(
+                kinds.contains(&expected),
+                "missing stream event {expected:?} in {kinds:?}"
+            );
+        }
+        rt.finish();
+
+        // Part B: end-to-end PersistentClient::subscribe over live ControlServer + Runtime::event_loop.
+        let sock_dir = init_test_repo();
+        let mut live_rt =
+            Runtime::startup(sock_dir.path().to_path_buf(), BackendChoice::Watcher).unwrap();
+        let root_path = sock_dir.path().to_path_buf();
+        let handle = std::thread::spawn(move || {
+            let _ = live_rt.event_loop();
+            live_rt.finish();
+        });
+
+        let sub_client = sheaf_protocol::PersistentClient::connect(&root_path).unwrap();
+        let (ack, mut subscriber) = sub_client
+            .subscribe(&SubscribeParams {
+                roots: None,
+                events: Some(vec![
+                    "sheet".into(),
+                    "chapter_open".into(),
+                    "view_spawn".into(),
+                ]),
+                since_lsn: None,
+            })
+            .unwrap();
+        assert_eq!(ack.result.unwrap()["subscribed"], json!(true));
+
+        let mut rpc_client = sheaf_protocol::PersistentClient::connect(&root_path).unwrap();
+        std::fs::write(root_path.join("a.txt"), "live-stream\n").unwrap();
+        let rec_ack = rpc_client
+            .call_raw(&Request::new(10, "reconcile", json!({})))
+            .unwrap();
+        assert!(rec_ack.error.is_none(), "{rec_ack:?}");
+        let ch_ack = rpc_client
+            .call_raw(&Request::new(11, "chapter", json!({ "label": "ch-live" })))
+            .unwrap();
+        assert!(ch_ack.error.is_none(), "{ch_ack:?}");
+        let view_ack = rpc_client
+            .call_raw(&Request::new(
+                12,
+                "view",
+                json!({ "action": "spawn", "name": "v-live-stream", "no_git_worktree": true }),
+            ))
+            .unwrap();
+        assert!(view_ack.error.is_none(), "{view_ack:?}");
+
+        let mut received_kinds = Vec::new();
+        for _ in 0..3 {
+            let ev = subscriber
+                .next_event(Some(Duration::from_secs(3)))
+                .unwrap()
+                .expect("expected live stream event");
+            received_kinds.push(ev.event);
+        }
+        assert!(received_kinds.contains(&"sheet".to_owned()), "{received_kinds:?}");
+        assert!(
+            received_kinds.contains(&"chapter_open".to_owned()),
+            "{received_kinds:?}"
+        );
+        assert!(
+            received_kinds.contains(&"view_spawn".to_owned()),
+            "{received_kinds:?}"
+        );
+
+        let _ = rpc_client.call_raw(&Request::new(99, "shutdown", json!({})));
+        drop(subscriber);
+        drop(rpc_client);
+        handle.join().unwrap();
     }
 }
 

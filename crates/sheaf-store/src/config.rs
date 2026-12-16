@@ -111,18 +111,40 @@ impl Default for RetentionConfig {
     }
 }
 
+/// How much trust to place in watcher-captured leases during conflict checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatcherLeaseTrust {
+    Window,
+    DigestOnly,
+    None,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AgentsConfig {
     /// Actors an agent is permitted to undo/redo/rewind/compact (§7).
     /// `"self"` matches the calling agent's own actor; `"*"` or `"all"` allows all.
     pub may_undo_actors: Vec<String>,
+    /// Watcher lease trust policy: `"window"`, `"digest_only"`, or `"none"`.
+    pub trust_watcher_leases: String,
 }
 
 impl Default for AgentsConfig {
     fn default() -> Self {
         AgentsConfig {
             may_undo_actors: vec!["self".to_owned()],
+            trust_watcher_leases: "window".to_owned(),
+        }
+    }
+}
+
+impl AgentsConfig {
+    /// Returns the parsed watcher lease trust policy (defaults to [`WatcherLeaseTrust::Window`]).
+    pub fn watcher_lease_trust(&self) -> WatcherLeaseTrust {
+        match self.trust_watcher_leases.as_str() {
+            "digest_only" => WatcherLeaseTrust::DigestOnly,
+            "none" => WatcherLeaseTrust::None,
+            _ => WatcherLeaseTrust::Window,
         }
     }
 }
@@ -434,7 +456,32 @@ impl StoreConfig {
                     val,
                 )?;
             }
-            reject_unknown_keys(&path, "agents", section, &["may_undo_actors"])?;
+            if let Some(val) = section.get("trust_watcher_leases") {
+                let s = val.as_str().ok_or_else(|| {
+                    invalid(&path, "agents", "trust_watcher_leases", "expected a string")
+                })?;
+                match s {
+                    "window" | "digest_only" | "none" => {
+                        config.agents.trust_watcher_leases = s.to_owned();
+                    }
+                    other => {
+                        return Err(invalid(
+                            &path,
+                            "agents",
+                            "trust_watcher_leases",
+                            format!(
+                                "unknown agents.trust_watcher_leases {other:?}; expected \"window\", \"digest_only\", or \"none\""
+                            ),
+                        ));
+                    }
+                }
+            }
+            reject_unknown_keys(
+                &path,
+                "agents",
+                section,
+                &["may_undo_actors", "trust_watcher_leases"],
+            )?;
         }
         if let Some(section) = table.get("verify") {
             let section = as_table(&path, "verify", section)?;
@@ -859,5 +906,136 @@ horizon = 3
         assert!(load_with(Some("[identity]\nwindow_ms = 50\n")).is_err());
         // A section that is not a table.
         assert!(load_with(Some("identity = 3\n")).is_err());
+    }
+
+    #[test]
+    fn agents_trust_watcher_leases_defaults_and_parses() {
+        let missing_file = load_with(None).expect("missing file defaults");
+        assert_eq!(missing_file.agents, AgentsConfig::default());
+        assert_eq!(missing_file.agents.trust_watcher_leases, "window");
+        assert_eq!(
+            missing_file.agents.watcher_lease_trust(),
+            WatcherLeaseTrust::Window
+        );
+
+        let missing_section =
+            load_with(Some("[storage]\nfsync = \"always\"\n")).expect("missing [agents] defaults");
+        assert_eq!(missing_section.agents.trust_watcher_leases, "window");
+        assert_eq!(
+            missing_section.agents.watcher_lease_trust(),
+            WatcherLeaseTrust::Window
+        );
+
+        let missing_key = load_with(Some("[agents]\nmay_undo_actors = [\"*\"]\n"))
+            .expect("missing trust_watcher_leases defaults");
+        assert_eq!(missing_key.agents.may_undo_actors, vec!["*"]);
+        assert_eq!(missing_key.agents.trust_watcher_leases, "window");
+        assert_eq!(
+            missing_key.agents.watcher_lease_trust(),
+            WatcherLeaseTrust::Window
+        );
+
+        for (raw, expected) in [
+            ("window", WatcherLeaseTrust::Window),
+            ("digest_only", WatcherLeaseTrust::DigestOnly),
+            ("none", WatcherLeaseTrust::None),
+        ] {
+            let toml = format!("[agents]\ntrust_watcher_leases = \"{raw}\"\n");
+            let parsed = load_with(Some(&toml)).expect("valid trust_watcher_leases");
+            assert_eq!(parsed.agents.trust_watcher_leases, raw);
+            assert_eq!(parsed.agents.watcher_lease_trust(), expected);
+        }
+
+        let fallback = AgentsConfig {
+            trust_watcher_leases: "unexpected".to_owned(),
+            ..AgentsConfig::default()
+        };
+        assert_eq!(fallback.watcher_lease_trust(), WatcherLeaseTrust::Window);
+    }
+
+    #[test]
+    fn agents_trust_watcher_leases_rejects_invalid_values() {
+        for bad_toml in [
+            "[agents]\ntrust_watcher_leases = \"always\"\n",
+            "[agents]\ntrust_watcher_leases = true\n",
+            "[agents]\ntrust_watcher_leases = 1\n",
+        ] {
+            let err = load_with(Some(bad_toml)).unwrap_err();
+            match &err {
+                ConfigError::Invalid { reason, .. } => {
+                    assert!(
+                        reason.contains("[agents].trust_watcher_leases"),
+                        "unexpected reason: {reason}"
+                    );
+                }
+                other => panic!("expected ConfigError::Invalid for {bad_toml:?}, got {other:?}"),
+            }
+        }
+
+        let unknown_key = load_with(Some("[agents]\nunknown_key = \"window\"\n")).unwrap_err();
+        assert!(matches!(unknown_key, ConfigError::Invalid { .. }), "{unknown_key:?}");
+
+        let non_table = load_with(Some("agents = true\n")).unwrap_err();
+        assert!(matches!(non_table, ConfigError::Invalid { .. }), "{non_table:?}");
+    }
+
+    #[test]
+    fn agents_config_serde_roundtrip_preserves_defaults() {
+        let default_cfg = StoreConfig::default();
+        let serialized = toml::to_string(&default_cfg).expect("serialize default StoreConfig");
+        let roundtripped: StoreConfig =
+            toml::from_str(&serialized).expect("deserialize default StoreConfig");
+        assert_eq!(roundtripped, default_cfg);
+        assert_eq!(roundtripped.agents.trust_watcher_leases, "window");
+        assert_eq!(
+            roundtripped.agents.watcher_lease_trust(),
+            WatcherLeaseTrust::Window
+        );
+
+        let mut custom = StoreConfig::default();
+        custom.agents.trust_watcher_leases = "digest_only".to_owned();
+        let serialized_custom = toml::to_string(&custom).expect("serialize custom StoreConfig");
+        let roundtripped_custom: StoreConfig =
+            toml::from_str(&serialized_custom).expect("deserialize custom StoreConfig");
+        assert_eq!(roundtripped_custom, custom);
+        assert_eq!(
+            roundtripped_custom.agents.watcher_lease_trust(),
+            WatcherLeaseTrust::DigestOnly
+        );
+
+        let omitted_agents: StoreConfig =
+            toml::from_str("").expect("deserialize StoreConfig with omitted [agents]");
+        assert_eq!(omitted_agents.agents, AgentsConfig::default());
+        assert_eq!(
+            omitted_agents.agents.watcher_lease_trust(),
+            WatcherLeaseTrust::Window
+        );
+
+        let omitted_lease: StoreConfig =
+            toml::from_str("[agents]\nmay_undo_actors = [\"*\"]\n")
+                .expect("deserialize StoreConfig with omitted trust_watcher_leases");
+        assert_eq!(omitted_lease.agents.may_undo_actors, vec!["*"]);
+        assert_eq!(omitted_lease.agents.trust_watcher_leases, "window");
+        assert_eq!(
+            omitted_lease.agents.watcher_lease_trust(),
+            WatcherLeaseTrust::Window
+        );
+
+        let omitted_actors: StoreConfig =
+            toml::from_str("[agents]\ntrust_watcher_leases = \"none\"\n")
+                .expect("deserialize StoreConfig with omitted may_undo_actors");
+        assert_eq!(
+            omitted_actors.agents.may_undo_actors,
+            vec!["self".to_owned()]
+        );
+        assert_eq!(omitted_actors.agents.trust_watcher_leases, "none");
+        assert_eq!(
+            omitted_actors.agents.watcher_lease_trust(),
+            WatcherLeaseTrust::None
+        );
+
+        let empty_agents: AgentsConfig =
+            toml::from_str("").expect("deserialize empty AgentsConfig");
+        assert_eq!(empty_agents, AgentsConfig::default());
     }
 }

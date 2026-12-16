@@ -1,4 +1,4 @@
-//! The `sheafd` binary: `run` and `watchdog` subcommands.
+//! The `sheafd` binary: `run`, `hub`, `watchdog`, and `unmount` subcommands.
 //!
 //! Logging: the binary initializes the stderr subscriber once with an
 //! EnvFilter (`RUST_LOG`); library crates never initialize global
@@ -51,6 +51,18 @@ enum Command {
         /// overmount access.
         #[arg(long)]
         backing_fd: Option<i32>,
+    },
+    /// Run the multiplexed user-level hub serving multiple Watcher stores.
+    Hub {
+        /// Control socket path (Unix) or endpoint file path (Windows).
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        /// Optional initial repository roots to enroll at startup.
+        #[arg(long = "root")]
+        roots: Vec<PathBuf>,
+        /// Idle seconds before unloading an inactive store while keeping its watcher armed.
+        #[arg(long, default_value_t = 60)]
+        idle_unload_s: u64,
     },
     /// Offline FUSE detach for ExecStopPost/recovery: validates the owned
     /// marker and mount identity, then detaches without daemon protocol.
@@ -117,6 +129,23 @@ fn main() {
             {
                 let _ = (root, pid, start, backing_fd);
                 eprintln!("sheafd watchdog is only supported on Linux and Windows");
+                std::process::exit(1);
+            }
+        }
+        Command::Hub {
+            socket,
+            roots,
+            idle_unload_s,
+        } => {
+            init_logging();
+            let config = sheafd::HubConfig {
+                socket_path: socket.unwrap_or_else(sheaf_protocol::hub_socket_path),
+                initial_roots: roots,
+                idle_unload_s,
+            };
+            if let Err(err) = sheafd::run_hub(config) {
+                tracing::error!(error = %err, "hub daemon exited");
+                eprintln!("sheafd hub: {err}");
                 std::process::exit(1);
             }
         }

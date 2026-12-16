@@ -404,6 +404,10 @@ pub struct Timeline {
     /// Actor attribution for DirOps (populated on `commit_planned` when Sheets
     /// accompany DirOps, or via `AnnotationTarget::DirOps` / `set_dir_op_actor`).
     dir_op_actors: HashMap<DirOpId, ActorId>,
+    /// Retroactive actor attribution for Sheets via `AnnotationTarget::Sheets`
+    /// (`"actor"` or `"actor_id"` metadata); only consulted when `sheet.actor`
+    /// resolves to `"unknown"` or is unregistered.
+    sheet_annotation_actors: HashMap<SheetId, ActorId>,
     /// Chronological log of applied annotation records.
     annotations: Vec<AnnotationRecord>,
     /// Index from `external_ref` to annotated targets.
@@ -436,6 +440,7 @@ impl Clone for Timeline {
             expired_op_groups: self.expired_op_groups.clone(),
             access_clock: AtomicU64::new(self.access_clock.load(Ordering::Relaxed)),
             dir_op_actors: self.dir_op_actors.clone(),
+            sheet_annotation_actors: self.sheet_annotation_actors.clone(),
             annotations: self.annotations.clone(),
             external_ref_index: self.external_ref_index.clone(),
             chapter_annotations: self.chapter_annotations.clone(),
@@ -477,6 +482,7 @@ impl Timeline {
             expired_op_groups: BTreeMap::new(),
             access_clock: AtomicU64::new(0),
             dir_op_actors: HashMap::new(),
+            sheet_annotation_actors: HashMap::new(),
             annotations: Vec::new(),
             external_ref_index: BTreeMap::new(),
             chapter_annotations: BTreeMap::new(),
@@ -525,6 +531,23 @@ impl Timeline {
 
     pub fn set_dir_op_actor(&mut self, id: DirOpId, actor: ActorId) {
         self.dir_op_actors.insert(id, actor);
+    }
+
+    /// Effective actor of `sheet`.
+    ///
+    /// When `sheet.actor` resolves to `"unknown"` (or is unregistered in
+    /// [`ActorRegistry`]), returns any actor attributed via
+    /// `AnnotationTarget::Sheets` (`"actor"` or `"actor_id"` metadata); known
+    /// non-`"unknown"` Sheet actors are never overridden.
+    pub fn sheet_effective_actor(&self, sheet: &Sheet) -> ActorId {
+        match self.actors.name(sheet.actor) {
+            None | Some("unknown") => self
+                .sheet_annotation_actors
+                .get(&sheet.id)
+                .copied()
+                .unwrap_or(sheet.actor),
+            Some(_) => sheet.actor,
+        }
     }
 
     pub fn last_file_id(&self) -> FileId {
@@ -612,7 +635,8 @@ impl Timeline {
 
     /// Replay one [`AnnotationRecord`]: store it in chronological order,
     /// index any `external_ref`, merge metadata per target, and attribute
-    /// `DirOp` actors when `"actor"` or `"actor_id"` metadata is present.
+    /// `Sheet` and `DirOp` actors when `"actor"` or `"actor_id"` metadata is
+    /// present.
     pub fn apply_annotation(&mut self, ann: AnnotationRecord) {
         if let Some(ext_ref) = &ann.external_ref {
             let list = self
@@ -623,6 +647,12 @@ impl Timeline {
                 list.push(ann.target.clone());
             }
         }
+        let resolved_actor = match &ann.target {
+            AnnotationTarget::Sheets(_) | AnnotationTarget::DirOps(_) => {
+                self.resolve_annotation_actor(&ann.metadata)
+            }
+            _ => None,
+        };
         match &ann.target {
             AnnotationTarget::Chapter(id) => {
                 merge_annotation_info(self.chapter_annotations.entry(*id).or_default(), &ann);
@@ -633,23 +663,14 @@ impl Timeline {
             AnnotationTarget::Sheets(mask) => {
                 for sid in mask.iter() {
                     merge_annotation_info(self.sheet_annotations.entry(sid).or_default(), &ann);
+                    if let Some(actor_id) = resolved_actor {
+                        if self.actors.name(actor_id) != Some("unknown") {
+                            self.sheet_annotation_actors.insert(sid, actor_id);
+                        }
+                    }
                 }
             }
             AnnotationTarget::DirOps(mask) => {
-                let resolved_actor = ann
-                    .metadata
-                    .get("actor")
-                    .filter(|name| !name.is_empty())
-                    .map(|name| self.intern_actor(name))
-                    .or_else(|| {
-                        ann.metadata
-                            .get("actor_id")
-                            .filter(|raw| !raw.is_empty())
-                            .map(|raw| {
-                                raw.parse::<ActorId>()
-                                    .unwrap_or_else(|_| self.intern_actor(raw))
-                            })
-                    });
                 for did in mask.iter() {
                     merge_annotation_info(self.dirop_annotations.entry(did).or_default(), &ann);
                     if let Some(actor_id) = resolved_actor {
@@ -674,6 +695,22 @@ impl Timeline {
             }
         }
         self.annotations.push(ann);
+    }
+
+    fn resolve_annotation_actor(&mut self, metadata: &BTreeMap<String, String>) -> Option<ActorId> {
+        metadata
+            .get("actor")
+            .filter(|name| !name.is_empty())
+            .map(|name| self.intern_actor(name))
+            .or_else(|| {
+                metadata
+                    .get("actor_id")
+                    .filter(|raw| !raw.is_empty())
+                    .map(|raw| {
+                        raw.parse::<ActorId>()
+                            .unwrap_or_else(|_| self.intern_actor(raw))
+                    })
+            })
     }
 
     pub fn annotations(&self) -> &[AnnotationRecord] {
@@ -1575,7 +1612,7 @@ impl Timeline {
                 let actor = file_state
                     .dag
                     .get(sheet)
-                    .map(|sheet| sheet.actor)
+                    .map(|sheet| self.sheet_effective_actor(sheet))
                     .unwrap_or(SHEAF_ACTOR);
                 out.push(OpenConflict {
                     view,
@@ -3631,6 +3668,56 @@ impl Timeline {
         }
     }
 
+    /// Sheets and DirOps inside `chapter`'s `(start, end]` span in `view`,
+    /// filtered to `chapter.scope` unless `all_actors` is `true` (§5.1).
+    pub fn chapter_span_selection(
+        &self,
+        view: ViewId,
+        chapter: &Chapter,
+        all_actors: bool,
+    ) -> Result<(Vec<SheetId>, Vec<DirOpId>), TimelineError> {
+        self.view_state(view)?;
+        if chapter.view_id != view {
+            return Err(TimelineError::ChapterViewMismatch {
+                chapter: chapter.id,
+                chapter_view: chapter.view_id,
+                requested: view,
+            });
+        }
+        self.chapter_sheets(view, chapter, all_actors)
+    }
+
+    /// Check §3.6.1 text (`OrphanedEdit`, `ResurrectionCollision`,
+    /// `ConcurrentOverlap`) and `Whole`-sheet hazards of a counterfactual
+    /// `before → after` mask transition for `file`, returning all detected
+    /// hazards without refusing.
+    pub fn check_mask_transition_hazards(
+        &self,
+        file: FileId,
+        before: &Mask,
+        after: &Mask,
+        blobs: &dyn BlobSource,
+    ) -> Result<Vec<Hazard>, TimelineError> {
+        let state = self
+            .files
+            .get(&file)
+            .ok_or(TimelineError::UnknownFile(file))?;
+        for id in before.union(after).iter() {
+            if state.dag.get(id).is_none() {
+                return Err(TimelineError::UnknownSheet(id));
+            }
+        }
+        if before == after {
+            return Ok(Vec::new());
+        }
+        Build::for_transition(self, blobs).file_transition_hazards(
+            file,
+            before,
+            after,
+            HazardOptions::default(),
+        )
+    }
+
     /// Sheets inside a Chapter's span, filtered to its actor scope unless
     /// widened (§5.1).
     fn chapter_sheets(
@@ -3668,7 +3755,7 @@ impl Timeline {
                 if sheet.id <= start || sheet.id > end {
                     continue;
                 }
-                if actor.is_some_and(|actor| sheet.actor != actor) {
+                if actor.is_some_and(|actor| self.sheet_effective_actor(sheet) != actor) {
                     continue;
                 }
                 sheets.push(sheet.id);
@@ -4482,6 +4569,34 @@ impl<'a> Build<'a> {
         })
     }
 
+    /// Lightweight read-only `Build` for counterfactual single-file mask
+    /// transition hazard checks (no View mutation, DirLog clone, or staging).
+    fn for_transition(tl: &'a Timeline, blobs: &'a dyn BlobSource) -> Self {
+        Build {
+            tl,
+            blobs,
+            view: 0,
+            draft: Draft {
+                kind: TxnKind::Apply,
+                files: BTreeMap::new(),
+                dir_old: Mask::new(),
+                dir_new: Mask::new(),
+                new_dirops: Vec::new(),
+                staged: MemBlobs::default(),
+                known_images: BTreeMap::new(),
+                observed: BTreeMap::new(),
+                sequential: false,
+                policy_applied: false,
+                session: None,
+                extra_hazards: Vec::new(),
+            },
+            dir_log: DirLog::new(),
+            staged: MemBlobs::default(),
+            before: tl.last_lsn,
+            next_free: tl.last_lsn + 1,
+        }
+    }
+
     fn new_sheets(&self, file: FileId) -> &[Sheet] {
         self.draft
             .files
@@ -4635,6 +4750,59 @@ impl<'a> Build<'a> {
         Ok(hazards)
     }
 
+    /// Text and `Whole`-sheet hazards for one file transition `old → new`
+    /// (§3.6.1 #1–#3).
+    fn file_transition_hazards(
+        &self,
+        file: FileId,
+        old: &Mask,
+        new: &Mask,
+        hazard_opts: HazardOptions,
+    ) -> Result<Vec<Hazard>, TimelineError> {
+        if old == new {
+            return Ok(Vec::new());
+        }
+        let mut hazards = Vec::new();
+        let old_kind = self.kind(file, old)?;
+        let new_kind = self.kind(file, new)?;
+        if old_kind == Some(ContentKind::Text) && new_kind == Some(ContentKind::Text) {
+            let dag = self.dag(file, new)?;
+            let tree = self.tree(file, new)?;
+            hazards.extend(detect_text(&dag, &tree, old, new, hazard_opts)?);
+        } else {
+            let dag = self.dag(file, new)?;
+            let added = new.difference(old);
+            let kept = old.intersection(new);
+            for s in added.iter() {
+                let Some(s_sheet) = dag.get(s) else {
+                    continue;
+                };
+                if matches!(s_sheet.payload, SheetPayload::Meta { .. }) {
+                    continue;
+                }
+                for m in kept.iter() {
+                    let Some(m_sheet) = dag.get(m) else {
+                        continue;
+                    };
+                    if matches!(m_sheet.payload, SheetPayload::Meta { .. }) {
+                        continue;
+                    }
+                    if !s_sheet.parents.contains(m) && !m_sheet.parents.contains(s) {
+                        hazards.push(Hazard::ConcurrentOverlap {
+                            file,
+                            a: s.min(m),
+                            b: s.max(m),
+                            lines: LineRange { start: 1, end: 1 },
+                        });
+                    }
+                }
+            }
+        }
+        hazards.sort();
+        hazards.dedup();
+        Ok(hazards)
+    }
+
     /// Text and `Whole`-sheet hazards: `OrphanedEdit`, `ResurrectionCollision`,
     /// `ConcurrentOverlap` (§3.6.1 #1–#3).
     fn hazards_text(&self, ctx: &PlanCtx<'_>) -> Result<Vec<Hazard>, TimelineError> {
@@ -4651,47 +4819,12 @@ impl<'a> Build<'a> {
             if historical {
                 continue;
             }
-            let old_kind = self.kind(file, &draft.old)?;
-            let new_kind = self.kind(file, &draft.new)?;
-            if old_kind == Some(ContentKind::Text) && new_kind == Some(ContentKind::Text) {
-                let dag = self.dag(file, &draft.new)?;
-                let tree = self.tree(file, &draft.new)?;
-                hazards.extend(detect_text(
-                    &dag,
-                    &tree,
-                    &draft.old,
-                    &draft.new,
-                    ctx.hazard_opts,
-                )?);
-            } else {
-                let dag = self.dag(file, &draft.new)?;
-                let added = draft.new.difference(&draft.old);
-                let kept = draft.old.intersection(&draft.new);
-                for s in added.iter() {
-                    let Some(s_sheet) = dag.get(s) else {
-                        continue;
-                    };
-                    if matches!(s_sheet.payload, SheetPayload::Meta { .. }) {
-                        continue;
-                    }
-                    for m in kept.iter() {
-                        let Some(m_sheet) = dag.get(m) else {
-                            continue;
-                        };
-                        if matches!(m_sheet.payload, SheetPayload::Meta { .. }) {
-                            continue;
-                        }
-                        if !s_sheet.parents.contains(m) && !m_sheet.parents.contains(s) {
-                            hazards.push(Hazard::ConcurrentOverlap {
-                                file,
-                                a: s.min(m),
-                                b: s.max(m),
-                                lines: LineRange { start: 1, end: 1 },
-                            });
-                        }
-                    }
-                }
-            }
+            hazards.extend(self.file_transition_hazards(
+                file,
+                &draft.old,
+                &draft.new,
+                ctx.hazard_opts,
+            )?);
         }
         hazards.sort();
         hazards.dedup();
@@ -6010,5 +6143,562 @@ mod tests {
             );
         }
         assert_eq!(tl.resident_tree_count(), 4);
+    }
+
+    fn capture_committed(
+        tl: &mut Timeline,
+        blobs: &mut MemBlobs,
+        view: ViewId,
+        path: &str,
+        bytes: &[u8],
+        actor: ActorId,
+    ) -> Planned {
+        let next_lsn = tl.last_lsn() + 1;
+        let ctx = PlanCtx::new(next_lsn).with_actor(actor).with_blobs(blobs);
+        let planned = tl
+            .plan_capture(
+                view,
+                &RelPath::new(path).unwrap(),
+                bytes,
+                false,
+                DEFAULT_FILE_MODE,
+                actor,
+                None,
+                None,
+                &ctx,
+            )
+            .unwrap();
+        for (_, b) in &planned.blobs {
+            blobs.put(b);
+        }
+        tl.commit_planned(planned.clone(), blobs).unwrap();
+        planned
+    }
+
+    #[test]
+    fn sheet_effective_actor_attributes_unknown_never_overrides_known_and_survives_replay() {
+        let mut blobs = MemBlobs::default();
+        let mut tl = Timeline::new();
+        let unknown = tl.intern_actor("unknown");
+        let human = tl.intern_actor("human/vscode");
+        let agent = tl.intern_actor("agent/claude");
+        let other_agent = tl.intern_actor("agent/codex");
+
+        // Create two files: one by unknown (re-attributed as creation sheet),
+        // one by human (never overridden).
+        let p_unknown = capture_committed(&mut tl, &mut blobs, 0, "u.txt", b"u0\n", unknown);
+        let s_unknown = p_unknown.sheets[0].clone();
+        let d_unknown_link = p_unknown.dirops[0].id;
+        let f_unknown = s_unknown.file_id;
+
+        let p_human = capture_committed(&mut tl, &mut blobs, 0, "h.txt", b"h0\n", human);
+        let s_human = p_human.sheets[0].clone();
+        let f_human = s_human.file_id;
+
+        // Second unknown sheet using actor_id metadata later.
+        let p_unknown_by_id =
+            capture_committed(&mut tl, &mut blobs, 0, "u.txt", b"u0\nu1\n", unknown);
+        let s_unknown_by_id = p_unknown_by_id.sheets[0].clone();
+
+        // Synthetic sheet with unregistered actor id (name() -> None).
+        let s_unregistered = Sheet {
+            id: tl.last_lsn() + 1,
+            file_id: f_unknown,
+            parents: [s_unknown.id, s_unknown_by_id.id].into_iter().collect(),
+            actor: 999,
+            op_group: None,
+            flags: SheetFlags::NONE,
+            stale_base: None,
+            timestamp_ns: 0,
+            payload: SheetPayload::TextOps(vec![PosOp::Insert {
+                byte_pos: 6,
+                bytes: b"u2\n".to_vec(),
+            }]),
+        };
+        tl.apply_sheet(s_unregistered.clone(), &blobs).unwrap();
+        let txn_unreg = tl.last_lsn() + 1;
+        tl.apply_mask_transition(0, f_unknown, &[s_unregistered.id], &[], txn_unreg)
+            .unwrap();
+
+        let ch = Chapter {
+            id: 1,
+            view_id: 0,
+            label: "work".to_string(),
+            scope: ActorScope::Actor(agent),
+            lsn: 0,
+            pinned: false,
+        };
+        tl.apply_chapter(ch.clone()).unwrap();
+
+        // Before annotation: unknown and human sheets keep their original actors.
+        assert_eq!(tl.sheet_effective_actor(&s_unknown), unknown);
+        assert_eq!(tl.sheet_effective_actor(&s_human), human);
+        assert_eq!(tl.sheet_effective_actor(&s_unregistered), 999);
+        assert_eq!(
+            tl.chapter_span_selection(0, &ch, false).unwrap(),
+            (Vec::new(), Vec::new())
+        );
+
+        // Annotate s_unknown with "actor" (initially other_agent, then last wins -> agent),
+        // and attempt to override s_human (must be ignored by sheet_effective_actor),
+        // and annotate s_unknown_by_id & s_unregistered with "actor_id".
+        let ann1 = AnnotationRecord {
+            target: AnnotationTarget::Sheets([s_unknown.id].into_iter().collect()),
+            external_ref: None,
+            metadata: [("actor".to_string(), "agent/codex".to_string())]
+                .into_iter()
+                .collect(),
+        };
+        let ann2 = AnnotationRecord {
+            target: AnnotationTarget::Sheets([s_unknown.id].into_iter().collect()),
+            external_ref: Some("turn/1".to_string()),
+            metadata: [("actor".to_string(), "agent/claude".to_string())]
+                .into_iter()
+                .collect(),
+        };
+        // An "unknown" annotation must not erase an existing attribution.
+        let ann_unknown_noop = AnnotationRecord {
+            target: AnnotationTarget::Sheets([s_unknown.id].into_iter().collect()),
+            external_ref: None,
+            metadata: [("actor".to_string(), "unknown".to_string())]
+                .into_iter()
+                .collect(),
+        };
+        let ann_human_override = AnnotationRecord {
+            target: AnnotationTarget::Sheets([s_human.id].into_iter().collect()),
+            external_ref: None,
+            metadata: [("actor".to_string(), "agent/claude".to_string())]
+                .into_iter()
+                .collect(),
+        };
+        let ann_by_id = AnnotationRecord {
+            target: AnnotationTarget::Sheets(
+                [s_unknown_by_id.id, s_unregistered.id]
+                    .into_iter()
+                    .collect(),
+            ),
+            external_ref: None,
+            metadata: [("actor_id".to_string(), agent.to_string())]
+                .into_iter()
+                .collect(),
+        };
+
+        let anns = [
+            ann1,
+            ann2,
+            ann_unknown_noop,
+            ann_human_override,
+            ann_by_id,
+        ];
+        for ann in &anns {
+            tl.apply_annotation(ann.clone());
+        }
+
+        let check = |timeline: &Timeline| {
+            // Frozen WAL Sheet.actor was never mutated in place.
+            let stored_unknown = timeline
+                .file_dag(f_unknown)
+                .unwrap()
+                .get(s_unknown.id)
+                .unwrap();
+            assert_eq!(stored_unknown.actor, unknown);
+            let stored_human = timeline
+                .file_dag(f_human)
+                .unwrap()
+                .get(s_human.id)
+                .unwrap();
+            assert_eq!(stored_human.actor, human);
+
+            assert_eq!(timeline.sheet_effective_actor(stored_unknown), agent);
+            assert_ne!(timeline.sheet_effective_actor(stored_unknown), other_agent);
+            assert_eq!(
+                timeline.sheet_effective_actor(
+                    timeline
+                        .file_dag(f_unknown)
+                        .unwrap()
+                        .get(s_unknown_by_id.id)
+                        .unwrap(),
+                ),
+                agent
+            );
+            assert_eq!(
+                timeline.sheet_effective_actor(
+                    timeline
+                        .file_dag(f_unknown)
+                        .unwrap()
+                        .get(s_unregistered.id)
+                        .unwrap(),
+                ),
+                agent
+            );
+            // Known non-"unknown" Sheet actor is NEVER overridden.
+            assert_eq!(timeline.sheet_effective_actor(stored_human), human);
+
+            let (sheets, dirops) = timeline.chapter_span_selection(0, &ch, false).unwrap();
+            assert_eq!(
+                sheets,
+                vec![s_unknown.id, s_unknown_by_id.id, s_unregistered.id]
+            );
+            assert_eq!(dirops, vec![d_unknown_link]);
+        };
+        check(&tl);
+
+        // Simulate store reopen by replaying records onto a fresh Timeline.
+        let mut reopened = Timeline::new();
+        assert_eq!(reopened.intern_actor("unknown"), unknown);
+        assert_eq!(reopened.intern_actor("human/vscode"), human);
+        assert_eq!(reopened.intern_actor("agent/claude"), agent);
+        assert_eq!(reopened.intern_actor("agent/codex"), other_agent);
+        for planned in [&p_unknown, &p_human, &p_unknown_by_id] {
+            for sheet in &planned.sheets {
+                reopened.apply_sheet(sheet.clone(), &blobs).unwrap();
+            }
+            for op in &planned.dirops {
+                reopened.apply_dir_op(op.clone()).unwrap();
+            }
+            for fp in &planned.plan.files {
+                reopened
+                    .apply_mask_transition(0, fp.file, &fp.on, &fp.off, planned.plan.id)
+                    .unwrap();
+            }
+            reopened
+                .apply_dir_mask_transition(0, &planned.plan.dir.on, &planned.plan.dir.off, planned.plan.id)
+                .unwrap();
+        }
+        reopened.apply_sheet(s_unregistered.clone(), &blobs).unwrap();
+        reopened
+            .apply_mask_transition(0, f_unknown, &[s_unregistered.id], &[], txn_unreg)
+            .unwrap();
+        reopened.apply_chapter(ch.clone()).unwrap();
+        for ann in anns {
+            reopened.apply_annotation(ann);
+        }
+        check(&reopened);
+    }
+
+    #[test]
+    fn chapter_span_selection_matches_span_bounds_and_actor_scope() {
+        let mut blobs = MemBlobs::default();
+        let mut tl = Timeline::new();
+        let a1 = tl.intern_actor("agent/one");
+        let a2 = tl.intern_actor("agent/two");
+
+        // s1 (a1) at or before chapter start -> excluded from (start, end].
+        let p1 = capture_committed(&mut tl, &mut blobs, 0, "f.txt", b"l1\n", a1);
+        let s1 = p1.sheets[0].id;
+        let start = tl.last_lsn();
+
+        let ch_a = Chapter {
+            id: 1,
+            view_id: 0,
+            label: "a".to_string(),
+            scope: ActorScope::Actor(a1),
+            lsn: start,
+            pinned: false,
+        };
+        tl.apply_chapter(ch_a.clone()).unwrap();
+
+        let p2 = capture_committed(&mut tl, &mut blobs, 0, "f.txt", b"l1\nl2\n", a2);
+        let s2 = p2.sheets[0].id;
+
+        // Non-overlapping chapter does not end ch_a's span.
+        tl.apply_chapter(Chapter {
+            id: 2,
+            view_id: 0,
+            label: "other".to_string(),
+            scope: ActorScope::Actor(a2),
+            lsn: s2,
+            pinned: false,
+        })
+        .unwrap();
+
+        let p3 = capture_committed(&mut tl, &mut blobs, 0, "f.txt", b"l1\nl2\nl3\n", a1);
+        let s3 = p3.sheets[0].id;
+        // Overlapping chapter at end = tl.last_lsn() includes s3 (closed upper bound)
+        // and excludes s4 committed after it.
+        tl.apply_chapter(Chapter {
+            id: 3,
+            view_id: 0,
+            label: "b".to_string(),
+            scope: ActorScope::All,
+            lsn: tl.last_lsn(),
+            pinned: false,
+        })
+        .unwrap();
+
+        let _p4 = capture_committed(&mut tl, &mut blobs, 0, "f.txt", b"l1\nl2\nl3\nl4\n", a1);
+
+        let (sheets_a1, dirops_a1) = tl.chapter_span_selection(0, &ch_a, false).unwrap();
+        assert_eq!(sheets_a1, vec![s3]);
+        assert!(dirops_a1.is_empty());
+
+        let (sheets_all, dirops_all) = tl.chapter_span_selection(0, &ch_a, true).unwrap();
+        assert_eq!(sheets_all, vec![s2, s3]);
+        assert!(dirops_all.is_empty());
+
+        // Add an attributed DirOp inside the span and verify it appears cleanly.
+        let mv_lsn = tl.last_lsn() + 1;
+        let ch_mv_start = tl.last_lsn();
+        let ch_mv = Chapter {
+            id: 4,
+            view_id: 0,
+            label: "mv".to_string(),
+            scope: ActorScope::Actor(a1),
+            lsn: ch_mv_start,
+            pinned: false,
+        };
+        tl.apply_chapter(ch_mv.clone()).unwrap();
+        let mv = tl
+            .plan_move(
+                0,
+                &RelPath::new("f.txt").unwrap(),
+                &RelPath::new("g.txt").unwrap(),
+                &PlanCtx::new(mv_lsn).with_actor(a1).with_blobs(&blobs),
+            )
+            .unwrap();
+        let mv_id = mv.dirops[0].id;
+        tl.commit_planned(mv, &blobs).unwrap();
+        tl.set_dir_op_actor(mv_id, a1);
+        let (mv_sheets, mv_dirops) = tl.chapter_span_selection(0, &ch_mv, false).unwrap();
+        assert!(mv_sheets.is_empty());
+        assert_eq!(mv_dirops, vec![mv_id]);
+
+        // View existence and chapter/view mismatch validation.
+        assert!(matches!(
+            tl.chapter_span_selection(99, &ch_a, false),
+            Err(TimelineError::UnknownView(99))
+        ));
+        let mut wrong_view_ch = ch_a.clone();
+        wrong_view_ch.view_id = 1;
+        assert!(matches!(
+            tl.chapter_span_selection(0, &wrong_view_ch, false),
+            Err(TimelineError::ChapterViewMismatch {
+                chapter: 1,
+                chapter_view: 1,
+                requested: 0,
+            })
+        ));
+        let _ = s1;
+    }
+
+    #[test]
+    fn check_mask_transition_hazards_detects_crdt_and_whole_hazards() {
+        let mut blobs = MemBlobs::default();
+        let mut tl = Timeline::new();
+        let a1 = tl.intern_actor("agent/one");
+        let a2 = tl.intern_actor("agent/two");
+
+        // 1. Multi-line CRDT file:
+        //    s1: "line1\nline2\nline3\n"
+        //    s2 (parent s1): inserts "prefix1\n" before line 1 (pure insert)
+        //    s3 (parent s1): line 3 "line3\n" -> "L3\n" (disjoint from s2)
+        //    s4 (parent s1): line 3 "line3\n" -> "ALT3\n" (concurrent with s3 on line 3)
+        //    s5 (parent {s1, s2}): inserts "X" inside s2's "prefix1" (OrphanedEdit if s2 turns OFF)
+        //    s6 (parent {s1, s3}): replaces s3's "L3" with "R3" (ResurrectionCollision if s3 turns OFF)
+        let p1 = capture_committed(
+            &mut tl,
+            &mut blobs,
+            0,
+            "doc.txt",
+            b"line1\nline2\nline3\n",
+            a1,
+        );
+        let s1 = p1.sheets[0].id;
+        let file = p1.sheets[0].file_id;
+        let view1_lsn = tl.last_lsn() + 1;
+        tl.apply_view_spawn(1, 0, view1_lsn).unwrap();
+
+        let p2 = capture_committed(
+            &mut tl,
+            &mut blobs,
+            0,
+            "doc.txt",
+            b"prefix one\nline1\nline2\nline3\n",
+            a1,
+        );
+        let s2 = p2.sheets[0].id;
+
+        // Disjoint edit s3 in view 1 (line 3), while s2 is at line 1 in view 0.
+        let p3 = capture_committed(&mut tl, &mut blobs, 1, "doc.txt", b"line1\nline2\nL3\n", a2);
+        let s3 = p3.sheets[0].id;
+
+        let before_disjoint: Mask = [s1, s2].into_iter().collect();
+        let after_disjoint: Mask = [s1, s2, s3].into_iter().collect();
+        assert!(
+            tl.check_mask_transition_hazards(file, &before_disjoint, &after_disjoint, &blobs)
+                .unwrap()
+                .is_empty(),
+            "disjoint CRDT edits on line 1 and line 3 must have zero hazards"
+        );
+
+        // Concurrent edit s4 on line 3 from s1 (view 2).
+        let view2_lsn = tl.last_lsn() + 1;
+        tl.apply_view_spawn(2, 1, view2_lsn).unwrap();
+        // Undo s3 in view 2 first so s4 only has s1 as parent.
+        let undo_s3 = tl
+            .plan_undo(
+                2,
+                &Target::Sheets(vec![s3]),
+                &PlanCtx::new(tl.last_lsn() + 1).with_blobs(&blobs),
+            )
+            .unwrap();
+        tl.commit_planned(undo_s3, &blobs).unwrap();
+        let p4 = capture_committed(&mut tl, &mut blobs, 2, "doc.txt", b"line1\nline2\nALT3\n", a2);
+        let s4 = p4.sheets[0].id;
+
+        let before_conc: Mask = [s1, s2, s3].into_iter().collect();
+        let after_conc: Mask = [s1, s2, s3, s4].into_iter().collect();
+        let conc_hazards = tl
+            .check_mask_transition_hazards(file, &before_conc, &after_conc, &blobs)
+            .unwrap();
+        assert_eq!(
+            conc_hazards,
+            vec![Hazard::ConcurrentOverlap {
+                file,
+                a: s3,
+                b: s4,
+                lines: LineRange { start: 4, end: 4 },
+            }]
+        );
+
+        // Non-overlapping edit s2 on line 1 turning OFF while concurrent s3+s4 on line 3
+        // shifts lines back and reports exact line 3 ConcurrentOverlap.
+        let after_off_l1_plus_conc: Mask = [s1, s3, s4].into_iter().collect();
+        let off_l1_hazards = tl
+            .check_mask_transition_hazards(file, &before_conc, &after_off_l1_plus_conc, &blobs)
+            .unwrap();
+        assert_eq!(
+            off_l1_hazards,
+            vec![Hazard::ConcurrentOverlap {
+                file,
+                a: s3,
+                b: s4,
+                lines: LineRange { start: 3, end: 3 },
+            }]
+        );
+
+        // OrphanedEdit: s5 inserts inside s2's "prefix one" on line 1; turning s2 OFF orphans s5.
+        let p5 = capture_committed(
+            &mut tl,
+            &mut blobs,
+            0,
+            "doc.txt",
+            b"prefix X one\nline1\nline2\nline3\n",
+            a1,
+        );
+        let s5 = p5.sheets[0].id;
+        let before_orphan: Mask = [s1, s2, s5].into_iter().collect();
+        let after_orphan: Mask = [s1, s5].into_iter().collect();
+        let orphan_hazards = tl
+            .check_mask_transition_hazards(file, &before_orphan, &after_orphan, &blobs)
+            .unwrap();
+        assert_eq!(
+            orphan_hazards,
+            vec![Hazard::OrphanedEdit {
+                file,
+                sheet: s5,
+                undone: s2,
+                kind: OrphanKind::Interior,
+                lines: LineRange { start: 1, end: 1 },
+            }]
+        );
+
+        // ResurrectionCollision: s6 replaces s3's "L3" with "R3" on line 3;
+        // turning s3 OFF resurrects "L3" / "line3" colliding with s6.
+        let p6 = capture_committed(&mut tl, &mut blobs, 1, "doc.txt", b"line1\nline2\nR3\n", a2);
+        let s6 = p6.sheets[0].id;
+        let before_res: Mask = [s1, s3, s6].into_iter().collect();
+        let after_res: Mask = [s1, s6].into_iter().collect();
+        let res_hazards = tl
+            .check_mask_transition_hazards(file, &before_res, &after_res, &blobs)
+            .unwrap();
+        assert!(
+            res_hazards.contains(&Hazard::ResurrectionCollision {
+                file,
+                undone: s3,
+                colliding: s6,
+                lines: LineRange { start: 3, end: 3 },
+            }),
+            "expected ResurrectionCollision on line 3, got {res_hazards:?}"
+        );
+
+        // 2. Concurrent Whole (Binary) sheets return ConcurrentOverlap, sequential does not.
+        let b1_p = capture_committed(&mut tl, &mut blobs, 0, "bin.dat", b"\x00\x01\x02", a1);
+        let b1 = b1_p.sheets[0].id;
+        let bin_file = b1_p.sheets[0].file_id;
+        let b_view_lsn = tl.last_lsn() + 1;
+        tl.apply_view_spawn(3, 0, b_view_lsn).unwrap();
+
+        let b2_p = capture_committed(&mut tl, &mut blobs, 0, "bin.dat", b"\x00\x03\x04", a1);
+        let b2 = b2_p.sheets[0].id;
+        let b3_p = capture_committed(&mut tl, &mut blobs, 3, "bin.dat", b"\x00\x05\x06", a2);
+        let b3 = b3_p.sheets[0].id;
+
+        assert!(
+            tl.check_mask_transition_hazards(
+                bin_file,
+                &[b1].into_iter().collect(),
+                &[b1, b2].into_iter().collect(),
+                &blobs,
+            )
+            .unwrap()
+            .is_empty()
+        );
+        let bin_hazards = tl
+            .check_mask_transition_hazards(
+                bin_file,
+                &[b1, b2].into_iter().collect(),
+                &[b1, b2, b3].into_iter().collect(),
+                &blobs,
+            )
+            .unwrap();
+        assert_eq!(
+            bin_hazards,
+            vec![Hazard::ConcurrentOverlap {
+                file: bin_file,
+                a: b2,
+                b: b3,
+                lines: LineRange { start: 1, end: 1 },
+            }]
+        );
+    }
+
+    #[test]
+    fn check_mask_transition_hazards_validates_inputs_and_handles_fast_path() {
+        let mut blobs = MemBlobs::default();
+        let mut tl = Timeline::new();
+        let a1 = tl.intern_actor("agent/one");
+        let p1 = capture_committed(&mut tl, &mut blobs, 0, "f.txt", b"hello\n", a1);
+        let s1 = p1.sheets[0].id;
+        let file = p1.sheets[0].file_id;
+        let mask_s1: Mask = [s1].into_iter().collect();
+
+        // Identical masks fast-path returns empty without hitting blobs (even EmptyBlobs on cold tree).
+        assert!(
+            tl.check_mask_transition_hazards(file, &mask_s1, &mask_s1, &EMPTY_BLOBS)
+                .unwrap()
+                .is_empty()
+        );
+
+        // UnknownFile.
+        assert!(matches!(
+            tl.check_mask_transition_hazards(999, &mask_s1, &mask_s1, &blobs),
+            Err(TimelineError::UnknownFile(999))
+        ));
+
+        // UnknownSheet in before or after (even when before == after).
+        let bad_mask: Mask = [s1, 9999].into_iter().collect();
+        assert!(matches!(
+            tl.check_mask_transition_hazards(file, &bad_mask, &mask_s1, &blobs),
+            Err(TimelineError::UnknownSheet(9999))
+        ));
+        assert!(matches!(
+            tl.check_mask_transition_hazards(file, &mask_s1, &bad_mask, &blobs),
+            Err(TimelineError::UnknownSheet(9999))
+        ));
+        assert!(matches!(
+            tl.check_mask_transition_hazards(file, &bad_mask, &bad_mask, &blobs),
+            Err(TimelineError::UnknownSheet(9999))
+        ));
     }
 }

@@ -242,8 +242,8 @@ struct Pending {
 
 #[derive(Clone)]
 struct PendingMove {
-    from: PathBuf,
-    to: PathBuf,
+    from: Option<PathBuf>,
+    to: Option<PathBuf>,
     deadline: Instant,
 }
 
@@ -617,18 +617,116 @@ impl WatcherBackend {
     }
 
     pub fn mutation_barrier(&mut self, sink: &mut dyn CaptureSink) -> io::Result<()> {
-        self.classifier.refresh_root_rules();
-        self.drain_events()?;
-        self.note_rule_changes();
+        self.fast_queue_barrier(sink)?;
+        self.classifier.refresh_dir_rules();
+        self.reconcile_walk(sink, true, false)?;
+        self.full_reconcile = false;
+        self.last_reconcile = Some(Instant::now());
+        Ok(())
+    }
+
+    /// Fast queue barrier (Phase B): drain queued OS watcher events, refresh
+    /// root rules / note rule changes, emit initial import if not yet
+    /// imported, and force-flush pending settles and rename pairings
+    /// immediately — **without** running a full `reconcile_walk`.
+    ///
+    /// How this differs from [`Self::mutation_barrier`]:
+    /// * `mutation_barrier` also calls `refresh_dir_rules` and runs a full
+    ///   `reconcile_walk` over the entire tree, catching missed changes and
+    ///   clearing `full_reconcile` / advancing `last_reconcile`.
+    /// * `fast_queue_barrier` skips `reconcile_walk` and preserves
+    ///   `full_reconcile` and `last_reconcile`, so any owed tree walk (e.g.
+    ///   from queue overflow or rule changes) stays scheduled for the next
+    ///   `reconcile`, `poll`, or `mutation_barrier`.
+    ///
+    /// Preserves the exact error-retention guarantees: if the sink fails,
+    /// `imported` is not marked true and uncommitted observations remain
+    /// retained in pending/move/litter state for verbatim retry.
+    pub fn fast_queue_barrier(&mut self, sink: &mut dyn CaptureSink) -> io::Result<()> {
+        self.drain_and_refresh_root_rules()?;
         if !self.imported {
             self.emit_import(sink)?;
             self.imported = true;
         }
         self.process_deadlines(sink, true, false)?;
-        self.classifier.refresh_dir_rules();
-        self.reconcile_walk(sink, true, false)?;
-        self.full_reconcile = false;
-        self.last_reconcile = Some(Instant::now());
+        Ok(())
+    }
+
+    /// Synchronize observed watcher state for a single repo-relative path
+    /// after the caller has handled and attributed that path synchronously
+    /// (Phase B).
+    ///
+    /// Drains already-queued OS watcher events, cancels any pending items,
+    /// litter grace timers, uncertain-path markers, and move endpoints
+    /// referencing `rel`, then probes live filesystem metadata
+    /// (`symlink_metadata`) and updates `files` / `dirs` so a subsequent
+    /// `fast_queue_barrier`, `mutation_barrier`, or `reconcile` emits zero
+    /// duplicate capture events for this path.
+    ///
+    /// Empty/root paths and hard-ignored paths (`.git/`, `.sheaf/`, etc.) are
+    /// safely ignored (`Ok(())`); paths outside or escaping the watch root
+    /// return `InvalidInput`.
+    pub fn sync_observed_path(&mut self, rel: &Path) -> io::Result<()> {
+        let Some(rel) = normalize_rel_path(&self.root, rel)? else {
+            return Ok(());
+        };
+        if classifier::hard_ignored_rel(&rel) {
+            return Ok(());
+        }
+
+        self.drain_and_refresh_root_rules()?;
+
+        let abs = join_rel(&self.root, &rel);
+        if rel.file_name().and_then(|n| n.to_str()) == Some(".gitignore") {
+            self.classifier.rule_file_touched(&abs);
+            self.note_rule_changes();
+        }
+
+        match fs::symlink_metadata(&abs) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.drop_tracked_subtree(&rel);
+                Ok(())
+            }
+            Err(e) => Err(e),
+            Ok(meta) => {
+                let is_dir = meta.is_dir() && !is_reparse_meta(&meta);
+                match self.classifier.classify(&abs, is_dir) {
+                    PathClass::Tracked => {
+                        if is_dir {
+                            self.classifier.note_dir(&abs);
+                            self.cancel_path_pending(&rel);
+                            self.files.remove(&rel);
+                            self.uncertain_paths.remove(&rel);
+                            self.dirs.insert(rel, meta_mode(&meta));
+                            Ok(())
+                        } else {
+                            match self.read_image_with_retry(&rel, false) {
+                                Ok((state, _bytes)) => {
+                                    self.drop_tracked_subtree(&rel);
+                                    self.files.insert(rel, state);
+                                    Ok(())
+                                }
+                                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                                    self.drop_tracked_subtree(&rel);
+                                    Ok(())
+                                }
+                                Err(e) => Err(e),
+                            }
+                        }
+                    }
+                    PathClass::Volatile | PathClass::Litter | PathClass::HardIgnored => {
+                        self.drop_tracked_subtree(&rel);
+                        Ok(())
+                    }
+                }
+            }
+        }
+    }
+
+    fn drain_and_refresh_root_rules(&mut self) -> io::Result<()> {
+        self.classifier.refresh_root_rules();
+        self.drain_events()?;
+        self.note_rule_changes();
         Ok(())
     }
 
@@ -886,8 +984,8 @@ impl WatcherBackend {
         self.litter.remove(from);
         self.cancel_remove(to);
         self.pending_moves.push_back(PendingMove {
-            from: from.to_path_buf(),
-            to: to.to_path_buf(),
+            from: Some(from.to_path_buf()),
+            to: Some(to.to_path_buf()),
             deadline: Instant::now() + self.settle(),
         });
         Ok(())
@@ -1043,7 +1141,44 @@ impl WatcherBackend {
             || self
                 .pending_moves
                 .iter()
-                .any(|m| m.from.as_path() == rel || m.to.as_path() == rel)
+                .any(|m| m.from.as_deref() == Some(rel) || m.to.as_deref() == Some(rel))
+    }
+
+    fn cancel_path_pending(&mut self, rel: &Path) {
+        self.pending.remove(rel);
+        self.litter.remove(rel);
+        self.uncertain_paths.remove(rel);
+        self.clear_move_endpoints(|p| p == rel);
+    }
+
+    fn drop_tracked_subtree(&mut self, rel: &Path) {
+        let under = |p: &Path| p == rel || p.starts_with(rel);
+        self.files.retain(|k, _| !under(k));
+        self.dirs.retain(|k, _| !under(k));
+        self.pending.retain(|k, _| !under(k));
+        self.litter.retain(|k, _| !under(k));
+        self.scan_queue.retain(|k| !under(k));
+        self.uncertain_paths.retain(|k| !under(k));
+        self.clear_move_endpoints(under);
+    }
+
+    fn clear_move_endpoints(&mut self, pred: impl Fn(&Path) -> bool) {
+        if self
+            .unpaired_old_rename
+            .as_ref()
+            .is_some_and(|(p, _)| pred(p.as_path()))
+        {
+            self.unpaired_old_rename = None;
+        }
+        self.pending_moves.retain_mut(|mv| {
+            if mv.from.as_deref().is_some_and(&pred) {
+                mv.from = None;
+            }
+            if mv.to.as_deref().is_some_and(&pred) {
+                mv.to = None;
+            }
+            mv.from.is_some() || mv.to.is_some()
+        });
     }
 
     fn rekey_prefix(&mut self, from: &Path, to: &Path) {
@@ -1106,11 +1241,15 @@ impl WatcherBackend {
             }
         }
         for mv in self.pending_moves.iter_mut() {
-            if mv.from.starts_with(from) {
-                mv.from = to.join(mv.from.strip_prefix(from).unwrap_or(Path::new("")));
+            if let Some(f) = &mut mv.from {
+                if f.starts_with(from) {
+                    *f = to.join(f.strip_prefix(from).unwrap_or(Path::new("")));
+                }
             }
-            if mv.to.starts_with(from) {
-                mv.to = to.join(mv.to.strip_prefix(from).unwrap_or(Path::new("")));
+            if let Some(t) = &mut mv.to {
+                if t.starts_with(from) {
+                    *t = to.join(t.strip_prefix(from).unwrap_or(Path::new("")));
+                }
             }
         }
     }
@@ -1168,7 +1307,8 @@ impl WatcherBackend {
             if !due.is_empty() {
                 progressed = true;
             }
-            for (rel, mut p) in due {
+            let mut due_iter = due.into_iter();
+            while let Some((rel, mut p)) = due_iter.next() {
                 match self.process_pending(sink, &rel, &mut p, defer_sharing) {
                     Ok(deferred) => {
                         if deferred {
@@ -1177,6 +1317,9 @@ impl WatcherBackend {
                     }
                     Err(e) => {
                         self.pending.entry(rel).or_default().push(p);
+                        for (rem_rel, rem_p) in due_iter {
+                            self.pending.entry(rem_rel).or_default().push(rem_p);
+                        }
                         return Err(e);
                     }
                 }
@@ -1395,55 +1538,74 @@ impl WatcherBackend {
     }
 
     fn resolve_move(&mut self, sink: &mut dyn CaptureSink, mv: &PendingMove) -> io::Result<()> {
-        let from = &mv.from;
-        let to = &mv.to;
-        let from_tracked_file = self.files.contains_key(from);
-        let from_is_dir = self.dirs.contains_key(from)
-            || self.files.keys().any(|k| k.starts_with(from))
-            || self.dirs.keys().any(|k| k.starts_with(from));
-        let from_tracked = from_tracked_file || from_is_dir;
+        match (mv.from.as_ref(), mv.to.as_ref()) {
+            (Some(from), Some(to)) => {
+                let from_tracked_file = self.files.contains_key(from);
+                let from_is_dir = self.dirs.contains_key(from)
+                    || self.files.keys().any(|k| k.starts_with(from))
+                    || self.dirs.keys().any(|k| k.starts_with(from));
+                let from_tracked = from_tracked_file || from_is_dir;
 
-        if !from_tracked {
-            // Pattern 2 / atomic temp save (`editor.tmp -> target.txt`): source
-            // never received an identity; observe destination without mentioning `from`.
-            self.cancel_pending(to);
-            self.litter.remove(to);
-            self.files.remove(to);
-            self.note_appearance(to)?;
-            return Ok(());
-        }
-
-        if !from_is_dir
-            && self
-                .classifier
-                .classify(&join_rel(&self.root, to), false)
-                == PathClass::Litter
-        {
-            if self.files.contains_key(from) {
-                self.schedule_deadline(from, PendingKind::Remove, Instant::now());
-            }
-            self.litter.entry(to.clone()).or_insert_with(Instant::now);
-            return Ok(());
-        }
-
-        sink.capture(CaptureEvent::Rename {
-            from: from.clone(),
-            to: to.clone(),
-            meta: CaptureMeta::unknown(),
-        })?;
-        if from_is_dir {
-            self.rekey_prefix(from, to);
-        } else {
-            self.files.remove(from);
-            self.files.remove(to);
-            let abs_to = join_rel(&self.root, to);
-            if let Ok(meta) = fs::symlink_metadata(&abs_to) {
-                if !meta.is_dir() || is_reparse_meta(&meta) {
-                    self.schedule_deadline(to, PendingKind::AwaitUpsert, Instant::now() + self.settle());
+                if !from_tracked {
+                    // Pattern 2 / atomic temp save (`editor.tmp -> target.txt`): source
+                    // never received an identity; observe destination without mentioning `from`.
+                    self.cancel_pending(to);
+                    self.litter.remove(to);
+                    self.files.remove(to);
+                    self.note_appearance(to)?;
+                    return Ok(());
                 }
+
+                if !from_is_dir
+                    && self
+                        .classifier
+                        .classify(&join_rel(&self.root, to), false)
+                        == PathClass::Litter
+                {
+                    if self.files.contains_key(from) {
+                        self.schedule_deadline(from, PendingKind::Remove, Instant::now());
+                    }
+                    self.litter.entry(to.clone()).or_insert_with(Instant::now);
+                    return Ok(());
+                }
+
+                sink.capture(CaptureEvent::Rename {
+                    from: from.clone(),
+                    to: to.clone(),
+                    meta: CaptureMeta::unknown(),
+                })?;
+                if from_is_dir {
+                    self.rekey_prefix(from, to);
+                } else {
+                    self.files.remove(from);
+                    self.files.remove(to);
+                    let abs_to = join_rel(&self.root, to);
+                    if let Ok(meta) = fs::symlink_metadata(&abs_to) {
+                        if !meta.is_dir() || is_reparse_meta(&meta) {
+                            self.schedule_deadline(
+                                to,
+                                PendingKind::AwaitUpsert,
+                                Instant::now() + self.settle(),
+                            );
+                        }
+                    }
+                }
+                Ok(())
             }
+            (Some(from), None) => {
+                self.litter.remove(from);
+                if self.files.contains_key(from) || self.dirs.contains_key(from) {
+                    self.schedule_deadline(from, PendingKind::Remove, Instant::now());
+                }
+                Ok(())
+            }
+            (None, Some(to)) => {
+                self.cancel_pending(to);
+                self.litter.remove(to);
+                self.note_appearance(to)
+            }
+            (None, None) => Ok(()),
         }
-        Ok(())
     }
 
     fn scan_dir(&mut self, rel: &Path) -> io::Result<()> {
@@ -1716,6 +1878,58 @@ impl WatcherBackend {
     }
 }
 
+fn normalize_rel_path(root: &Path, rel: &Path) -> io::Result<Option<PathBuf>> {
+    let candidate = if rel.is_absolute() {
+        rel.strip_prefix(root).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "path {} is outside watch root {}",
+                    rel.display(),
+                    root.display()
+                ),
+            )
+        })?
+    } else {
+        rel
+    };
+
+    let mut parts = Vec::new();
+    for comp in candidate.components() {
+        match comp {
+            Component::Normal(seg) => parts.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if parts.pop().is_none() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("path {} escapes watch root", rel.display()),
+                    ));
+                }
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "path {} is outside watch root {}",
+                        rel.display(),
+                        root.display()
+                    ),
+                ));
+            }
+        }
+    }
+
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    let mut norm = PathBuf::new();
+    for seg in parts {
+        norm.push(seg);
+    }
+    Ok(Some(norm))
+}
+
 fn ring_dir(root: &Path) -> PathBuf {
     root.join(".sheaf").join("volatile").join("ring")
 }
@@ -1734,9 +1948,7 @@ fn read_dir_sorted(abs: &Path) -> io::Result<Vec<(PathBuf, fs::Metadata)>> {
 
 impl CaptureBackend for WatcherBackend {
     fn reconcile(&mut self, sink: &mut dyn CaptureSink) -> io::Result<()> {
-        self.classifier.refresh_root_rules();
-        self.drain_events()?;
-        self.note_rule_changes();
+        self.drain_and_refresh_root_rules()?;
         if !self.imported {
             self.emit_import(sink)?;
             self.imported = true;
@@ -1754,9 +1966,7 @@ impl CaptureBackend for WatcherBackend {
     fn poll(&mut self, timeout: Duration, sink: &mut dyn CaptureSink) -> io::Result<()> {
         let start = Instant::now();
         loop {
-            self.classifier.refresh_root_rules();
-            self.drain_events()?;
-            self.note_rule_changes();
+            self.drain_and_refresh_root_rules()?;
             if !self.imported {
                 self.emit_import(sink)?;
                 self.imported = true;
@@ -1777,5 +1987,164 @@ impl CaptureBackend for WatcherBackend {
                 thread::sleep(sleep);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct TestSink {
+        events: Vec<CaptureEvent>,
+        fail_first: usize,
+        failed: usize,
+    }
+
+    impl CaptureSink for TestSink {
+        fn capture(&mut self, event: CaptureEvent) -> io::Result<()> {
+            if self.failed < self.fail_first {
+                self.failed += 1;
+                return Err(io::Error::other("injected sink error"));
+            }
+            self.events.push(event);
+            Ok(())
+        }
+    }
+
+    fn test_backend(dir: &Path, settle_ms: u64) -> WatcherBackend {
+        let root = dir.canonicalize().unwrap();
+        let options = CaptureOptions {
+            settle_ms,
+            litter_grace_ms: 500,
+            reconcile_interval_s: 3600,
+            ..Default::default()
+        };
+        let classifier = Classifier::without_global(&root, &options);
+        WatcherBackend::new_with_classifier(root, options, classifier).unwrap()
+    }
+
+    #[test]
+    fn fast_queue_barrier_flushes_pending_without_walk_and_retains_on_error() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join(".gitignore"), b"untouched.log\n").unwrap();
+        fs::write(dir.path().join("untouched.log"), b"LOG").unwrap();
+
+        let mut w = test_backend(dir.path(), 60_000);
+        let mut sink = TestSink::default();
+        w.reconcile(&mut sink).unwrap();
+        sink.events.clear();
+
+        // Schedule pending writes far in the future and flip .gitignore so
+        // full_reconcile becomes true.
+        fs::write(dir.path().join(".gitignore"), b"").unwrap();
+        fs::write(dir.path().join("a.md"), b"A").unwrap();
+        fs::write(dir.path().join("b.md"), b"B").unwrap();
+        w.schedule(Path::new("a.md"), PendingKind::AwaitUpsert);
+        w.schedule(Path::new("b.md"), PendingKind::AwaitUpsert);
+        w.full_reconcile = true;
+
+        let mut bad = TestSink {
+            fail_first: 1,
+            ..Default::default()
+        };
+        assert!(w.fast_queue_barrier(&mut bad).is_err());
+        assert!(w.pending.contains_key(Path::new("a.md")));
+        assert!(w.pending.contains_key(Path::new("b.md")));
+        assert!(w.full_reconcile);
+
+        let started = Instant::now();
+        w.fast_queue_barrier(&mut sink).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(
+            sink.events
+                .iter()
+                .any(|e| matches!(e, CaptureEvent::Upsert { path, bytes, .. } if path == Path::new("a.md") && bytes == b"A"))
+        );
+        assert!(
+            sink.events
+                .iter()
+                .any(|e| matches!(e, CaptureEvent::Upsert { path, bytes, .. } if path == Path::new("b.md") && bytes == b"B"))
+        );
+        assert!(
+            !sink
+                .events
+                .iter()
+                .any(|e| matches!(e, CaptureEvent::Upsert { path, .. } if path == Path::new("untouched.log"))),
+            "fast_queue_barrier must skip reconcile_walk"
+        );
+        assert!(w.full_reconcile);
+
+        sink.events.clear();
+        w.mutation_barrier(&mut sink).unwrap();
+        assert!(!w.full_reconcile);
+        assert!(
+            sink.events
+                .iter()
+                .any(|e| matches!(e, CaptureEvent::Upsert { path, bytes, .. } if path == Path::new("untouched.log") && bytes == b"LOG"))
+        );
+    }
+
+    #[test]
+    fn sync_observed_path_updates_internal_state_and_clears_pending_moves() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join(".gitignore"), b"*.log\n").unwrap();
+        let mut w = test_backend(dir.path(), 60_000);
+        let mut sink = TestSink::default();
+        w.reconcile(&mut sink).unwrap();
+        sink.events.clear();
+
+        // Create and sync nested file using forward slash.
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        w.sync_observed_path(Path::new("sub")).unwrap();
+        assert!(w.dirs.contains_key(Path::new("sub")));
+
+        fs::write(dir.path().join("sub").join("note.txt"), b"v1").unwrap();
+        let rel_note = Path::new("sub").join("note.txt");
+        w.schedule(&rel_note, PendingKind::AwaitUpsert);
+        w.uncertain_paths.insert(rel_note.clone());
+        w.sync_observed_path(Path::new("sub/note.txt")).unwrap();
+        assert_eq!(
+            w.files.get(&rel_note).unwrap().hash,
+            sheaf_core::blob::hash_bytes(b"v1")
+        );
+        assert!(!w.pending.contains_key(&rel_note));
+        assert!(!w.uncertain_paths.contains(&rel_note));
+
+        // Modify and sync.
+        fs::write(dir.path().join("sub").join("note.txt"), b"v2").unwrap();
+        w.sync_observed_path(Path::new("./sub/note.txt")).unwrap();
+        assert_eq!(
+            w.files.get(&rel_note).unwrap().hash,
+            sheaf_core::blob::hash_bytes(b"v2")
+        );
+
+        // Unpaired old rename and pending move endpoint cleared when synced.
+        w.unpaired_old_rename = Some((rel_note.clone(), Instant::now() + Duration::from_secs(60)));
+        w.pending_moves.push_back(PendingMove {
+            from: Some(rel_note.clone()),
+            to: Some(PathBuf::from("other.txt")),
+            deadline: Instant::now() + Duration::from_secs(60),
+        });
+        fs::remove_file(dir.path().join("sub").join("note.txt")).unwrap();
+        w.sync_observed_path(&rel_note).unwrap();
+        assert!(!w.files.contains_key(&rel_note));
+        assert!(w.unpaired_old_rename.is_none());
+        assert_eq!(w.pending_moves.len(), 1);
+        assert!(w.pending_moves[0].from.is_none());
+        w.pending_moves.clear();
+
+        // Ignored / root / outside root handling.
+        w.sync_observed_path(Path::new("")).unwrap();
+        w.sync_observed_path(Path::new(".")).unwrap();
+        w.sync_observed_path(Path::new(".git/HEAD")).unwrap();
+        assert_eq!(
+            w.sync_observed_path(Path::new("../escape")).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        w.fast_queue_barrier(&mut sink).unwrap();
+        w.mutation_barrier(&mut sink).unwrap();
+        assert!(sink.events.is_empty());
     }
 }

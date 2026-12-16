@@ -52,7 +52,7 @@ use sheaf_capture::fuse::FuseVfsBackend;
 use sheaf_capture::winfsp::{WinFspMountConfig, WinFspMountHandle, WinFspVfsBackend};
 #[cfg(not(any(target_os = "linux", windows)))]
 use sheaf_capture::{
-    CaptureBackend, CaptureOptions,
+    CaptureBackend, CaptureEvent, CaptureOptions, CaptureSink,
     classifier::Classifier,
     initial::InitialWalk,
     opgroup::OpGroupTracker,
@@ -67,19 +67,24 @@ use sheaf_core::dirop::{EntryKind, RelPath};
 use sheaf_core::ids::FileId;
 #[cfg(any(target_os = "linux", windows))]
 use sheaf_core::mask::Mask;
-#[cfg(any(target_os = "linux", windows))]
-use sheaf_core::sheet::ContentKind;
+use sheaf_core::sheet::{ContentKind, SheetFlags};
+#[cfg(not(any(target_os = "linux", windows)))]
+use sheaf_core::sheet::SheetFlags;
+use sheaf_protocol::StreamEvent;
 use sheaf_store::fs::RealFs;
+use sheaf_store::record::{AnnotationTarget, Record};
 use sheaf_store::store::{ImportEntry, Store};
 use sheaf_store::wal::FIRST_LSN;
 
 #[cfg(any(target_os = "linux", windows))]
 use crate::capture::{
-    CaptureBridge, CaptureDelivery, CapturePending, FuseSinkBridge, OpGroupDrive, PathReuseTable,
-    ReuseDrive, RuntimeStats, now_ms, process_event,
+    AttributionLeaseState, CaptureBridge, CaptureDelivery, CapturePending, FuseSinkBridge,
+    OpGroupDrive, PathReuseTable, ReuseDrive, RuntimeStats, now_ms, process_event,
 };
 #[cfg(not(any(target_os = "linux", windows)))]
-use crate::capture::{CaptureBridge, CapturePending, PathReuseTable, RuntimeStats, now_ms};
+use crate::capture::{
+    AttributionLeaseState, CaptureBridge, CapturePending, PathReuseTable, RuntimeStats, now_ms,
+};
 use crate::error::DaemonError;
 use crate::lock::WriterLock;
 use crate::server::ControlServer;
@@ -117,7 +122,7 @@ const MEM_TRIM_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_RESIDENT_TREES: usize = 64;
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn trim_allocator() {
+pub(crate) fn trim_allocator() {
     // SAFETY: `malloc_trim(0)` is a thread-safe glibc hint that returns free
     // top-of-heap / arena pages to the OS via `madvise(MADV_DONTNEED)`.
     unsafe {
@@ -126,7 +131,7 @@ fn trim_allocator() {
 }
 
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-fn trim_allocator() {}
+pub(crate) fn trim_allocator() {}
 
 /// [`Fs`] wrapper that routes `.sheaf/` store I/O (WAL, blobs, highwater,
 /// derived caches, generation switches) through the retained pre-mount backing
@@ -359,6 +364,16 @@ pub struct Runtime {
     pub(crate) dirty_buffers: crate::editor::DirtyBufferRegistry,
     /// In-memory hybrid TTL and connection-bound leases for active overlay Views.
     pub(crate) view_leases: crate::view_mgr::ViewLeaseRegistry,
+    /// In-memory single-active Tier 2 fallback watcher attribution lease (P6).
+    pub attribution_lease: AttributionLeaseState,
+    /// External stream subscriber presence flag (used while `server` is detached or under `hub.rs`).
+    pub(crate) external_stream_active: bool,
+    pending_stream_events: Vec<StreamEvent>,
+    cached_last_lsn: u64,
+    cached_open_conflicts: usize,
+    cached_active_views: Vec<String>,
+    opgroup_window_ms: u64,
+    opgroups_active_deadline_ms: Option<u64>,
     last_git_poll: Instant,
     last_mem_trim: Instant,
     server: Option<ControlServer>,
@@ -367,6 +382,21 @@ pub struct Runtime {
     #[cfg(target_os = "linux")]
     marker: PathBuf,
     started: Instant,
+}
+
+#[derive(Default)]
+struct ProbeCaptureSink {
+    triggered: bool,
+}
+
+impl CaptureSink for ProbeCaptureSink {
+    fn capture(&mut self, _event: CaptureEvent) -> io::Result<()> {
+        self.triggered = true;
+        Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "store reload required for capture",
+        ))
+    }
 }
 
 enum Backend {
@@ -503,6 +533,20 @@ impl BackingFd {
 impl Runtime {
     /// Full startup: format gate, lock, store, socket, backend.
     pub fn startup(root: PathBuf, choice: BackendChoice) -> Result<Self, DaemonError> {
+        Self::startup_inner(root, choice, true)
+    }
+
+    /// Headless startup (without binding `.sheaf/run/control-v2.sock`) for
+    /// multiplexed embeddings such as the user hub.
+    pub fn startup_headless(root: PathBuf, choice: BackendChoice) -> Result<Self, DaemonError> {
+        Self::startup_inner(root, choice, false)
+    }
+
+    fn startup_inner(
+        root: PathBuf,
+        choice: BackendChoice,
+        bind_server: bool,
+    ) -> Result<Self, DaemonError> {
         #[cfg(not(target_os = "linux"))]
         if choice == BackendChoice::Fuse {
             return Err(DaemonError::Backend(
@@ -578,7 +622,8 @@ impl Runtime {
             .identity
             .reuse_window_ms;
         let classifier = Classifier::new(&root, &options);
-        let opgroups = OpGroupTracker::new(options.opgroup_min_files, options.opgroup_window_ms);
+        let opgroup_window_ms = options.opgroup_window_ms;
+        let opgroups = OpGroupTracker::new(options.opgroup_min_files, opgroup_window_ms);
         // WATCH BEFORE fresh import scan: watches are installed first; the
         // import scan and reconcile run under them so queued changes are
         // never lost. FUSE startup uses this temporary watcher for the
@@ -596,7 +641,12 @@ impl Runtime {
         let trigram_index = crate::grep::TrigramIndex::load(&idx_path, store.generation().id)
             .unwrap_or_else(|| crate::grep::TrigramIndex::new(store.generation().id));
         let git = crate::git_interop::GitObserver::open(&root);
-        let server = ControlServer::bind(&root)?;
+        let server = if bind_server {
+            Some(ControlServer::bind(&root)?)
+        } else {
+            None
+        };
+        let attribution_lease = AttributionLeaseState::new(root.display().to_string());
         let mut runtime = Runtime {
             root,
             store_fs,
@@ -611,9 +661,17 @@ impl Runtime {
             git,
             dirty_buffers: crate::editor::DirtyBufferRegistry::default(),
             view_leases,
+            attribution_lease,
+            external_stream_active: false,
+            pending_stream_events: Vec::new(),
+            cached_last_lsn: 0,
+            cached_open_conflicts: 0,
+            cached_active_views: Vec::new(),
+            opgroup_window_ms,
+            opgroups_active_deadline_ms: None,
             last_git_poll: Instant::now(),
             last_mem_trim: Instant::now(),
-            server: Some(server),
+            server,
             lock: Some(lock),
             shutdown: Arc::new(AtomicBool::new(false)),
             #[cfg(target_os = "linux")]
@@ -633,6 +691,7 @@ impl Runtime {
         }
         #[cfg(not(target_os = "linux"))]
         let _ = choice;
+        runtime.refresh_cached_store_summary();
         Ok(runtime)
     }
 
@@ -647,24 +706,418 @@ impl Runtime {
         self.shutdown.store(true, Ordering::SeqCst);
     }
 
+    /// Returns `true` if a graceful shutdown or SIGINT/SIGTERM was requested.
+    pub fn is_shutdown_requested(&self) -> bool {
+        self.shutdown.load(Ordering::SeqCst) || signal_shutdown()
+    }
+
+    /// Returns `true` when at least one `subscribe` stream (local or external hub)
+    /// is active; false avoids allocating `StreamEvent` payloads altogether.
+    pub fn has_stream_subscribers(&self) -> bool {
+        self.external_stream_active
+            || self.server.as_ref().is_some_and(|s| s.subscriber_count() > 0)
+    }
+
+    /// Marks whether an external `ControlServer` (e.g. `hub.rs`) has active subscribers.
+    pub fn set_external_stream_active(&mut self, active: bool) {
+        self.external_stream_active = active;
+    }
+
+    /// Drains [`StreamEvent`]s buffered while `self.server` was detached or `None`.
+    pub fn drain_stream_events(&mut self) -> Vec<StreamEvent> {
+        std::mem::take(&mut self.pending_stream_events)
+    }
+
+    /// Returns the raw inotify descriptor when running in Linux watcher mode.
+    #[cfg(target_os = "linux")]
+    pub fn inotify_raw_fd(&self) -> Option<std::os::fd::RawFd> {
+        match &self.backend {
+            Backend::Watcher(w) => Some(w.inotify_raw_fd()),
+            Backend::Fuse(_) => None,
+        }
+    }
+
+    /// Current durable LSN on the timeline.
+    pub fn last_lsn(&self) -> u64 {
+        self.cached_last_lsn()
+    }
+
+    /// Returns `true` when the in-memory [`Store`] is currently loaded (`LoadedStore`),
+    /// or `false` when unloaded for idle (`ArmedWatch`).
+    pub fn is_store_loaded(&self) -> bool {
+        self.store.is_some()
+    }
+
+    /// Cached (or live when loaded) durable `last_lsn` of the store.
+    pub fn cached_last_lsn(&self) -> u64 {
+        self.store
+            .as_ref()
+            .map_or(self.cached_last_lsn, |s| s.timeline().last_lsn())
+    }
+
+    /// Cached (or live when loaded) count of open conflicts on View 0.
+    pub fn cached_open_conflicts(&self) -> usize {
+        match &self.store {
+            Some(store) => store
+                .timeline()
+                .open_conflicts(0)
+                .map(|v| v.len())
+                .unwrap_or(self.cached_open_conflicts),
+            None => self.cached_open_conflicts,
+        }
+    }
+
+    /// Returns `true` if any active View currently holds a non-expired lease.
+    pub fn has_active_view_leases(&self) -> bool {
+        let now = Instant::now();
+        match &self.store {
+            Some(store) => crate::view_mgr::active_views(store.records())
+                .keys()
+                .any(|name| {
+                    self.view_leases
+                        .inspect(name, now)
+                        .is_some_and(|lease| !lease.expired)
+                }),
+            None => self.cached_active_views.iter().any(|name| {
+                self.view_leases
+                    .inspect(name, now)
+                    .is_some_and(|lease| !lease.expired)
+            }),
+        }
+    }
+
+    /// Returns `true` if a non-expired Tier 2 attribution lease is currently active.
+    pub fn has_active_attribution_lease(&self) -> bool {
+        let now = Instant::now();
+        self.attribution_lease
+            .active_lease()
+            .is_some_and(|lease| now < lease.expires_at)
+    }
+
+    /// Returns `true` if retained captures, open OpGroup windows, dirty editor buffers,
+    /// or unsettled watcher items are currently pending.
+    pub fn has_pending_work(&self) -> bool {
+        !self.pending.is_empty()
+            || self.opgroups_active_deadline_ms.is_some()
+            || !self.dirty_buffers.is_empty()
+            || self.watcher_pending_count() > 0
+    }
+
+    /// Refreshes cached summary fields (`cached_last_lsn`, `cached_open_conflicts`,
+    /// `cached_active_views`) from the currently loaded store.
+    pub(crate) fn refresh_cached_store_summary(&mut self) {
+        if let Some(ref store) = self.store {
+            self.cached_last_lsn = store.timeline().last_lsn();
+            self.cached_open_conflicts = store
+                .timeline()
+                .open_conflicts(0)
+                .map(|v| v.len())
+                .unwrap_or(self.cached_open_conflicts);
+            self.cached_active_views = crate::view_mgr::active_views(store.records())
+                .into_keys()
+                .collect();
+        }
+    }
+
+    fn note_opgroup_activity(&mut self) {
+        self.opgroups_active_deadline_ms =
+            Some(now_ms().saturating_add(self.opgroup_window_ms));
+    }
+
+    /// Ensures the in-memory [`Store`] is loaded (`ArmedWatch` -> `LoadedStore`),
+    /// keeping the existing watcher backend, single-writer lock, and attribution lease intact.
+    pub fn ensure_store_loaded(&mut self) -> Result<(), DaemonError> {
+        if self.store.is_some() {
+            return Ok(());
+        }
+        let store = Store::open(self.store_fs.clone(), self.root.clone())
+            .map_err(|err| DaemonError::Store(err.to_string()))?;
+        let gen_id = store.generation().id;
+        let active_views = crate::view_mgr::active_views(store.records());
+        self.view_leases
+            .seed_from_annotations(store.timeline(), &active_views, Instant::now());
+        self.store = Some(store);
+        self.trigram_index = crate::grep::TrigramIndex::new(gen_id);
+        self.refresh_cached_store_summary();
+        Ok(())
+    }
+
+    /// Unloads the heavy in-memory [`Store`] and derived trigram index during idle
+    /// Watcher periods (`LoadedStore` -> `ArmedWatch`), keeping the watcher armed.
+    ///
+    /// Flushes idle OpGroup windows first and refuses (`false`) if unloaded, not in
+    /// Watcher mode, or any pending work or active leases exist.
+    pub fn unload_store_for_idle(&mut self) -> bool {
+        if !self.is_store_loaded() || !matches!(self.backend, Backend::Watcher(_)) {
+            return false;
+        }
+        self.flush_opgroups(false);
+        if self.has_pending_work()
+            || self.has_active_view_leases()
+            || self.has_active_attribution_lease()
+        {
+            return false;
+        }
+        self.refresh_cached_store_summary();
+        self.store = None;
+        self.trigram_index = crate::grep::TrigramIndex::new(0);
+        self.stats.secret_warnings.clear();
+        trim_allocator();
+        true
+    }
+
+    pub(crate) fn stream_records_cursor(&self) -> Option<usize> {
+        (self.has_stream_subscribers() && self.store.is_some())
+            .then(|| self.store().records().len())
+    }
+
+    pub(crate) fn emit_stream_event<F>(&mut self, event: &str, lsn: Option<u64>, build_data: F)
+    where
+        F: FnOnce() -> serde_json::Value,
+    {
+        if !self.has_stream_subscribers() {
+            return;
+        }
+        let ev = StreamEvent {
+            version: sheaf_protocol::PROTOCOL_VERSION,
+            event: event.to_owned(),
+            root: Some(self.root.display().to_string()),
+            lsn,
+            dropped: None,
+            data: build_data(),
+        };
+        if let Some(ref mut server) = self.server {
+            server.emit_stream_event(&ev);
+        } else {
+            self.pending_stream_events.push(ev);
+        }
+    }
+
+    pub(crate) fn emit_wal_events_since_opt(&mut self, records_before: Option<usize>) {
+        let Some(start) = records_before else {
+            return;
+        };
+        if !self.has_stream_subscribers() || self.store.is_none() {
+            return;
+        }
+        let events = {
+            let store = self.store();
+            let records = store.records();
+            if start >= records.len() {
+                return;
+            }
+            let tl = store.timeline();
+            let paths = tl.path_state(0).ok();
+            let actors = tl.actors();
+            let root_str = self.root.display().to_string();
+            let mut out = Vec::new();
+            for entry in &records[start..] {
+                match &entry.record {
+                    Record::Sheet(sheet) => {
+                        let path = paths
+                            .as_ref()
+                            .and_then(|ps| ps.path_of(sheet.file_id))
+                            .map(|p| p.as_str().to_owned());
+                        let actor = actors
+                            .name(tl.sheet_effective_actor(sheet))
+                            .map(str::to_owned);
+                        let conflict = sheet.flags.contains(SheetFlags::CONFLICT);
+                        out.push(StreamEvent {
+                            version: sheaf_protocol::PROTOCOL_VERSION,
+                            event: "sheet".to_owned(),
+                            root: Some(root_str.clone()),
+                            lsn: Some(entry.lsn),
+                            dropped: None,
+                            data: serde_json::json!({
+                                "sheet_id": sheet.id,
+                                "file_id": sheet.file_id,
+                                "path": path,
+                                "actor": actor,
+                                "conflict": conflict,
+                            }),
+                        });
+                        if conflict {
+                            out.push(StreamEvent {
+                                version: sheaf_protocol::PROTOCOL_VERSION,
+                                event: "conflict".to_owned(),
+                                root: Some(root_str.clone()),
+                                lsn: Some(entry.lsn),
+                                dropped: None,
+                                data: serde_json::json!({
+                                    "sheet_id": sheet.id,
+                                    "file_id": sheet.file_id,
+                                    "path": path,
+                                    "actor": actor,
+                                }),
+                            });
+                        }
+                    }
+                    Record::Chapter(ch) => {
+                        out.push(StreamEvent {
+                            version: sheaf_protocol::PROTOCOL_VERSION,
+                            event: "chapter_open".to_owned(),
+                            root: Some(root_str.clone()),
+                            lsn: Some(entry.lsn),
+                            dropped: None,
+                            data: serde_json::json!({
+                                "chapter_id": ch.id,
+                                "label": ch.label,
+                                "view_id": ch.view_id,
+                                "pinned": ch.pinned,
+                            }),
+                        });
+                    }
+                    Record::CommitFrame {
+                        sha,
+                        start_lsn,
+                        end_lsn,
+                        branch,
+                        message,
+                        amended,
+                    } => {
+                        out.push(StreamEvent {
+                            version: sheaf_protocol::PROTOCOL_VERSION,
+                            event: "commit_frame".to_owned(),
+                            root: Some(root_str.clone()),
+                            lsn: Some(entry.lsn),
+                            dropped: None,
+                            data: serde_json::json!({
+                                "sha": sha,
+                                "start_lsn": start_lsn,
+                                "end_lsn": end_lsn,
+                                "branch": branch,
+                                "message": message,
+                                "amended": amended,
+                            }),
+                        });
+                    }
+                    Record::Annotation(ann) => {
+                        if let AnnotationTarget::Chapter(cid) = &ann.target {
+                            if ann.metadata.get("collapsed").map(String::as_str) == Some("true") {
+                                out.push(StreamEvent {
+                                    version: sheaf_protocol::PROTOCOL_VERSION,
+                                    event: "chapter_close".to_owned(),
+                                    root: Some(root_str.clone()),
+                                    lsn: Some(entry.lsn),
+                                    dropped: None,
+                                    data: serde_json::json!({
+                                        "chapter_id": cid,
+                                        "commit_sha": ann.metadata.get("commit_sha"),
+                                        "commit_mode": ann.metadata.get("commit_mode"),
+                                    }),
+                                });
+                            }
+                        }
+                    }
+                    Record::ViewDrop { view, .. } => {
+                        out.push(StreamEvent {
+                            version: sheaf_protocol::PROTOCOL_VERSION,
+                            event: "view_drop".to_owned(),
+                            root: Some(root_str.clone()),
+                            lsn: Some(entry.lsn),
+                            dropped: None,
+                            data: serde_json::json!({
+                                "view_id": view,
+                            }),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            out
+        };
+        for ev in events {
+            if let Some(ref mut server) = self.server {
+                server.emit_stream_event(&ev);
+            } else {
+                self.pending_stream_events.push(ev);
+            }
+        }
+    }
+
+    /// Cleans up connection-bound View leases and attribution leases for closed
+    /// control connections.
+    pub fn drain_closed_connections(&mut self, closed_ids: &[u64]) {
+        if closed_ids.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        for &cid in closed_ids {
+            self.view_leases.on_connection_closed(cid, now);
+            if self.attribution_lease.on_connection_closed(cid) {
+                self.emit_stream_event("attribution_lease", None, || {
+                    serde_json::json!({
+                        "action": "connection_closed",
+                        "conn_id": cid,
+                        "active": false,
+                        "trusted": false,
+                    })
+                });
+            }
+        }
+    }
+
+    pub(crate) fn poll_git_state(&mut self) {
+        if self.store.is_none() {
+            return;
+        }
+        let records_before = self.stream_records_cursor();
+        self.git
+            .poll(self.store.as_mut().expect("store available"), 75);
+        if self.git.state_name() != "idle" {
+            self.attribution_lease.note_downgrade(None, "git_active");
+        }
+        self.refresh_cached_store_summary();
+        self.emit_wal_events_since_opt(records_before);
+    }
+
+    fn with_watcher_bridge<F>(&mut self, op: F) -> io::Result<()>
+    where
+        F: FnOnce(&mut WatcherBackend, &mut CaptureBridge<'_>) -> io::Result<()>,
+    {
+        let git_idle = self.git.state_name() == "idle";
+        if !git_idle {
+            self.attribution_lease.note_downgrade(None, "git_active");
+        }
+        let has_lease_session = git_idle
+            && self
+                .attribution_lease
+                .active_lease()
+                .is_some_and(|l| l.session.is_some());
+        let commits_before = self.stats.commits;
+        let Backend::Watcher(backend) = &mut self.backend else {
+            return Err(io::Error::other("watcher backend unavailable"));
+        };
+        let mut bridge = CaptureBridge::new_tracked(
+            self.store.as_mut().expect("store available"),
+            &mut self.stats,
+            &mut self.pending,
+            &mut self.opgroups,
+            Some(&mut self.reuse),
+            self.reuse_window_ms,
+        );
+        if git_idle {
+            bridge =
+                bridge.with_attribution_lease(&mut self.attribution_lease, &self.dirty_buffers);
+        }
+        let res = op(backend, &mut bridge);
+        if self.stats.commits > commits_before {
+            if has_lease_session {
+                self.note_opgroup_activity();
+            }
+            self.refresh_cached_store_summary();
+        }
+        res
+    }
+
     /// Post-import reconciliation: buffered events are reconciled through
     /// the normal source sink (§4.1 startup reconciliation). Unchanged data
     /// is a no-op (no empty WAL txns); changed observations commit.
     fn initial_import(&mut self) -> Result<(), DaemonError> {
-        let Backend::Watcher(backend) = &mut self.backend else {
+        if !matches!(self.backend, Backend::Watcher(_)) {
             return Ok(());
-        };
-        let mut bridge =
-            CaptureBridge::new_tracked(
-                self.store.as_mut().expect("store available"),
-                &mut self.stats,
-                &mut self.pending,
-                &mut self.opgroups,
-                Some(&mut self.reuse),
-                self.reuse_window_ms,
-            );
-        backend
-            .reconcile(&mut bridge)
+        }
+        self.with_watcher_bridge(|backend, bridge| backend.reconcile(bridge))
             .map_err(|err| DaemonError::Backend(format!("initial reconciliation failed: {err}")))?;
         tracing::info!(
             events = self.stats.events_processed,
@@ -674,6 +1127,116 @@ impl Runtime {
         Ok(())
     }
 
+    /// Runs one non-control capture, git, OpGroup, and maintenance tick.
+    pub fn poll_capture_and_maintenance(&mut self, watcher_timeout: Duration) -> io::Result<()> {
+        let mut effective_watcher_timeout = watcher_timeout;
+        if self.store.is_none() {
+            if !matches!(self.backend, Backend::Watcher(_)) {
+                return Ok(());
+            }
+            let needs_load = if self.watcher_pending_count() > 0 {
+                true
+            } else {
+                effective_watcher_timeout = Duration::ZERO;
+                let mut probe = ProbeCaptureSink::default();
+                let res = match &mut self.backend {
+                    Backend::Watcher(backend) => backend.poll(watcher_timeout, &mut probe),
+                    _ => Ok(()),
+                };
+                match res {
+                    Ok(()) => probe.triggered || self.watcher_pending_count() > 0,
+                    Err(_) if probe.triggered => true,
+                    Err(err) => return Err(err),
+                }
+            };
+            if !needs_load {
+                return Ok(());
+            }
+            self.ensure_store_loaded()
+                .map_err(|err| io::Error::other(err.to_string()))?;
+        }
+        if self.last_git_poll.elapsed() >= Duration::from_millis(50) {
+            self.last_git_poll = Instant::now();
+            self.poll_git_state();
+        }
+        let records_before = self.stream_records_cursor();
+        #[cfg(target_os = "linux")]
+        {
+            if matches!(self.backend, Backend::Watcher(_)) {
+                self.with_watcher_bridge(|backend, bridge| {
+                    backend.poll(effective_watcher_timeout, bridge)
+                })?;
+            } else {
+                self.drain_fuse_sink();
+            }
+        }
+        #[cfg(windows)]
+        {
+            if matches!(self.backend, Backend::Watcher(_)) {
+                self.with_watcher_bridge(|backend, bridge| {
+                    backend.poll(effective_watcher_timeout, bridge)
+                })?;
+            } else if matches!(self.backend, Backend::WinFsp(_)) {
+                self.drain_winfsp_sink();
+                self.poll_winfsp_backing_watcher(Duration::from_millis(5))?;
+            }
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
+            self.with_watcher_bridge(|backend, bridge| {
+                backend.poll(effective_watcher_timeout, bridge)
+            })?;
+        }
+        self.flush_opgroups(false);
+        self.emit_wal_events_since_opt(records_before);
+
+        if self.last_mem_trim.elapsed() >= MEM_TRIM_INTERVAL {
+            self.last_mem_trim = Instant::now();
+            let (auto_reap, stale_after_s) = {
+                let vcfg = &self.store.as_ref().expect("store available").config().views;
+                (vcfg.auto_reap, vcfg.stale_after_s)
+            };
+            if auto_reap && !self.stats.commit_uncertain {
+                let reap_cursor = self.stream_records_cursor();
+                let active_before = crate::view_mgr::active_views(
+                    self.store.as_ref().expect("store available").records(),
+                );
+                let store = self.store.as_mut().expect("store available");
+                let _ = crate::view_mgr::cleanup_orphan_views(
+                    store,
+                    &self.dirty_buffers,
+                    &self.view_leases,
+                    Instant::now(),
+                    "sheaf/auto-reap",
+                    false,
+                    Some(stale_after_s),
+                    None,
+                    false,
+                );
+                let active_after = crate::view_mgr::active_views(
+                    self.store.as_ref().expect("store available").records(),
+                );
+                for (vname, vmeta) in active_before {
+                    if !active_after.contains_key(&vname) {
+                        self.view_leases.remove(&vname);
+                        self.trigram_index.drop_view(vmeta.id);
+                    }
+                }
+                self.refresh_cached_store_summary();
+                self.emit_wal_events_since_opt(reap_cursor);
+            }
+            let evicted = self
+                .store
+                .as_mut()
+                .expect("store available")
+                .evict_cold_trees(MAX_RESIDENT_TREES);
+            trim_allocator();
+            if evicted > 0 {
+                tracing::debug!(evicted, "evicted cold fugue trees and trimmed heap");
+            }
+        }
+        Ok(())
+    }
 
     /// The main loop: serve control connections, process capture events, and
     /// complete pending unmounts, until shutdown.
@@ -683,8 +1246,7 @@ impl Runtime {
             // 0. Poll gitdir state machine periodically (~50ms cadence, §5.4).
             if self.last_git_poll.elapsed() >= Duration::from_millis(50) {
                 self.last_git_poll = Instant::now();
-                self.git
-                    .poll(self.store.as_mut().expect("store available"), 75);
+                self.poll_git_state();
             }
             // 1. Service every ready control connection on this thread.
             #[cfg(unix)]
@@ -694,32 +1256,37 @@ impl Runtime {
                     self.server = Some(server);
                     return Err(err.into());
                 }
-                let closed_ids = server.service_clients(&mut |req, cid| {
-                    self.dispatch_with_conn(req, Some(cid))
+                self.external_stream_active = server.subscriber_count() > 0;
+                let mut closed_ids = server.service_clients(&mut |req, cid| {
+                    let resp = self.dispatch_with_conn(req, Some(cid));
+                    self.refresh_cached_store_summary();
+                    resp
                 });
-                self.server = Some(server);
-                if !closed_ids.is_empty() {
-                    let now = Instant::now();
-                    for cid in closed_ids {
-                        self.view_leases.on_connection_closed(cid, now);
-                    }
+                self.external_stream_active = false;
+                for ev in self.pending_stream_events.drain(..) {
+                    server.emit_stream_event(&ev);
                 }
+                server.flush_outbound();
+                closed_ids.extend(server.drain_closed_conns());
+                self.server = Some(server);
+                self.drain_closed_connections(&closed_ids);
             }
             #[cfg(windows)]
             {
-                let server = self.server.take().expect("control server available");
+                let mut server = self.server.take().expect("control server available");
                 let closed_ids = server.drain_closed_conns();
-                if !closed_ids.is_empty() {
-                    let now = Instant::now();
-                    for cid in closed_ids {
-                        self.view_leases.on_connection_closed(cid, now);
-                    }
-                }
+                self.external_stream_active = server.subscriber_count() > 0;
                 while let Some(pending) = server.try_recv() {
                     let response = self.dispatch_with_conn(&pending.request, Some(pending.conn_id));
+                    self.refresh_cached_store_summary();
                     pending.reply(response);
                 }
+                self.external_stream_active = false;
+                for ev in self.pending_stream_events.drain(..) {
+                    server.emit_stream_event(&ev);
+                }
                 self.server = Some(server);
+                self.drain_closed_connections(&closed_ids);
             }
             if self.shutdown.load(Ordering::SeqCst) || signal_shutdown() {
                 break;
@@ -727,22 +1294,13 @@ impl Runtime {
             // 2. Process backend events.
             #[cfg(unix)]
             let mut capture_errored = false;
+            let records_before = self.stream_records_cursor();
             #[cfg(target_os = "linux")]
             {
-                let watcher = matches!(self.backend, Backend::Watcher(_));
-                if watcher {
-                    let Backend::Watcher(backend) = &mut self.backend else {
-                        unreachable!("watcher branch")
-                    };
-                    let mut bridge = CaptureBridge::new_tracked(
-                        self.store.as_mut().expect("store available"),
-                        &mut self.stats,
-                        &mut self.pending,
-                        &mut self.opgroups,
-                        Some(&mut self.reuse),
-                        self.reuse_window_ms,
-                    );
-                    match backend.poll(Duration::ZERO, &mut bridge) {
+                if matches!(self.backend, Backend::Watcher(_)) {
+                    match self.with_watcher_bridge(|backend, bridge| {
+                        backend.poll(Duration::ZERO, bridge)
+                    }) {
                         Ok(()) => poll_streak = 0,
                         Err(err) => {
                             capture_errored = true;
@@ -763,18 +1321,9 @@ impl Runtime {
             #[cfg(windows)]
             {
                 if matches!(self.backend, Backend::Watcher(_)) {
-                    let Backend::Watcher(backend) = &mut self.backend else {
-                        unreachable!("watcher branch")
-                    };
-                    let mut bridge = CaptureBridge::new_tracked(
-                        self.store.as_mut().expect("store available"),
-                        &mut self.stats,
-                        &mut self.pending,
-                        &mut self.opgroups,
-                        Some(&mut self.reuse),
-                        self.reuse_window_ms,
-                    );
-                    match backend.poll(IDLE_POLL, &mut bridge) {
+                    match self.with_watcher_bridge(|backend, bridge| {
+                        backend.poll(IDLE_POLL, bridge)
+                    }) {
                         Ok(()) => poll_streak = 0,
                         Err(err) => {
                             poll_streak += 1;
@@ -806,16 +1355,8 @@ impl Runtime {
             }
             #[cfg(not(any(target_os = "linux", windows)))]
             {
-                let Backend::Watcher(backend) = &mut self.backend;
-                let mut bridge = CaptureBridge::new_tracked(
-                    self.store.as_mut().expect("store available"),
-                    &mut self.stats,
-                    &mut self.pending,
-                    &mut self.opgroups,
-                    Some(&mut self.reuse),
-                    self.reuse_window_ms,
-                );
-                match backend.poll(Duration::ZERO, &mut bridge) {
+                match self.with_watcher_bridge(|backend, bridge| backend.poll(Duration::ZERO, bridge))
+                {
                     Ok(()) => poll_streak = 0,
                     Err(err) => {
                         capture_errored = true;
@@ -832,6 +1373,7 @@ impl Runtime {
             }
             // §4.4: flush due OpGroup windows at the idle deadline.
             self.flush_opgroups(false);
+            self.emit_wal_events_since_opt(records_before);
             // Periodic memory maintenance: evict cold FugueTrees, reap expired
             // orphan views, and return freed glibc heap pages to the OS.
             if self.last_mem_trim.elapsed() >= MEM_TRIM_INTERVAL {
@@ -841,6 +1383,7 @@ impl Runtime {
                     (vcfg.auto_reap, vcfg.stale_after_s)
                 };
                 if auto_reap && !self.stats.commit_uncertain {
+                    let reap_cursor = self.stream_records_cursor();
                     let active_before = crate::view_mgr::active_views(
                         self.store.as_ref().expect("store available").records(),
                     );
@@ -865,6 +1408,7 @@ impl Runtime {
                             self.trigram_index.drop_view(vmeta.id);
                         }
                     }
+                    self.emit_wal_events_since_opt(reap_cursor);
                 }
                 let evicted = self
                     .store
@@ -879,6 +1423,17 @@ impl Runtime {
             // 3. Complete a pending unmount (down/shutdown async path).
             #[cfg(target_os = "linux")]
             self.check_unmount_complete();
+            // Flush any stream events emitted during capture/maintenance before sleeping.
+            #[cfg(unix)]
+            {
+                let closed_ids = if let Some(server) = self.server.as_mut() {
+                    server.flush_outbound();
+                    server.drain_closed_conns()
+                } else {
+                    Vec::new()
+                };
+                self.drain_closed_connections(&closed_ids);
+            }
             // 4. Multiplexed wait across control listener, active clients, and inotify.
             #[cfg(unix)]
             if !capture_errored
@@ -900,7 +1455,7 @@ impl Runtime {
         let Some(server) = self.server.as_ref() else {
             return;
         };
-        let client_fds = server.client_raw_fds();
+        let client_fds = server.client_poll_fds();
         let mut fds = Vec::with_capacity(2 + client_fds.len());
         fds.push(libc::pollfd {
             fd: server.listener_raw_fd(),
@@ -915,10 +1470,10 @@ impl Runtime {
                 revents: 0,
             });
         }
-        for fd in client_fds {
+        for (fd, events) in client_fds {
             fds.push(libc::pollfd {
                 fd,
-                events: libc::POLLIN,
+                events,
                 revents: 0,
             });
         }
@@ -1067,6 +1622,8 @@ impl Runtime {
             // §4.6: feedback paths + writer session, extracted before the
             // event moves into processing (a rename reports both ends).
             let feedback = event_feedback_paths(&event);
+            let has_session = event_has_session(&event);
+            let commits_before = self.stats.commits;
             let now = now_ms();
             let mut drive = OpGroupDrive {
                 tracker: &mut self.opgroups,
@@ -1086,6 +1643,10 @@ impl Runtime {
                 Some(&mut reuse),
             );
             if result.is_ok() {
+                if has_session && self.stats.commits > commits_before {
+                    self.note_opgroup_activity();
+                }
+                self.refresh_cached_store_summary();
                 // §4.6: successful capture commits feed the mount's
                 // projection tracking (real hook; FUSE mode only). After a
                 // durable commit, feedback failure is explicit/fail closed —
@@ -1155,6 +1716,7 @@ impl Runtime {
         // never silently defaulted; malformed config is an explicit error.
         let options = CaptureOptions::from_config(&self.root.join(".sheaf").join("config.toml"))
             .map_err(|err| DaemonError::Backend(format!("capture config load failed: {err}")))?;
+        self.opgroup_window_ms = options.opgroup_window_ms;
         self.reuse_window_ms =
             sheaf_store::config::StoreConfig::load(&RealFs, &self.root.join(".sheaf"))
                 .map_err(|err| DaemonError::Backend(format!("identity config load failed: {err}")))?
@@ -1163,20 +1725,7 @@ impl Runtime {
         let backend = WatcherBackend::new(self.root.clone(), options)
             .map_err(|err| DaemonError::Backend(err.to_string()))?;
         self.backend = Backend::Watcher(backend);
-        let Backend::Watcher(backend) = &mut self.backend else {
-            unreachable!("watcher branch")
-        };
-        let mut bridge =
-            CaptureBridge::new_tracked(
-                self.store.as_mut().expect("store available"),
-                &mut self.stats,
-                &mut self.pending,
-                &mut self.opgroups,
-                Some(&mut self.reuse),
-                self.reuse_window_ms,
-            );
-        backend
-            .reconcile(&mut bridge)
+        self.with_watcher_bridge(|backend, bridge| backend.reconcile(bridge))
             .map_err(|err| DaemonError::Backend(format!("watcher reconciliation failed: {err}")))?;
         Ok(())
     }
@@ -1193,23 +1742,11 @@ impl Runtime {
     /// It also clears the §3.7 rule 3 reuse table: a mutation restructures
     /// state wholesale, and no pending revival may cross it.
     pub(crate) fn mutation_barrier(&mut self) -> Result<(), sheaf_protocol::RpcError> {
+        let records_before = self.stream_records_cursor();
         #[cfg(target_os = "linux")]
         {
-            let watcher = matches!(self.backend, Backend::Watcher(_));
-            if watcher {
-                let Backend::Watcher(backend) = &mut self.backend else {
-                    unreachable!("watcher branch")
-                };
-                let mut bridge = CaptureBridge::new_tracked(
-                    self.store.as_mut().expect("store available"),
-                    &mut self.stats,
-                    &mut self.pending,
-                    &mut self.opgroups,
-                    Some(&mut self.reuse),
-                    self.reuse_window_ms,
-                );
-                backend
-                    .mutation_barrier(&mut bridge)
+            if matches!(self.backend, Backend::Watcher(_)) {
+                self.with_watcher_bridge(|backend, bridge| backend.mutation_barrier(bridge))
                     .map_err(|err| crate::error::io_error_to_rpc("mutation barrier failed", err))?;
             } else {
                 self.reconcile_fuse_backing()?;
@@ -1219,19 +1756,7 @@ impl Runtime {
         #[cfg(windows)]
         {
             if matches!(self.backend, Backend::Watcher(_)) {
-                let Backend::Watcher(backend) = &mut self.backend else {
-                    unreachable!("watcher branch")
-                };
-                let mut bridge = CaptureBridge::new_tracked(
-                    self.store.as_mut().expect("store available"),
-                    &mut self.stats,
-                    &mut self.pending,
-                    &mut self.opgroups,
-                    Some(&mut self.reuse),
-                    self.reuse_window_ms,
-                );
-                backend
-                    .mutation_barrier(&mut bridge)
+                self.with_watcher_bridge(|backend, bridge| backend.mutation_barrier(bridge))
                     .map_err(|err| crate::error::io_error_to_rpc("mutation barrier failed", err))?;
             } else if matches!(self.backend, Backend::WinFsp(_)) {
                 self.reconcile_winfsp_backing()?;
@@ -1241,29 +1766,107 @@ impl Runtime {
         }
         #[cfg(not(any(target_os = "linux", windows)))]
         {
-            let Backend::Watcher(backend) = &mut self.backend;
-            let mut bridge = CaptureBridge::new_tracked(
-                self.store.as_mut().expect("store available"),
-                &mut self.stats,
-                &mut self.pending,
-                &mut self.opgroups,
-                Some(&mut self.reuse),
-                self.reuse_window_ms,
-            );
-            backend
-                .mutation_barrier(&mut bridge)
+            self.with_watcher_bridge(|backend, bridge| backend.mutation_barrier(bridge))
                 .map_err(|err| crate::error::io_error_to_rpc("mutation barrier failed", err))?;
         }
         // §4.4: confirm OpGroup windows before any mutation plans (Target::
         // OpGroup sees confirmed membership; flush_all decides every open
         // window).
         self.flush_opgroups(true);
+        self.emit_wal_events_since_opt(records_before);
         // §3.7 rule 3: a mutation is a user-visible structural change — no
         // pending reuse entry may revive across it. The barrier is the
         // single choke point every protocol mutation passes, so the whole
         // table is cleared (conservative: entries live at most one window).
         self.reuse.clear();
         Ok(())
+    }
+
+    /// Fast queue barrier (Phase B): drains queued OS watcher events and
+    /// settles pending captures without running a full `reconcile_walk`.
+    pub(crate) fn fast_queue_barrier(&mut self) -> Result<(), sheaf_protocol::RpcError> {
+        let records_before = self.stream_records_cursor();
+        #[cfg(target_os = "linux")]
+        {
+            if matches!(self.backend, Backend::Watcher(_)) {
+                self.with_watcher_bridge(|backend, bridge| backend.fast_queue_barrier(bridge))
+                    .map_err(|err| {
+                        crate::error::io_error_to_rpc("fast queue barrier failed", err)
+                    })?;
+            } else {
+                self.reconcile_fuse_backing()?;
+                self.drain_fuse_sink();
+            }
+        }
+        #[cfg(windows)]
+        {
+            if matches!(self.backend, Backend::Watcher(_)) {
+                self.with_watcher_bridge(|backend, bridge| backend.fast_queue_barrier(bridge))
+                    .map_err(|err| {
+                        crate::error::io_error_to_rpc("fast queue barrier failed", err)
+                    })?;
+            } else if matches!(self.backend, Backend::WinFsp(_)) {
+                self.reconcile_winfsp_backing()?;
+                self.drain_winfsp_sink();
+                self.fast_barrier_winfsp_backing_watcher()?;
+            }
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
+            self.with_watcher_bridge(|backend, bridge| backend.fast_queue_barrier(bridge))
+                .map_err(|err| crate::error::io_error_to_rpc("fast queue barrier failed", err))?;
+        }
+        self.flush_opgroups(true);
+        self.emit_wal_events_since_opt(records_before);
+        Ok(())
+    }
+
+    /// Tier 1 digest-verified attribution (`reconcile_and_attribute`) using
+    /// `fast_queue_barrier` + `sync_observed_path` without a full tree walk.
+    pub(crate) fn run_reconcile_expected_writes(
+        &mut self,
+        params: &sheaf_protocol::ReconcileAndAttributeParams,
+    ) -> Result<sheaf_protocol::ReconcileAndAttributeResult, sheaf_protocol::RpcError> {
+        self.fast_queue_barrier()?;
+        let records_before = self.stream_records_cursor();
+        let store = self.store.as_mut().expect("store available");
+        let dirty = &self.dirty_buffers;
+        let stats = &mut self.stats;
+        let pending = &mut self.pending;
+        let opgroups = &mut self.opgroups;
+        let reuse = &mut self.reuse;
+        let reuse_window_ms = self.reuse_window_ms;
+        let backend = &mut self.backend;
+        let mut sync_observed = |rel: &Path| match backend {
+            Backend::Watcher(w) => {
+                let _ = w.sync_observed_path(rel);
+            }
+            #[cfg(target_os = "linux")]
+            Backend::Fuse(_) => {}
+            #[cfg(windows)]
+            Backend::WinFsp(st) => {
+                let _ = st.backing_watcher.sync_observed_path(rel);
+            }
+            #[cfg(windows)]
+            Backend::Transitioning => {}
+        };
+        let res = crate::capture::reconcile_expected_writes(
+            store,
+            dirty,
+            stats,
+            pending,
+            Some(opgroups),
+            Some(reuse),
+            reuse_window_ms,
+            params,
+            &mut sync_observed,
+        )?;
+        if params.session.is_some() && !res.attributed_sheets.is_empty() {
+            self.note_opgroup_activity();
+        }
+        self.refresh_cached_store_summary();
+        self.emit_wal_events_since_opt(records_before);
+        Ok(res)
     }
 
     /// Synchronous FUSE backing-tree reconcile through the FUSE service.
@@ -1428,6 +2031,15 @@ impl Runtime {
         )
     }
 
+    pub(crate) fn attribution_lease_store_ctx(
+        &mut self,
+    ) -> (&mut AttributionLeaseState, &Store) {
+        (
+            &mut self.attribution_lease,
+            self.store.as_ref().expect("store available"),
+        )
+    }
+
     /// Filesystem handle used for `.sheaf/` metadata I/O (bypasses FUSE while
     /// mounted so editor drafts never recurse through the mount).
     pub(crate) fn store_fs(&self) -> &dyn sheaf_store::fs::Fs {
@@ -1448,9 +2060,12 @@ impl Runtime {
         let active_views = crate::view_mgr::active_views(reopened.records());
         self.view_leases
             .seed_from_annotations(reopened.timeline(), &active_views, Instant::now());
+        self.attribution_lease
+            .set_root(reopened.root().display().to_string());
         self.store = Some(reopened);
         self.trigram_index = crate::grep::TrigramIndex::new(gen_id);
         self.stats.secret_warnings.clear();
+        self.refresh_cached_store_summary();
         Ok(())
     }
 
@@ -1467,25 +2082,18 @@ impl Runtime {
     /// deterministic watcher mutation barrier so unsettled captures and rename
     /// pairs inside `settle_ms` are flushed and committed before returning.
     pub(crate) fn reconcile_watcher_full(&mut self) -> Result<(), sheaf_protocol::RpcError> {
-        let Backend::Watcher(backend) = &mut self.backend else {
+        if !matches!(self.backend, Backend::Watcher(_)) {
             return Err(sheaf_protocol::RpcError {
                 code: sheaf_protocol::codes::INTERNAL.to_owned(),
                 message: "watcher backend unavailable".to_owned(),
                 data: None,
             });
-        };
-        let mut bridge = CaptureBridge::new_tracked(
-            self.store.as_mut().expect("store available"),
-            &mut self.stats,
-            &mut self.pending,
-            &mut self.opgroups,
-            Some(&mut self.reuse),
-            self.reuse_window_ms,
-        );
-        backend
-            .mutation_barrier(&mut bridge)
+        }
+        let records_before = self.stream_records_cursor();
+        self.with_watcher_bridge(|backend, bridge| backend.mutation_barrier(bridge))
             .map_err(|err| crate::error::io_error_to_rpc("capture reconciliation failed", err))?;
         self.flush_opgroups(true);
+        self.emit_wal_events_since_opt(records_before);
         Ok(())
     }
 
@@ -1567,10 +2175,32 @@ impl Runtime {
     pub(crate) fn flush_opgroups(&mut self, all: bool) {
         let now = now_ms();
         let outcomes = if all {
+            self.opgroups_active_deadline_ms = None;
             self.opgroups.flush_all()
         } else {
+            if self
+                .opgroups_active_deadline_ms
+                .is_some_and(|deadline| now >= deadline)
+            {
+                self.opgroups_active_deadline_ms = None;
+            }
             self.opgroups.flush_due(now)
         };
+        let has_confirmed = outcomes
+            .iter()
+            .any(|outcome| outcome.confirmed && !outcome.sheets.is_empty());
+        if !has_confirmed {
+            return;
+        }
+        if self.store.is_none() {
+            if let Err(err) = self.ensure_store_loaded() {
+                tracing::error!(
+                    error = %err,
+                    "failed to reload store for op group confirmation; sheets stay ordinary per-save sheets"
+                );
+                return;
+            }
+        }
         for outcome in outcomes {
             if !outcome.confirmed || outcome.sheets.is_empty() {
                 continue;
@@ -1587,6 +2217,7 @@ impl Runtime {
                 }
             }
         }
+        self.refresh_cached_store_summary();
     }
 
     /// Number of watched directories (watcher mode), for `status`.
@@ -1622,6 +2253,9 @@ struct WinFspBypassSink<'a> {
     opgroups: &'a mut OpGroupTracker,
     reuse: &'a mut PathReuseTable,
     reuse_window_ms: u64,
+    attribution_lease: &'a mut AttributionLeaseState,
+    dirty_buffers: &'a crate::editor::DirtyBufferRegistry,
+    git_idle: bool,
     active_writable: std::collections::HashSet<String>,
     committed_paths: Vec<PathBuf>,
 }
@@ -1660,6 +2294,9 @@ impl CaptureSink for WinFspBypassSink<'_> {
             Some(self.reuse),
             self.reuse_window_ms,
         );
+        if self.git_idle {
+            bridge = bridge.with_attribution_lease(self.attribution_lease, self.dirty_buffers);
+        }
         bridge.capture(event)?;
         if self.stats.commits > before_commits {
             self.committed_paths.extend(paths);
@@ -1698,6 +2335,8 @@ impl Runtime {
         };
         for CaptureDelivery { event, reply } in deliveries {
             let feedback = event_feedback_paths(&event);
+            let has_session = event_has_session(&event);
+            let commits_before = self.stats.commits;
             let now = now_ms();
             let mut drive = OpGroupDrive {
                 tracker: &mut self.opgroups,
@@ -1720,6 +2359,10 @@ impl Runtime {
             // Always acknowledge durable commit result before projection feedback (Astra §7).
             let _ = reply.send(result);
             if commit_ok {
+                if has_session && self.stats.commits > commits_before {
+                    self.note_opgroup_activity();
+                }
+                self.refresh_cached_store_summary();
                 if let Err(err) = projection_entries_for_paths(
                     &feedback,
                     self.store.as_ref().expect("store available"),
@@ -1736,6 +2379,10 @@ impl Runtime {
     }
 
     fn poll_winfsp_backing_watcher(&mut self, timeout: Duration) -> io::Result<()> {
+        let git_idle = self.git.state_name() == "idle";
+        if !git_idle {
+            self.attribution_lease.note_downgrade(None, "git_active");
+        }
         let Backend::WinFsp(state) = &mut self.backend else {
             return Ok(());
         };
@@ -1751,6 +2398,9 @@ impl Runtime {
             opgroups: &mut self.opgroups,
             reuse: &mut self.reuse,
             reuse_window_ms: self.reuse_window_ms,
+            attribution_lease: &mut self.attribution_lease,
+            dirty_buffers: &self.dirty_buffers,
+            git_idle,
             active_writable,
             committed_paths: Vec::new(),
         };
@@ -1763,11 +2413,24 @@ impl Runtime {
             if let Err(err) = self.seed_projection_tracking() {
                 tracing::warn!(error = %err, "projection refresh after bypass capture failed");
             }
+            self.refresh_cached_store_summary();
         }
         Ok(())
     }
 
     fn barrier_winfsp_backing_watcher(&mut self) -> Result<(), sheaf_protocol::RpcError> {
+        self.run_winfsp_backing_barrier(false)
+    }
+
+    fn fast_barrier_winfsp_backing_watcher(&mut self) -> Result<(), sheaf_protocol::RpcError> {
+        self.run_winfsp_backing_barrier(true)
+    }
+
+    fn run_winfsp_backing_barrier(&mut self, fast: bool) -> Result<(), sheaf_protocol::RpcError> {
+        let git_idle = self.git.state_name() == "idle";
+        if !git_idle {
+            self.attribution_lease.note_downgrade(None, "git_active");
+        }
         let Backend::WinFsp(state) = &mut self.backend else {
             return Ok(());
         };
@@ -1778,18 +2441,24 @@ impl Runtime {
             opgroups: &mut self.opgroups,
             reuse: &mut self.reuse,
             reuse_window_ms: self.reuse_window_ms,
+            attribution_lease: &mut self.attribution_lease,
+            dirty_buffers: &self.dirty_buffers,
+            git_idle,
             active_writable: Default::default(),
             committed_paths: Vec::new(),
         };
-        state
-            .backing_watcher
-            .mutation_barrier(&mut sink)
-            .map_err(|err| crate::error::io_error_to_rpc("winfsp backing barrier failed", err))?;
+        let res = if fast {
+            state.backing_watcher.fast_queue_barrier(&mut sink)
+        } else {
+            state.backing_watcher.mutation_barrier(&mut sink)
+        };
+        res.map_err(|err| crate::error::io_error_to_rpc("winfsp backing barrier failed", err))?;
         let committed_paths = sink.committed_paths;
         if !committed_paths.is_empty() {
             if let Some(handle) = state.handle.as_ref() {
                 handle.notify_backing_changed(&committed_paths);
             }
+            self.refresh_cached_store_summary();
         }
         Ok(())
     }
@@ -2182,6 +2851,7 @@ impl Runtime {
 
         let options = CaptureOptions::from_config(&self.root.join(".sheaf").join("config.toml"))
             .map_err(|err| DaemonError::Backend(format!("capture config load failed: {err}")))?;
+        self.opgroup_window_ms = options.opgroup_window_ms;
         let mut restored_watcher = WatcherBackend::new(self.root.clone(), options)
             .map_err(|err| DaemonError::Backend(err.to_string()))?;
         let mut bridge = CaptureBridge::new_tracked(
@@ -2340,6 +3010,16 @@ pub(crate) fn projection_entries_for_paths(
         out.push((path.clone(), projection, session.clone()));
     }
     Ok(out)
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn event_has_session(event: &CaptureEvent) -> bool {
+    match event {
+        CaptureEvent::Upsert { meta, .. }
+        | CaptureEvent::Remove { meta, .. }
+        | CaptureEvent::Rename { meta, .. }
+        | CaptureEvent::Mkdir { meta, .. } => meta.session.is_some(),
+    }
 }
 
 /// Extracts §4.6 projection-feedback (path, writer-session) pairs from a
@@ -2509,7 +3189,7 @@ extern "C" fn handle_signal(signal: libc::c_int) {
 }
 
 #[cfg(unix)]
-fn install_signal_handlers() {
+pub(crate) fn install_signal_handlers() {
     unsafe {
         let handler = handle_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
         libc::signal(libc::SIGINT, handler);
@@ -2534,7 +3214,7 @@ unsafe extern "system" fn handle_console_ctrl(ctrl_type: u32) -> i32 {
 }
 
 #[cfg(windows)]
-fn install_signal_handlers() {
+pub(crate) fn install_signal_handlers() {
     use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
     // SAFETY: `handle_console_ctrl` is a process-lifetime `extern "system"` callback
     // that only stores into an `AtomicBool`.
@@ -2543,6 +3223,6 @@ fn install_signal_handlers() {
     }
 }
 
-fn signal_shutdown() -> bool {
+pub(crate) fn signal_shutdown() -> bool {
     SIGNAL_SHUTDOWN.load(Ordering::SeqCst)
 }

@@ -10,8 +10,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use serde_json::json;
-use sheaf_protocol::{PROTOCOL_VERSION, Request, call, endpoint_display};
+use serde_json::{Value, json};
+use sheaf_protocol::dto::{EmptyParams, HubDetachParams, HubEnrollParams, HubStatusParams};
+use sheaf_protocol::{
+    PROTOCOL_VERSION, PersistentClient, Request, call, endpoint_display, hub_socket_path,
+};
 
 use crate::error::CliError;
 use crate::report;
@@ -55,19 +58,7 @@ pub fn start(
         }
     }
 
-    let sheafd_path = match sheafd {
-        Some(path) => path.to_path_buf(),
-        None => sibling_sheafd()?,
-    };
-    if !sheafd_path.is_file() {
-        return Err(CliError::new(
-            "sheafd_missing",
-            format!(
-                "staged sheafd binary not found at {}; stage sheafd next to this sheaf binary or pass --sheafd",
-                sheafd_path.display()
-            ),
-        ));
-    }
+    let sheafd_path = resolve_sheafd_path(sheafd)?;
 
     let timeout = timeout.unwrap_or(DEFAULT_READY_TIMEOUT);
     let mut child = spawn_sheafd(&sheafd_path, root)?;
@@ -147,6 +138,190 @@ pub fn status(root: &Path, json_mode: bool) -> Result<(), CliError> {
     report::print_result("status", &result, json_mode)
 }
 
+const HUB_ABSENT_HINT: &str =
+    "hint: start the hub with `sheaf daemon hub start` (or run `sheafd hub` yourself)";
+const HUB_LOG_HINT: &str = "inspect sheafd-hub.log next to the hub socket";
+
+pub fn hub_start(
+    socket: Option<&Path>,
+    roots: &[PathBuf],
+    idle_unload_s: u64,
+    sheafd: Option<&Path>,
+    timeout: Option<Duration>,
+    json_mode: bool,
+) -> Result<(), CliError> {
+    let sock = resolve_hub_socket(socket);
+
+    let transient_deadline = Instant::now() + TRANSIENT_START_RETRY_TIMEOUT;
+    let status_params = serde_json::to_value(HubStatusParams {})
+        .map_err(|e| CliError::new("internal", format!("serialize hub_status params: {e}")))?;
+    loop {
+        match hub_call(&sock, "hub_status", status_params.clone()) {
+            Ok(_) => {
+                return Err(CliError::new(
+                    "already_running",
+                    format!("a sheafd hub is already answering at {}", sock.display()),
+                ));
+            }
+            Err(err) if crate::protocol::is_daemon_absent_code(&err.code) => break,
+            Err(err)
+                if err.code == "daemon_connection" && Instant::now() < transient_deadline =>
+            {
+                std::thread::sleep(TRANSIENT_START_POLL_INTERVAL);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    let sheafd_path = resolve_sheafd_path(sheafd)?;
+    let timeout = timeout.unwrap_or(DEFAULT_READY_TIMEOUT);
+    let (mut child, log_path) = spawn_sheafd_hub(&sheafd_path, &sock, roots, idle_unload_s)?;
+    tracing::debug!(pid = child.id(), socket = %sock.display(), "sheafd_hub_spawned");
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return Err(CliError::new(
+                    "daemon_not_ready",
+                    format!(
+                        "sheafd hub exited before becoming ready ({status}); inspect {}",
+                        log_path.display()
+                    ),
+                ));
+            }
+            Ok(None) => {}
+            Err(err) => return Err(CliError::new("io", format!("cannot poll sheafd hub: {err}"))),
+        }
+        match hub_call(&sock, "hub_status", status_params.clone()) {
+            Ok(status_val) => {
+                let ready_report = json!({
+                    "ready": true,
+                    "pid": child.id(),
+                    "socket": sock.display().to_string(),
+                    "idle_unload_s": idle_unload_s,
+                    "roots": status_val.get("roots").cloned().unwrap_or_else(|| json!([])),
+                });
+                report::print_result("daemon_hub_start", &ready_report, json_mode)?;
+                return Ok(());
+            }
+            Err(err) => {
+                if !crate::protocol::is_connection_code(&err.code) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(err);
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(CliError::new(
+                        "daemon_not_ready",
+                        format!(
+                            "sheafd hub (pid {}) did not answer `hub_status` within {}ms; killed it (see {})",
+                            child.id(),
+                            timeout.as_millis(),
+                            log_path.display()
+                        ),
+                    ));
+                }
+                std::thread::sleep(POLL_INTERVAL);
+            }
+        }
+    }
+}
+
+pub fn hub_stop(socket: Option<&Path>, json_mode: bool) -> Result<(), CliError> {
+    let sock = resolve_hub_socket(socket);
+    let params = serde_json::to_value(EmptyParams {})
+        .map_err(|e| CliError::new("internal", format!("serialize shutdown params: {e}")))?;
+    let result = hub_call(&sock, "shutdown", params)?;
+    let deadline = Instant::now() + STOP_WAIT_TIMEOUT;
+    while !probe_hub_absent(&sock) && Instant::now() < deadline {
+        std::thread::sleep(STOP_POLL_INTERVAL);
+    }
+    report::print_result("shutdown", &result, json_mode)
+}
+
+pub fn hub_status(socket: Option<&Path>, json_mode: bool) -> Result<(), CliError> {
+    let sock = resolve_hub_socket(socket);
+    let params = serde_json::to_value(HubStatusParams {})
+        .map_err(|e| CliError::new("internal", format!("serialize hub_status params: {e}")))?;
+    let result = hub_call(&sock, "hub_status", params)?;
+    report::print_result("hub_status", &result, json_mode)
+}
+
+pub fn hub_enroll(socket: Option<&Path>, root: &Path, json_mode: bool) -> Result<(), CliError> {
+    let sock = resolve_hub_socket(socket);
+    let params = serde_json::to_value(HubEnrollParams::new(root.display().to_string()))
+        .map_err(|e| CliError::new("internal", format!("serialize hub_enroll params: {e}")))?;
+    let result = hub_call(&sock, "hub_enroll", params)?;
+    report::print_result("hub_enroll", &result, json_mode)
+}
+
+pub fn hub_detach(socket: Option<&Path>, root: &Path, json_mode: bool) -> Result<(), CliError> {
+    let sock = resolve_hub_socket(socket);
+    let params = serde_json::to_value(HubDetachParams::new(root.display().to_string()))
+        .map_err(|e| CliError::new("internal", format!("serialize hub_detach params: {e}")))?;
+    let result = hub_call(&sock, "hub_detach", params)?;
+    report::print_result("hub_detach", &result, json_mode)
+}
+
+fn resolve_hub_socket(socket: Option<&Path>) -> PathBuf {
+    socket.map(Path::to_path_buf).unwrap_or_else(hub_socket_path)
+}
+
+fn hub_call(sock: &Path, method: &str, params: Value) -> Result<Value, CliError> {
+    let mut client = PersistentClient::connect_path(sock).map_err(|err| {
+        crate::protocol::diagnose_endpoint(sock, &err, HUB_ABSENT_HINT, HUB_LOG_HINT)
+    })?;
+    client.call_method::<Value, Value>(method, &params).map_err(|err| {
+        crate::protocol::client_error_to_cli(sock, err, HUB_ABSENT_HINT, HUB_LOG_HINT)
+    })
+}
+
+fn probe_hub_absent(sock: &Path) -> bool {
+    if !sock.exists() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        match std::os::unix::net::UnixStream::connect(sock) {
+            Ok(_) => false,
+            Err(err) => matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ),
+        }
+    }
+    #[cfg(windows)]
+    {
+        match PersistentClient::connect_path(sock) {
+            Ok(_) => false,
+            Err(err) => matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ),
+        }
+    }
+}
+
+fn resolve_sheafd_path(sheafd: Option<&Path>) -> Result<PathBuf, CliError> {
+    let sheafd_path = match sheafd {
+        Some(path) => path.to_path_buf(),
+        None => sibling_sheafd()?,
+    };
+    if !sheafd_path.is_file() {
+        return Err(CliError::new(
+            "sheafd_missing",
+            format!(
+                "staged sheafd binary not found at {}; stage sheafd next to this sheaf binary or pass --sheafd",
+                sheafd_path.display()
+            ),
+        ));
+    }
+    Ok(sheafd_path)
+}
+
 /// Maximum size of `.sheaf/run/sheafd.log` before rotating to `sheafd.log.1`
 /// on daemon start (keeps total daemon logs bounded at ~10 MiB).
 const MAX_DAEMON_LOG_BYTES: u64 = 5 * 1024 * 1024;
@@ -160,17 +335,26 @@ fn rotate_daemon_log_if_large(log_path: &Path) {
     }
 }
 
-/// Spawn `sheafd run --root ROOT --backend watcher`, detached into its own
-/// process group. Its output goes to `.sheaf/run/sheafd.log`, never to the
-/// CLI's stdio: an inherited pipe would stay open for the daemon's lifetime
-/// and block any caller reading the CLI's output to EOF.
-fn spawn_sheafd(sheafd: &Path, root: &Path) -> Result<Child, CliError> {
-    let run_dir = root.join(".sheaf").join("run");
-    let log_path = run_dir.join("sheafd.log");
+fn open_detached_log_pair(log_dir: &Path, log_name: &str) -> Result<(PathBuf, std::fs::File, std::fs::File), CliError> {
+    let log_path = log_dir.join(log_name);
     let log_err = |err: std::io::Error| {
         CliError::new("io", format!("daemon log {}: {err}", log_path.display()))
     };
-    std::fs::create_dir_all(&run_dir).map_err(log_err)?;
+    if !log_dir.exists() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(log_dir)
+                .map_err(log_err)?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(log_dir).map_err(log_err)?;
+        }
+    }
     rotate_daemon_log_if_large(&log_path);
     let mut log_opts = std::fs::OpenOptions::new();
     log_opts.create(true).append(true);
@@ -181,13 +365,11 @@ fn spawn_sheafd(sheafd: &Path, root: &Path) -> Result<Child, CliError> {
     }
     let log = log_opts.open(&log_path).map_err(log_err)?;
     let log_stderr = log.try_clone().map_err(log_err)?;
-    let mut cmd = Command::new(sheafd);
-    cmd.arg("run")
-        .arg("--root")
-        .arg(root)
-        .arg("--backend")
-        .arg("watcher")
-        .stdin(Stdio::null())
+    Ok((log_path, log, log_stderr))
+}
+
+fn spawn_detached(mut cmd: Command, sheafd: &Path, log: std::fs::File, log_stderr: std::fs::File) -> Result<Child, CliError> {
+    cmd.stdin(Stdio::null())
         .stdout(log)
         .stderr(log_stderr);
     #[cfg(unix)]
@@ -204,11 +386,51 @@ fn spawn_sheafd(sheafd: &Path, root: &Path) -> Result<Child, CliError> {
         cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
     }
     cmd.spawn().map_err(|err| {
-            CliError::new(
-                "io",
-                format!("failed to spawn {}: {err}", sheafd.display()),
-            )
-        })
+        CliError::new(
+            "io",
+            format!("failed to spawn {}: {err}", sheafd.display()),
+        )
+    })
+}
+
+/// Spawn `sheafd run --root ROOT --backend watcher`, detached into its own
+/// process group. Its output goes to `.sheaf/run/sheafd.log`, never to the
+/// CLI's stdio: an inherited pipe would stay open for the daemon's lifetime
+/// and block any caller reading the CLI's output to EOF.
+fn spawn_sheafd(sheafd: &Path, root: &Path) -> Result<Child, CliError> {
+    let run_dir = root.join(".sheaf").join("run");
+    let (_, log, log_stderr) = open_detached_log_pair(&run_dir, "sheafd.log")?;
+    let mut cmd = Command::new(sheafd);
+    cmd.arg("run")
+        .arg("--root")
+        .arg(root)
+        .arg("--backend")
+        .arg("watcher");
+    spawn_detached(cmd, sheafd, log, log_stderr)
+}
+
+fn spawn_sheafd_hub(
+    sheafd: &Path,
+    socket: &Path,
+    roots: &[PathBuf],
+    idle_unload_s: u64,
+) -> Result<(Child, PathBuf), CliError> {
+    let log_dir = socket
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let (log_path, log, log_stderr) = open_detached_log_pair(log_dir, "sheafd-hub.log")?;
+    let mut cmd = Command::new(sheafd);
+    cmd.arg("hub")
+        .arg("--socket")
+        .arg(socket)
+        .arg("--idle-unload-s")
+        .arg(idle_unload_s.to_string());
+    for root in roots {
+        cmd.arg("--root").arg(root);
+    }
+    let child = spawn_detached(cmd, sheafd, log, log_stderr)?;
+    Ok((child, log_path))
 }
 
 /// Deterministic readiness: one full protocol round trip. Any well-formed

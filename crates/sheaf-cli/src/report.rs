@@ -36,6 +36,7 @@ pub fn print_result(label: &str, value: &Value, json_mode: bool) -> Result<(), C
         "grep" => format_grep(value),
         "view" => format_view(value),
         "view_apply" => format_view_apply(value),
+        "view_refresh" => format_view_refresh(value),
         "usage" => format_usage(value),
         "session_summary" => format_session_summary(value),
         "view_diff" => format_diff(value),
@@ -47,6 +48,10 @@ pub fn print_result(label: &str, value: &Value, json_mode: bool) -> Result<(), C
         "down" => format_down(value),
         "shutdown" => format_shutdown(value),
         "daemon_start" => format_daemon_start(value),
+        "daemon_hub_start" => format_daemon_hub_start(value),
+        "hub_status" => format_hub_status(value),
+        "hub_enroll" => format_hub_enroll(value),
+        "hub_detach" => format_hub_detach(value),
         _ => fallback(value),
     };
     println!("{text}");
@@ -242,7 +247,17 @@ fn format_log(value: &Value) -> String {
                 let id = entry.get("id").cloned().unwrap_or(Value::Null);
                 let pinned = entry.get("pinned").and_then(Value::as_bool).unwrap_or(false);
                 let pinned_suffix = if pinned { " (pinned)" } else { "" };
-                format!("lsn {lsn}: chapter {id} {label:?}{pinned_suffix}")
+                let collapsed_suffix = if entry.get("collapsed").and_then(Value::as_bool) == Some(true) {
+                    let sha_short: String = get_str(entry, "commit_sha")
+                        .unwrap_or("?")
+                        .chars()
+                        .take(10)
+                        .collect();
+                    format!(" [collapsed in {sha_short}]")
+                } else {
+                    String::new()
+                };
+                format!("lsn {lsn}: chapter {id} {label:?}{pinned_suffix}{collapsed_suffix}")
             }
             Some("branch") => {
                 let name = get_str(entry, "name").unwrap_or("?");
@@ -253,8 +268,42 @@ fn format_log(value: &Value) -> String {
                 let sha = get_str(entry, "sha").unwrap_or("?");
                 let short: String = sha.chars().take(10).collect();
                 let msg = get_str(entry, "message").unwrap_or("");
+                let subject = msg.lines().next().unwrap_or("").trim();
                 let branch = get_str(entry, "git_branch").unwrap_or("detached");
-                format!("lsn {lsn}: commit {short} ({branch}) {msg}")
+                let labels: Vec<&str> = entry
+                    .get("collapsed_chapter_labels")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                let id_count = entry
+                    .get("collapsed_chapter_ids")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.len())
+                    .unwrap_or(0);
+                let ch_count = labels.len().max(id_count);
+                if ch_count > 0 {
+                    let sheet_count = commit_frame_sheet_count(entry, entries);
+                    let labels_part = if labels.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", labels.join(", "))
+                    };
+                    let sheets_part = sheet_count
+                        .map(|n| format!(", {n} sheet(s)"))
+                        .unwrap_or_default();
+                    let folded = entry.get("folded").and_then(Value::as_bool).unwrap_or(true);
+                    if folded {
+                        format!(
+                            "lsn {lsn}: commit {short} ({branch}) {subject} [folded {ch_count} chapter(s){labels_part}{sheets_part}; use --expand]"
+                        )
+                    } else {
+                        format!(
+                            "lsn {lsn}: commit {short} ({branch}) {subject} [expanded {ch_count} chapter(s){labels_part}{sheets_part}]"
+                        )
+                    }
+                } else {
+                    format!("lsn {lsn}: commit {short} ({branch}) {subject}")
+                }
             }
             _ => {
                 lines.push(entry.to_string());
@@ -523,6 +572,106 @@ fn format_mutation(value: &Value) -> String {
     if lines.is_empty() {
         return fallback(value);
     }
+    lines.join("\n")
+}
+
+fn commit_frame_sheet_count(entry: &Value, entries: &[Value]) -> Option<usize> {
+    if let Some(raw) = entry
+        .get("metadata")
+        .and_then(|m| m.get("committed_sheets"))
+        .and_then(Value::as_str)
+    {
+        return Some(
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .count(),
+        );
+    }
+    if let Some(count) = entry.get("sheets_count").and_then(Value::as_u64) {
+        return Some(count as usize);
+    }
+    let start = entry.get("start_lsn").and_then(Value::as_u64)?;
+    let end = entry.get("end_lsn").and_then(Value::as_u64)?;
+    let count = entries
+        .iter()
+        .filter(|e| e.get("kind").and_then(Value::as_str) == Some("sheet"))
+        .filter_map(|e| e.get("lsn").and_then(Value::as_u64))
+        .filter(|&lsn| lsn > start && lsn <= end)
+        .count();
+    Some(count)
+}
+
+fn push_path_section(lines: &mut Vec<String>, label: &str, paths: &[&str]) {
+    if paths.is_empty() {
+        return;
+    }
+    if paths.len() <= 8 {
+        lines.push(format!("  {label}: {}", paths.join(", ")));
+    } else {
+        lines.push(format!("  {label} ({}):", paths.len()));
+        for p in paths {
+            lines.push(format!("    {p}"));
+        }
+    }
+}
+
+fn str_list<'a>(value: &'a Value, key: &str) -> Vec<&'a str> {
+    value
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default()
+}
+
+fn format_view_refresh(value: &Value) -> String {
+    let name = get_str(value, "name").unwrap_or("?");
+    let dry = value.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+    let aborted = value.get("aborted").and_then(Value::as_bool).unwrap_or(false);
+    let updated = value
+        .get("refreshed_paths")
+        .or_else(|| value.get("updated"))
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let removed = str_list(value, "removed_paths");
+    let reset = str_list(value, "reset_paths");
+    let kept = str_list(value, "kept_diverged_paths");
+    let diverged = str_list(value, "diverged");
+    let unchanged = value
+        .get("unchanged_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+
+    let status_tag = match (dry, aborted) {
+        (true, true) => " (dry-run, aborted)",
+        (true, false) => " (dry-run)",
+        (false, true) => " (aborted)",
+        (false, false) => "",
+    };
+
+    let mut lines = vec![format!(
+        "view {name:?} refresh{status_tag}: {} updated, {} removed, {} reset, {} kept_diverged, {} diverged, {unchanged} unchanged",
+        updated.len(),
+        removed.len(),
+        reset.len(),
+        kept.len(),
+        diverged.len(),
+    )];
+    if aborted {
+        lines.push("  aborted: true (pass --keep-diverged or --reset-path <path>)".to_owned());
+    }
+    if let (Some(from_lsn), Some(target_lsn)) = (
+        value.get("from_lsn").and_then(Value::as_u64),
+        value.get("target_lsn").and_then(Value::as_u64),
+    ) {
+        lines.push(format!("  lsn span: {from_lsn}..{target_lsn}"));
+    }
+    push_path_section(&mut lines, "diverged", &diverged);
+    push_path_section(&mut lines, "updated", &updated);
+    push_path_section(&mut lines, "removed", &removed);
+    push_path_section(&mut lines, "reset", &reset);
+    push_path_section(&mut lines, "kept_diverged", &kept);
     lines.join("\n")
 }
 
@@ -882,7 +1031,119 @@ fn format_verify(value: &Value) -> String {
     lines.join("\n")
 }
 
+fn extract_trailers(message: &str) -> Vec<&str> {
+    let lines: Vec<&str> = message.lines().collect();
+    let mut in_trailer_block = false;
+    let mut trailers = Vec::new();
+    for line in lines.iter().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if in_trailer_block {
+                break;
+            }
+            continue;
+        }
+        if let Some((key, _)) = trimmed.split_once(':') {
+            if !key.is_empty() && !key.chars().any(char::is_whitespace) {
+                in_trailer_block = true;
+                trailers.push(trimmed);
+                continue;
+            }
+        }
+        if in_trailer_block {
+            break;
+        }
+        break;
+    }
+    trailers.reverse();
+    trailers
+}
+
 fn format_commit(value: &Value) -> String {
+    if let Some(commits) = value.get("commits").and_then(Value::as_array) {
+        let dry = value.get("dry_run").and_then(Value::as_bool) == Some(true);
+        let mode = get_str(value, "mode").unwrap_or("stack");
+        let branch = get_str(value, "branch").unwrap_or("detached");
+        let mut lines = Vec::new();
+        if dry {
+            lines.push(format!(
+                "commit dry-run ({mode} mode, branch {branch}, {} commit(s) planned):",
+                commits.len()
+            ));
+        } else {
+            let sha = get_str(value, "sha")
+                .or_else(|| get_str(value, "head"))
+                .unwrap_or("?");
+            let short: String = sha.chars().take(10).collect();
+            let frame = value.get("frame_lsn").cloned().unwrap_or(Value::Null);
+            lines.push(format!(
+                "committed {} commit(s) ({mode} mode) on {branch} (HEAD {short}, frame lsn {frame}):",
+                commits.len()
+            ));
+        }
+
+        let mut chapter_labels = std::collections::BTreeMap::new();
+        for c in commits {
+            let sha_part = get_str(c, "sha")
+                .map(|s| s.chars().take(10).collect::<String>())
+                .unwrap_or_else(|| "planned".to_owned());
+            let mut ch_names = Vec::new();
+            if let Some(chs) = c.get("chapters").and_then(Value::as_array) {
+                for ch in chs {
+                    let lbl = get_str(ch, "label").unwrap_or("?");
+                    ch_names.push(lbl);
+                    if let Some(id) = ch.get("id").and_then(Value::as_u64) {
+                        chapter_labels.insert(id.to_string(), lbl.to_owned());
+                    }
+                }
+            }
+            let files_count = c
+                .get("files")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let msg = get_str(c, "message").unwrap_or("");
+            let subject = msg.lines().next().unwrap_or("").trim();
+            lines.push(format!(
+                "  commit {sha_part} chapters=[{}] ({files_count} file(s)): {subject}",
+                ch_names.join(", ")
+            ));
+            let trailers = extract_trailers(msg);
+            if !trailers.is_empty() {
+                lines.push(format!("    trailers: {}", trailers.join(", ")));
+            }
+        }
+
+        if let Some(collapsed) = value.get("collapsed_chapters").and_then(Value::as_object) {
+            if !collapsed.is_empty() {
+                let mut pairs = Vec::with_capacity(collapsed.len());
+                for (cid, sha_val) in collapsed {
+                    let sha_short: String = sha_val
+                        .as_str()
+                        .unwrap_or("?")
+                        .chars()
+                        .take(10)
+                        .collect();
+                    if let Some(lbl) = chapter_labels.get(cid) {
+                        pairs.push(format!("{lbl} (id {cid}) -> {sha_short}"));
+                    } else {
+                        pairs.push(format!("id {cid} -> {sha_short}"));
+                    }
+                }
+                lines.push(format!("  collapsed chapters: {}", pairs.join(", ")));
+            }
+        }
+        if let Some(compacted) = value.get("compacted_runs").and_then(Value::as_u64) {
+            if compacted > 0 {
+                lines.push(format!("  compacted runs: {compacted}"));
+            }
+        }
+        if value.get("live_worktree_preserved").and_then(Value::as_bool) == Some(true) {
+            lines.push("  live worktree: preserved".to_owned());
+        }
+        return lines.join("\n");
+    }
+
     if value.get("dry_run").and_then(Value::as_bool) == Some(true) {
         let from = value.get("from_lsn").cloned().unwrap_or(Value::Null);
         let to = value.get("to_lsn").cloned().unwrap_or(Value::Null);
@@ -1061,6 +1322,87 @@ fn format_daemon_start(value: &Value) -> String {
         return fallback(value);
     }
     lines.join("\n")
+}
+
+fn format_daemon_hub_start(value: &Value) -> String {
+    let mut lines = Vec::new();
+    if value.get("ready").and_then(Value::as_bool) == Some(true) {
+        lines.push("sheafd hub ready".to_owned());
+    }
+    if let Some(pid) = value.get("pid") {
+        lines.push(format!("pid:         {pid}"));
+    }
+    if let Some(socket) = get_str(value, "socket") {
+        lines.push(format!("socket:      {socket}"));
+    }
+    if let Some(idle) = value.get("idle_unload_s") {
+        lines.push(format!("idle_unload: {idle}s"));
+    }
+    if let Some(roots) = value.get("roots").and_then(Value::as_array) {
+        lines.push(format!("roots:       {}", roots.len()));
+        for r in roots {
+            if let Some(path) = get_str(r, "root") {
+                let state = get_str(r, "state").unwrap_or("?");
+                lines.push(format!("  {path} [{state}]"));
+            }
+        }
+    }
+    if lines.is_empty() {
+        return fallback(value);
+    }
+    lines.join("\n")
+}
+
+fn format_hub_status(value: &Value) -> String {
+    let Some(roots) = value.get("roots").and_then(Value::as_array) else {
+        return fallback(value);
+    };
+    let mut lines = Vec::new();
+    if let Some(pid) = value.get("pid") {
+        lines.push(format!("pid:         {pid}"));
+    }
+    if let Some(socket) = get_str(value, "socket") {
+        lines.push(format!("socket:      {socket}"));
+    }
+    if let Some(idle) = value.get("idle_unload_s") {
+        lines.push(format!("idle_unload: {idle}s"));
+    }
+    if roots.is_empty() {
+        lines.push("roots:       none".to_owned());
+    } else {
+        lines.push(format!("roots ({}):", roots.len()));
+        for r in roots {
+            let root = get_str(r, "root").unwrap_or("?");
+            let state = get_str(r, "state").unwrap_or("?");
+            let last_lsn = r.get("last_lsn").cloned().unwrap_or(Value::Null);
+            let conflicts = r.get("open_conflicts").cloned().unwrap_or(Value::Null);
+            let compat = get_str(r, "compat_socket").unwrap_or("-");
+            let idle_s = r.get("idle_s").and_then(Value::as_u64);
+            let idle_part = idle_s.map(|s| format!(", idle: {s}s")).unwrap_or_default();
+            let lease_part = if r.get("has_active_lease").and_then(Value::as_bool) == Some(true) {
+                ", active_lease: yes"
+            } else {
+                ""
+            };
+            lines.push(format!(
+                "  {root}  [state: {state}, last_lsn: {last_lsn}, open_conflicts: {conflicts}{idle_part}{lease_part}, compat_socket: {compat}]"
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
+fn format_hub_enroll(value: &Value) -> String {
+    let root = get_str(value, "root").unwrap_or("?");
+    let state = get_str(value, "state").unwrap_or("?");
+    let last_lsn = value.get("last_lsn").cloned().unwrap_or(Value::Null);
+    let compat = get_str(value, "compat_socket").unwrap_or("-");
+    format!("enrolled {root} [state: {state}, last_lsn: {last_lsn}, compat_socket: {compat}]")
+}
+
+fn format_hub_detach(value: &Value) -> String {
+    let root = get_str(value, "root").unwrap_or("?");
+    format!("detached {root}")
 }
 
 fn format_usage(value: &Value) -> String {
@@ -1352,5 +1694,132 @@ mod tests {
             }
         }));
         assert!(renew_out.contains("view \"v1\" lease renewed (id=lease-77, ttl=60s"), "{renew_out}");
+    }
+
+    #[test]
+    fn phase_b_reports_render_refresh_commit_log_folding_and_hub() {
+        let refresh_aborted = json!({
+            "root": "/repo",
+            "action": "refresh",
+            "name": "worker-1",
+            "view_id": 2,
+            "dry_run": false,
+            "aborted": true,
+            "refreshed_paths": ["clean.txt"],
+            "removed_paths": ["old.txt"],
+            "reset_paths": [],
+            "kept_diverged_paths": [],
+            "diverged": ["collide.txt"],
+            "unchanged_count": 5,
+            "from_lsn": 10,
+            "target_lsn": 14,
+        });
+        let refresh_out = format_view_refresh(&refresh_aborted);
+        assert!(refresh_out.contains("aborted"), "{refresh_out}");
+        assert!(refresh_out.contains("diverged: collide.txt"), "{refresh_out}");
+        assert!(refresh_out.contains("updated: clean.txt"), "{refresh_out}");
+        assert!(refresh_out.contains("removed: old.txt"), "{refresh_out}");
+        assert!(refresh_out.contains("5 unchanged"), "{refresh_out}");
+
+        let commit_out = format_commit(&json!({
+            "root": "/repo",
+            "committed": true,
+            "dry_run": false,
+            "mode": "stack",
+            "head": "0123456789abcdef0123456789abcdef01234567",
+            "sha": "0123456789abcdef0123456789abcdef01234567",
+            "branch": "main",
+            "frame_lsn": 20,
+            "commits": [
+                {
+                    "sha": "0123456789abcdef0123456789abcdef01234567",
+                    "frame_lsn": 20,
+                    "message": "feat: add parser\n\nSheaf-Chapter: c1\nSheaf-External-Ref: pr-42\n",
+                    "chapters": [{"id": 3, "label": "c1", "lsn": 8}],
+                    "files": ["parser.rs"]
+                }
+            ],
+            "collapsed_chapters": {"3": "0123456789abcdef0123456789abcdef01234567"},
+            "live_worktree_preserved": true
+        }));
+        assert!(commit_out.contains("0123456789"), "{commit_out}");
+        assert!(commit_out.contains("chapters=[c1]"), "{commit_out}");
+        assert!(commit_out.contains("Sheaf-Chapter: c1"), "{commit_out}");
+        assert!(commit_out.contains("Sheaf-External-Ref: pr-42"), "{commit_out}");
+        assert!(commit_out.contains("collapsed chapters: c1 (id 3) -> 0123456789"), "{commit_out}");
+        assert!(commit_out.contains("live worktree: preserved"), "{commit_out}");
+
+        let folded_log = format_log(&json!({
+            "entries": [
+                {
+                    "lsn": 20,
+                    "kind": "commit_frame",
+                    "sha": "0123456789abcdef0123456789abcdef01234567",
+                    "start_lsn": 1,
+                    "end_lsn": 18,
+                    "git_branch": "main",
+                    "message": "sheaf: squash 2 chapters\n\nSheaf-Chapter: c1\n",
+                    "collapsed_chapter_ids": [1, 2],
+                    "collapsed_chapter_labels": ["c1", "c2"],
+                    "folded": true,
+                    "metadata": { "committed_sheets": "3,4,5" }
+                }
+            ],
+            "total": 1,
+            "truncated": false
+        }));
+        assert!(folded_log.contains("0123456789"), "{folded_log}");
+        assert!(folded_log.contains("sheaf: squash 2 chapters"), "{folded_log}");
+        assert!(folded_log.contains("folded 2 chapter(s): c1, c2, 3 sheet(s)"), "{folded_log}");
+        assert!(folded_log.contains("--expand"), "{folded_log}");
+
+        let expanded_log = format_log(&json!({
+            "entries": [
+                {
+                    "lsn": 20,
+                    "kind": "commit_frame",
+                    "sha": "0123456789abcdef0123456789abcdef01234567",
+                    "git_branch": "main",
+                    "message": "sheaf: squash 2 chapters",
+                    "collapsed_chapter_ids": [1, 2],
+                    "collapsed_chapter_labels": ["c1", "c2"],
+                    "folded": false,
+                    "metadata": { "committed_sheets": "3,4,5" }
+                },
+                {
+                    "lsn": 8,
+                    "kind": "chapter",
+                    "id": 1,
+                    "label": "c1",
+                    "pinned": false,
+                    "collapsed": true,
+                    "commit_sha": "0123456789abcdef0123456789abcdef01234567"
+                }
+            ],
+            "total": 2,
+            "truncated": false
+        }));
+        assert!(!expanded_log.contains("--expand"), "{expanded_log}");
+        assert!(expanded_log.contains("expanded 2 chapter(s): c1, c2, 3 sheet(s)"), "{expanded_log}");
+        assert!(expanded_log.contains("[collapsed in 0123456789]"), "{expanded_log}");
+
+        let hub_st = format_hub_status(&json!({
+            "pid": 1234,
+            "socket": "/tmp/hub-v2.sock",
+            "idle_unload_s": 60,
+            "roots": [{
+                "root": "/repo",
+                "state": "armed",
+                "last_lsn": 42,
+                "open_conflicts": 1,
+                "idle_s": 12,
+                "compat_socket": "/tmp/compat.sock",
+                "has_active_lease": true
+            }]
+        }));
+        assert!(hub_st.contains("state: armed"), "{hub_st}");
+        assert!(hub_st.contains("last_lsn: 42"), "{hub_st}");
+        assert!(hub_st.contains("open_conflicts: 1"), "{hub_st}");
+        assert!(hub_st.contains("compat_socket: /tmp/compat.sock"), "{hub_st}");
     }
 }

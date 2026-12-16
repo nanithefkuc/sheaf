@@ -132,7 +132,20 @@ impl CliError {
 /// missing socket, refused connection, deadline, protocol-version refusal,
 /// malformed response, or other I/O failure.
 pub(crate) fn diagnose(root: &Path, err: &std::io::Error) -> CliError {
-    let endpoint = endpoint_display(root);
+    diagnose_endpoint(
+        &endpoint_display(root),
+        err,
+        "hint: start the daemon with `sheaf daemon start` (or run `sheafd run` yourself)",
+        "inspect .sheaf/run/sheafd.log",
+    )
+}
+
+pub(crate) fn diagnose_endpoint(
+    endpoint: &Path,
+    err: &std::io::Error,
+    absent_hint: &str,
+    timeout_log_hint: &str,
+) -> CliError {
     let message = err.to_string();
     let code = match err.kind() {
         std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => {
@@ -156,12 +169,10 @@ pub(crate) fn diagnose(root: &Path, err: &std::io::Error) -> CliError {
     #[cfg(windows)]
     let (label, target_kind) = ("endpoint", "endpoint");
     let hint = match code {
-        "daemon_not_running" => {
-            "\nhint: start the daemon with `sheaf daemon start` (or run `sheafd run` yourself)".to_string()
-        }
+        "daemon_not_running" if !absent_hint.is_empty() => format!("\n{absent_hint}"),
         "daemon_timeout" => {
             format!(
-                "\nhint: a daemon is listening on the control {target_kind} but did not answer before the deadline (daemon busy or stalled); inspect .sheaf/run/sheafd.log"
+                "\nhint: a daemon is listening on the control {target_kind} but did not answer before the deadline (daemon busy or stalled); {timeout_log_hint}"
             )
         }
         _ => String::new(),
@@ -172,11 +183,33 @@ pub(crate) fn diagnose(root: &Path, err: &std::io::Error) -> CliError {
             "cannot reach the sheaf daemon: {err}\n{label}: {}{hint}",
             endpoint.display()
         ),
-        endpoint_error_data(&endpoint),
+        endpoint_error_data(endpoint),
     )
 }
 
-fn endpoint_error_data(endpoint: &Path) -> serde_json::Value {
+pub(crate) fn client_error_to_cli(
+    endpoint: &Path,
+    err: sheaf_protocol::ClientError,
+    absent_hint: &str,
+    timeout_log_hint: &str,
+) -> CliError {
+    match err {
+        sheaf_protocol::ClientError::Rpc(rpc) => CliError::from_rpc(rpc),
+        sheaf_protocol::ClientError::Io(io_err) => {
+            diagnose_endpoint(endpoint, &io_err, absent_hint, timeout_log_hint)
+        }
+        sheaf_protocol::ClientError::Codec(serde_err) => CliError::with_data(
+            "malformed_response",
+            format!(
+                "malformed response from {}: {serde_err}",
+                endpoint.display()
+            ),
+            endpoint_error_data(endpoint),
+        ),
+    }
+}
+
+pub(crate) fn endpoint_error_data(endpoint: &Path) -> serde_json::Value {
     #[cfg(unix)]
     {
         json!({ "socket": endpoint.display().to_string() })

@@ -264,3 +264,83 @@ fn dropping_watcher_releases_directory_handle() {
     drop(dir);
     assert!(!path.exists(), "TempDir should delete cleanly after WatcherBackend drop");
 }
+
+#[test]
+fn fast_queue_barrier_flushes_immediately_without_settle_or_walk() {
+    use std::time::Instant;
+
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join(".gitignore"), b"untouched.log\n");
+    write(&dir.path().join("untouched.log"), b"LOG");
+
+    let mut w = backend(dir.path(), opts(60_000, 60_000));
+    let mut sink = RecordingSink::default();
+    w.reconcile(&mut sink).unwrap();
+    sink.events.clear();
+
+    // Flip .gitignore (which schedules a deferred walk) and write a tracked file.
+    fs::write(dir.path().join(".gitignore"), b"").unwrap();
+    write(&dir.path().join("fresh.txt"), b"FRESH");
+    thread::sleep(Duration::from_millis(50));
+
+    let started = Instant::now();
+    w.fast_queue_barrier(&mut sink).unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "fast_queue_barrier must flush without waiting 60s settle_ms"
+    );
+    assert!(sink.events.iter().any(
+        |e| matches!(e, CaptureEvent::Upsert { path, bytes, .. } if path == Path::new("fresh.txt") && bytes == b"FRESH")
+    ));
+    assert!(!sink.events.iter().any(
+        |e| matches!(e, CaptureEvent::Upsert { path, .. } if path == Path::new("untouched.log"))
+    ));
+
+    // A full mutation_barrier runs reconcile_walk and catches untouched.log.
+    sink.events.clear();
+    w.mutation_barrier(&mut sink).unwrap();
+    assert!(sink.events.iter().any(
+        |e| matches!(e, CaptureEvent::Upsert { path, bytes, .. } if path == Path::new("untouched.log") && bytes == b"LOG")
+    ));
+}
+
+#[test]
+fn sync_observed_path_prevents_duplicate_events_on_barriers() {
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("existing.txt"), b"v0");
+
+    let mut w = backend(dir.path(), opts(60_000, 500));
+    let mut sink = RecordingSink::default();
+    w.reconcile(&mut sink).unwrap();
+    sink.events.clear();
+
+    let sub = dir.path().join("sub");
+    fs::create_dir(&sub).unwrap();
+    w.sync_observed_path(Path::new("sub")).unwrap();
+
+    let nested = sub.join("synced.txt");
+    fs::write(&nested, b"v1").unwrap();
+    w.sync_observed_path(Path::new("sub/synced.txt")).unwrap();
+    fs::write(&nested, b"v2").unwrap();
+    w.sync_observed_path(Path::new("./sub/synced.txt")).unwrap();
+
+    w.fast_queue_barrier(&mut sink).unwrap();
+    w.reconcile(&mut sink).unwrap();
+    w.mutation_barrier(&mut sink).unwrap();
+    assert!(
+        sink.events.is_empty(),
+        "synced create/modify must produce 0 events: {:?}",
+        sink.events
+    );
+
+    fs::remove_file(&nested).unwrap();
+    w.sync_observed_path(Path::new("sub/synced.txt")).unwrap();
+    w.fast_queue_barrier(&mut sink).unwrap();
+    w.reconcile(&mut sink).unwrap();
+    w.mutation_barrier(&mut sink).unwrap();
+    assert!(
+        sink.events.is_empty(),
+        "synced delete must produce 0 events: {:?}",
+        sink.events
+    );
+}

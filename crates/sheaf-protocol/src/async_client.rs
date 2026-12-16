@@ -13,9 +13,11 @@ use tokio::net::UnixStream;
 use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::dto::{
-    ChapterParams, ChapterResult, EmptyParams, LogParams, LogResult, ReconcileResult,
-    RegisterSessionParams, RegisterSessionResult, RewindParams, RewindResult, StatusCompactResult,
-    StatusParams, ToggleParams, ToggleResult, ViewActionResult, ViewParams,
+    AttributionLeaseParams, AttributionLeaseResult, ChapterParams, ChapterResult, EmptyParams,
+    LogParams, LogResult, ReconcileAndAttributeParams, ReconcileAndAttributeResult,
+    ReconcileResult, RegisterSessionParams, RegisterSessionResult, RewindParams, RewindResult,
+    StatusCompactResult, StatusParams, ToggleParams, ToggleResult, UndoBatchParams,
+    UndoBatchResult, ViewActionResult, ViewParams,
 };
 use crate::{
     ClientError, DEADLINE, MAX_FRAME_BYTES, Request, Response, decode_response_line,
@@ -31,11 +33,8 @@ pub struct AsyncClient {
 }
 
 impl AsyncClient {
-    /// Connects to the daemon control socket under `root` with a [`DEADLINE`] timeout.
-    pub async fn connect(root: impl AsRef<Path>) -> io::Result<Self> {
-        let root = root.as_ref().to_path_buf();
-        let path = socket_path(&root);
-        let stream = timeout(DEADLINE, UnixStream::connect(&path))
+    async fn connect_unix_path(path: &Path, root: PathBuf) -> io::Result<Self> {
+        let stream = timeout(DEADLINE, UnixStream::connect(path))
             .await
             .map_err(|_| {
                 io::Error::new(
@@ -49,6 +48,20 @@ impl AsyncClient {
             next_id: 1,
             root,
         })
+    }
+
+    /// Connects to the daemon control socket under `root` with a [`DEADLINE`] timeout.
+    pub async fn connect(root: impl AsRef<Path>) -> io::Result<Self> {
+        let root = root.as_ref().to_path_buf();
+        let path = socket_path(&root);
+        Self::connect_unix_path(&path, root).await
+    }
+
+    /// Connects directly to a control socket path (such as [`crate::hub_socket_path`])
+    /// with a [`DEADLINE`] timeout.
+    pub async fn connect_path(path: impl AsRef<Path>) -> io::Result<Self> {
+        let path = path.as_ref();
+        Self::connect_unix_path(path, path.to_path_buf()).await
     }
 
     /// The store root this client is connected to.
@@ -156,6 +169,30 @@ impl AsyncClient {
     /// Calls `log`.
     pub async fn log(&mut self, params: &LogParams) -> Result<LogResult, ClientError> {
         self.call_method("log", params).await
+    }
+
+    /// Calls `reconcile_and_attribute`.
+    pub async fn reconcile_and_attribute(
+        &mut self,
+        params: &ReconcileAndAttributeParams,
+    ) -> Result<ReconcileAndAttributeResult, ClientError> {
+        self.call_method("reconcile_and_attribute", params).await
+    }
+
+    /// Calls `attribution_lease`.
+    pub async fn attribution_lease(
+        &mut self,
+        params: &AttributionLeaseParams,
+    ) -> Result<AttributionLeaseResult, ClientError> {
+        self.call_method("attribution_lease", params).await
+    }
+
+    /// Calls `undo_batch`.
+    pub async fn undo_batch(
+        &mut self,
+        params: &UndoBatchParams,
+    ) -> Result<UndoBatchResult, ClientError> {
+        self.call_method("undo_batch", params).await
     }
 }
 
@@ -380,6 +417,86 @@ mod tests {
             let err2 = client.reconcile().await.unwrap_err();
             assert!(matches!(err2, ClientError::Io(ref e) if e.kind() == io::ErrorKind::InvalidData && e.to_string().contains("protocol version mismatch")));
 
+            server.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn async_client_connect_path_and_phase_b_wrappers() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("hub-v2.sock");
+            let listener = UnixListener::bind(&sock).unwrap();
+
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (reader_half, mut writer_half) = stream.into_split();
+                let mut reader = tokio::io::BufReader::new(reader_half);
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.unwrap() > 0 {
+                    let req: Request = serde_json::from_str(&line).unwrap();
+                    let resp = match req.method.as_str() {
+                        "reconcile_and_attribute" => Response::ok(
+                            req.id,
+                            serde_json::json!({
+                                "root": "/a",
+                                "attributed_sheets": [9],
+                                "attributed_paths": ["a.rs"]
+                            }),
+                        ),
+                        "attribution_lease" => Response::ok(
+                            req.id,
+                            serde_json::json!({
+                                "root": "/a",
+                                "action": "status",
+                                "active": true,
+                                "trusted": true
+                            }),
+                        ),
+                        "undo_batch" => Response::ok(
+                            req.id,
+                            serde_json::json!({
+                                "dry_run": true,
+                                "results": []
+                            }),
+                        ),
+                        other => Response::err(req.id, crate::codes::METHOD_NOT_FOUND, other, None),
+                    };
+                    let mut wire = serde_json::to_vec(&resp).unwrap();
+                    wire.push(b'\n');
+                    writer_half.write_all(&wire).await.unwrap();
+                    writer_half.flush().await.unwrap();
+                    line.clear();
+                }
+            });
+
+            let mut client = AsyncClient::connect_path(&sock).await.unwrap();
+            assert_eq!(client.root(), sock.as_path());
+
+            let rec = client
+                .reconcile_and_attribute(&ReconcileAndAttributeParams::new("agent", vec![]))
+                .await
+                .unwrap();
+            assert_eq!(rec.attributed_sheets, vec![9]);
+
+            let lease = client
+                .attribution_lease(&AttributionLeaseParams::new("status"))
+                .await
+                .unwrap();
+            assert!(lease.active);
+
+            let batch = client
+                .undo_batch(&UndoBatchParams::new(vec![]))
+                .await
+                .unwrap();
+            assert!(batch.dry_run);
+
+            drop(client);
             server.await.unwrap();
         });
     }

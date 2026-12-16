@@ -66,8 +66,9 @@ pub fn check_plan_authorization_with_extra_sheets(
         if let Some(file) = timeline.sheet_file(sheet_id) {
             if let Some(dag) = timeline.file_dag(file) {
                 if let Some(sheet) = dag.get(sheet_id) {
+                    let effective_actor = timeline.sheet_effective_actor(sheet);
                     let name = actors
-                        .name(sheet.actor)
+                        .name(effective_actor)
                         .unwrap_or("unknown")
                         .to_owned();
                     involved.insert(name.clone());
@@ -254,6 +255,11 @@ pub fn dry_run_plan_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+    use sheaf_core::blob::MemBlobs;
+    use sheaf_core::dirop::RelPath;
+    use sheaf_core::timeline::{PlanCtx, Target, Timeline};
+    use sheaf_store::record::{AnnotationRecord, AnnotationTarget};
 
     #[test]
     fn actor_allowed_matches_self_wildcard_and_literal() {
@@ -262,5 +268,99 @@ mod tests {
         assert!(actor_allowed("human", Some("agent/claude"), &["self".into(), "human".into()]));
         assert!(actor_allowed("agent/codex", Some("agent/claude"), &["agent/*".into()]));
         assert!(actor_allowed("anything", None, &["*".into()]));
+    }
+
+    #[test]
+    fn check_plan_authorization_respects_annotated_effective_actor() {
+        let mut blobs = MemBlobs::default();
+        let mut tl = Timeline::new();
+        let unknown = tl.intern_actor("unknown");
+        let human = tl.intern_actor("human");
+
+        // 1. Watcher-captured edit by "unknown" on a.txt.
+        let p_a1 = {
+            let ctx = PlanCtx::new(tl.last_lsn() + 1).with_blobs(&blobs);
+            tl.plan_capture(0, &RelPath::new("a.txt").unwrap(), b"base\n", false, 0o644, human, None, None, &ctx)
+                .unwrap()
+        };
+        for (h, b) in &p_a1.blobs {
+            blobs.0.insert(*h, b.clone());
+        }
+        tl.commit_planned(p_a1.clone(), &blobs).unwrap();
+
+        let p_a2 = {
+            let ctx = PlanCtx::new(tl.last_lsn() + 1).with_blobs(&blobs);
+            tl.plan_capture(0, &RelPath::new("a.txt").unwrap(), b"base\nagent\n", false, 0o644, unknown, None, None, &ctx)
+                .unwrap()
+        };
+        for (h, b) in &p_a2.blobs {
+            blobs.0.insert(*h, b.clone());
+        }
+        tl.commit_planned(p_a2.clone(), &blobs).unwrap();
+        let s_unknown = p_a2.sheets[0].id;
+
+        // Before annotation: agent/codex is refused under may_undo_actors = ["self"].
+        let undo_a2 = {
+            let ctx = PlanCtx::new(tl.last_lsn() + 1).with_blobs(&blobs);
+            tl.plan_undo(0, &Target::Sheets(vec![s_unknown]), &ctx).unwrap()
+        };
+        let err = check_plan_authorization(
+            &tl,
+            &undo_a2,
+            Some("agent/codex"),
+            &["self".into()],
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, codes::FORBIDDEN);
+
+        // Retroactively annotate s_unknown -> agent/codex.
+        tl.apply_annotation(AnnotationRecord {
+            target: AnnotationTarget::Sheets([s_unknown].into_iter().collect()),
+            external_ref: None,
+            metadata: BTreeMap::from([("actor".to_owned(), "agent/codex".to_owned())]),
+        });
+
+        let ok = check_plan_authorization(
+            &tl,
+            &undo_a2,
+            Some("agent/codex"),
+            &["self".into()],
+            true,
+        )
+        .unwrap();
+        assert_eq!(ok.actors_involved, vec!["agent/codex"]);
+
+        // Foreign agent is still refused.
+        let err_other = check_plan_authorization(
+            &tl,
+            &undo_a2,
+            Some("agent/other"),
+            &["self".into()],
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err_other.code, codes::FORBIDDEN);
+
+        // Attempt to override known "human" sheet via annotation must not bypass auth.
+        let s_human = p_a1.sheets[0].id;
+        tl.apply_annotation(AnnotationRecord {
+            target: AnnotationTarget::Sheets([s_human].into_iter().collect()),
+            external_ref: None,
+            metadata: BTreeMap::from([("actor".to_owned(), "agent/codex".to_owned())]),
+        });
+        let undo_a1 = {
+            let ctx = PlanCtx::new(tl.last_lsn() + 1).with_blobs(&blobs);
+            tl.plan_undo(0, &Target::Sheets(vec![s_human]), &ctx).unwrap()
+        };
+        let err_human = check_plan_authorization(
+            &tl,
+            &undo_a1,
+            Some("agent/codex"),
+            &["self".into()],
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err_human.code, codes::FORBIDDEN);
     }
 }

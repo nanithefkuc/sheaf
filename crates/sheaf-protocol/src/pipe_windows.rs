@@ -17,11 +17,13 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
-use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, INFINITE, ResetEvent, WaitForSingleObject,
+};
 
 use crate::{
     DEADLINE, MAX_ENDPOINT_BYTES, Request, Response, WindowsEndpoint, decode_response_line,
-    encode_request_line, endpoint_file_path, read_frame_buffered_with_deadline,
+    encode_request_line, endpoint_file_path, read_frame_buffered_with_opt_deadline,
     read_frame_with_deadline,
 };
 
@@ -48,9 +50,8 @@ fn pipe_exists(pipe_name: &str) -> bool {
     io::Error::last_os_error().raw_os_error() != Some(ERROR_FILE_NOT_FOUND as i32)
 }
 
-fn read_validated_endpoint(root: &Path) -> io::Result<WindowsEndpoint> {
-    let ep_path = endpoint_file_path(root);
-    let meta = std::fs::symlink_metadata(&ep_path)?;
+fn read_validated_endpoint_file(ep_path: &Path) -> io::Result<WindowsEndpoint> {
+    let meta = std::fs::symlink_metadata(ep_path)?;
     if meta.len() as usize > MAX_ENDPOINT_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -60,7 +61,7 @@ fn read_validated_endpoint(root: &Path) -> io::Result<WindowsEndpoint> {
             ),
         ));
     }
-    let bytes = std::fs::read(&ep_path)?;
+    let bytes = std::fs::read(ep_path)?;
     WindowsEndpoint::from_bytes(&bytes).map_err(|err| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -90,11 +91,11 @@ pub fn probe_endpoint_absent(root: &Path) -> bool {
 struct OverlappedPipe {
     handle: OwnedHandle,
     event: OwnedHandle,
-    deadline: Instant,
+    deadline: Option<Instant>,
 }
 
 impl OverlappedPipe {
-    fn new(handle: OwnedHandle, deadline: Instant) -> io::Result<Self> {
+    fn new(handle: OwnedHandle, deadline: Option<Instant>) -> io::Result<Self> {
         let raw_ev = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
         if raw_ev.is_null() {
             return Err(io::Error::last_os_error());
@@ -108,48 +109,63 @@ impl OverlappedPipe {
         })
     }
 
-    fn set_deadline(&mut self, deadline: Instant) {
+    fn set_deadline(&mut self, deadline: Option<Instant>) {
         self.deadline = deadline;
     }
 
     fn remaining_ms(&self) -> io::Result<u32> {
+        let Some(deadline) = self.deadline else {
+            return Ok(INFINITE);
+        };
         let now = Instant::now();
-        if now >= self.deadline {
+        if now >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "control pipe operation exceeded deadline",
             ));
         }
-        let ms = self.deadline.saturating_duration_since(now).as_millis();
+        let ms = deadline.saturating_duration_since(now).as_millis();
         Ok(u32::try_from(ms).unwrap_or(u32::MAX - 1).min(u32::MAX - 1))
+    }
+
+    fn cancel_or_collect(&self, ov: &mut OVERLAPPED) -> Option<u32> {
+        let mut completed_bytes = 0u32;
+        let completed = unsafe {
+            CancelIoEx(self.handle.as_raw_handle() as HANDLE, ov);
+            GetOverlappedResult(
+                self.handle.as_raw_handle() as HANDLE,
+                ov,
+                &mut completed_bytes,
+                1,
+            )
+        };
+        (completed != 0).then_some(completed_bytes)
     }
 
     fn wait_and_complete(&self, ov: &mut OVERLAPPED) -> io::Result<u32> {
         let wait_ms = match self.remaining_ms() {
             Ok(ms) => ms,
             Err(err) => {
-                unsafe {
-                    CancelIoEx(self.handle.as_raw_handle() as HANDLE, ov);
-                    let mut dummy = 0u32;
-                    GetOverlappedResult(self.handle.as_raw_handle() as HANDLE, ov, &mut dummy, 1);
+                if let Some(bytes) = self.cancel_or_collect(ov) {
+                    return Ok(bytes);
                 }
                 return Err(err);
             }
         };
         let wait = unsafe { WaitForSingleObject(self.event.as_raw_handle() as HANDLE, wait_ms) };
         if wait != WAIT_OBJECT_0 {
-            unsafe {
-                CancelIoEx(self.handle.as_raw_handle() as HANDLE, ov);
-                let mut dummy = 0u32;
-                GetOverlappedResult(self.handle.as_raw_handle() as HANDLE, ov, &mut dummy, 1);
-            }
+            let wait_err = io::Error::last_os_error();
+            let completed = self.cancel_or_collect(ov);
             if wait == WAIT_TIMEOUT {
+                if let Some(bytes) = completed {
+                    return Ok(bytes);
+                }
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "control pipe operation exceeded deadline",
                 ));
             }
-            return Err(io::Error::last_os_error());
+            return Err(wait_err);
         }
         let mut transferred = 0u32;
         let ok = unsafe {
@@ -291,7 +307,11 @@ impl Write for OverlappedPipe {
 }
 
 fn connect_pipe_handle(root: &Path, deadline: Instant) -> io::Result<OwnedHandle> {
-    let ep = read_validated_endpoint(root)?;
+    connect_pipe_handle_at(&endpoint_file_path(root), deadline)
+}
+
+fn connect_pipe_handle_at(ep_path: &Path, deadline: Instant) -> io::Result<OwnedHandle> {
+    let ep = read_validated_endpoint_file(ep_path)?;
     let wide_pipe = to_wide_nul(&ep.pipe)?;
 
     loop {
@@ -351,9 +371,14 @@ pub type PersistentPipe = WindowsPersistentPipe;
 impl WindowsPersistentPipe {
     /// Connects to the Windows named pipe advertised at `root` under [`DEADLINE`].
     pub fn connect(root: &Path) -> io::Result<Self> {
+        Self::connect_path(&endpoint_file_path(root))
+    }
+
+    /// Connects directly to the Windows named pipe advertised by `ep_path` under [`DEADLINE`].
+    pub fn connect_path(ep_path: &Path) -> io::Result<Self> {
         let deadline = Instant::now() + DEADLINE;
-        let handle = connect_pipe_handle(root, deadline)?;
-        let pipe = OverlappedPipe::new(handle, deadline)?;
+        let handle = connect_pipe_handle_at(ep_path, deadline)?;
+        let pipe = OverlappedPipe::new(handle, Some(deadline))?;
         Ok(Self {
             pipe,
             read_buf: Vec::new(),
@@ -372,12 +397,13 @@ impl WindowsPersistentPipe {
         budget: Duration,
     ) -> io::Result<Response> {
         let deadline = Instant::now() + budget;
-        self.pipe.set_deadline(deadline);
+        self.pipe.set_deadline(Some(deadline));
         let wire = encode_request_line(request)?;
         self.pipe.write_all(&wire)?;
         self.pipe.flush()?;
 
-        let line = read_frame_buffered_with_deadline(&mut self.pipe, &mut self.read_buf, deadline)?;
+        let line =
+            read_frame_buffered_with_opt_deadline(&mut self.pipe, &mut self.read_buf, Some(deadline))?;
         let response = decode_response_line(&line)?;
         if response.id != request.id {
             return Err(io::Error::new(
@@ -389,6 +415,19 @@ impl WindowsPersistentPipe {
             ));
         }
         Ok(response)
+    }
+
+    pub(crate) fn read_frame_with_timeout(
+        &mut self,
+        timeout: Option<Duration>,
+    ) -> io::Result<Vec<u8>> {
+        let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
+        self.pipe.set_deadline(deadline);
+        read_frame_buffered_with_opt_deadline(&mut self.pipe, &mut self.read_buf, deadline)
+    }
+
+    pub(crate) fn read_buf_is_empty(&self) -> bool {
+        self.read_buf.is_empty()
     }
 }
 
@@ -403,7 +442,7 @@ pub(crate) fn call_with_deadline(
 ) -> io::Result<Response> {
     let deadline = Instant::now() + budget;
     let handle = connect_pipe_handle(root, deadline)?;
-    let mut pipe = OverlappedPipe::new(handle, deadline)?;
+    let mut pipe = OverlappedPipe::new(handle, Some(deadline))?;
     let wire = encode_request_line(request)?;
     pipe.write_all(&wire)?;
     pipe.flush()?;

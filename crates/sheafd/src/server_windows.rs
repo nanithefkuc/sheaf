@@ -7,6 +7,7 @@
 //! invokes `dispatch` synchronously on the store-owner thread (preserving
 //! strict single-writer serialization).
 
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -18,8 +19,8 @@ use std::time::{Duration, Instant};
 
 use sheaf_core::blob::{hash_bytes, hash_hex};
 use sheaf_protocol::{
-    DEADLINE, MAX_FRAME_BYTES, PROTOCOL_VERSION, Request, Response, WindowsEndpoint, codes,
-    endpoint_file_path, write_frame,
+    DEADLINE, MAX_FRAME_BYTES, PROTOCOL_VERSION, Request, Response, StreamEvent, WindowsEndpoint,
+    codes, endpoint_file_path, write_frame,
 };
 use sheaf_store::fs::{Fs, PublishMode, RealFs, publish_file};
 use windows_sys::Win32::Foundation::{
@@ -50,25 +51,105 @@ use windows_sys::Win32::System::Threading::{
     WaitForMultipleObjects,
 };
 
+use super::{SubscribeFilter, push_bounded_stream_event};
 use crate::error::DaemonError;
 
 /// Maximum idle duration between requests on a persistent named-pipe connection.
 pub const IDLE_CONN_TIMEOUT: Duration = Duration::from_secs(300);
 
-const MAX_ACTIVE_WORKERS: usize = 8;
-const MAX_PIPE_INSTANCES: u32 = 16;
+const MAX_ACTIVE_WORKERS: usize = 32;
+const MAX_PIPE_INSTANCES: u32 = 32;
 const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
 const READ_CHUNK_BYTES: usize = 8192;
+
+struct SubscriberChannel {
+    filter: SubscribeFilter,
+    queue: Mutex<VecDeque<StreamEvent>>,
+    notify_event: OwnedHandle,
+}
+
+impl SubscriberChannel {
+    fn new(filter: SubscribeFilter) -> io::Result<Self> {
+        let raw_ev = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if raw_ev.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let notify_event =
+            unsafe { OwnedHandle::from_raw_handle(raw_ev as std::os::windows::io::RawHandle) };
+        Ok(Self {
+            filter,
+            queue: Mutex::new(VecDeque::new()),
+            notify_event,
+        })
+    }
+
+    fn push_event(&self, event: &StreamEvent) {
+        if !self.filter.matches(event) {
+            return;
+        }
+        let mut q = self.queue.lock().unwrap();
+        push_bounded_stream_event(&mut q, event);
+        unsafe {
+            SetEvent(self.notify_event.as_raw_handle() as HANDLE);
+        }
+    }
+
+    fn pop_all(&self) -> Vec<StreamEvent> {
+        let mut q = self.queue.lock().unwrap();
+        unsafe {
+            ResetEvent(self.notify_event.as_raw_handle() as HANDLE);
+        }
+        q.drain(..).collect()
+    }
+}
+
+struct ControlReply {
+    response: Response,
+    subscriber: Option<Arc<SubscriberChannel>>,
+}
 
 pub(crate) struct PendingControl {
     pub request: Request,
     pub conn_id: u64,
-    reply_tx: mpsc::SyncSender<Response>,
+    reply_tx: mpsc::SyncSender<ControlReply>,
+    subscribers: Arc<Mutex<BTreeMap<u64, Arc<SubscriberChannel>>>>,
 }
 
 impl PendingControl {
-    pub(crate) fn reply(self, response: Response) {
-        let _ = self.reply_tx.send(response);
+    pub(crate) fn reply(self, mut response: Response) {
+        let subscriber = if self.request.method == "subscribe" && response.error.is_none() {
+            match SubscribeFilter::from_json(&self.request.params) {
+                Ok(filter) => match SubscriberChannel::new(filter) {
+                    Ok(ch) => {
+                        let ch = Arc::new(ch);
+                        self.subscribers
+                            .lock()
+                            .unwrap()
+                            .insert(self.conn_id, ch.clone());
+                        Some(ch)
+                    }
+                    Err(err) => {
+                        response = Response::err(
+                            self.request.id,
+                            codes::INTERNAL,
+                            format!("failed to create subscriber event: {err}"),
+                            None,
+                        );
+                        None
+                    }
+                },
+                Err(err) => {
+                    response = Response::err(self.request.id, codes::INVALID_PARAMS, err, None);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let _ = self.reply_tx.send(ControlReply {
+            response,
+            subscriber,
+        });
     }
 }
 
@@ -108,12 +189,13 @@ impl Drop for OwnedSecurityDescriptor {
 }
 
 /// The bound Windows control listener: the named-pipe server threads and the
-/// `.sheaf/run/control-v2.endpoint` discovery file.
+/// endpoint discovery file (`.sheaf/run/control-v2.endpoint` or custom hub path).
 pub struct ControlServer {
     endpoint: WindowsEndpoint,
     endpoint_path: PathBuf,
     req_rx: Mutex<mpsc::Receiver<PendingControl>>,
     conn_closed_rx: Mutex<mpsc::Receiver<u64>>,
+    subscribers: Arc<Mutex<BTreeMap<u64, Arc<SubscriberChannel>>>>,
     shutdown_flag: Arc<AtomicBool>,
     shutdown_event: Arc<OwnedHandle>,
     acceptor: Mutex<Option<JoinHandle<()>>>,
@@ -128,10 +210,33 @@ impl ControlServer {
         let run_dir = root.join(".sheaf").join("run");
         std::fs::create_dir_all(&run_dir)?;
         let endpoint_path = endpoint_file_path(root);
+        let canonical = root.canonicalize()?;
+        Self::bind_endpoint_at(endpoint_path, &canonical)
+    }
+
+    /// Binds a user-restricted local named pipe and atomically publishes
+    /// the endpoint discovery file at `path` (e.g. `hub-v2.endpoint`).
+    pub fn bind_path(path: &Path) -> Result<Self, DaemonError> {
+        let parent = path.parent().ok_or_else(|| {
+            DaemonError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "control endpoint path must have a parent directory",
+            ))
+        })?;
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let seed_path = match (parent.canonicalize(), path.file_name()) {
+            (Ok(canon_parent), Some(name)) => canon_parent.join(name),
+            _ => path.to_path_buf(),
+        };
+        Self::bind_endpoint_at(path.to_path_buf(), &seed_path)
+    }
+
+    fn bind_endpoint_at(endpoint_path: PathBuf, seed_path: &Path) -> Result<Self, DaemonError> {
         cleanup_stale_endpoint(&endpoint_path)?;
 
-        let canonical = root.canonicalize()?;
-        let root_hash = hash_hex(&hash_bytes(canonical.to_string_lossy().as_bytes()));
+        let root_hash = hash_hex(&hash_bytes(seed_path.to_string_lossy().as_bytes()));
         let root_id = &root_hash[..32];
         let instance = random_hex_32()?;
         let endpoint = WindowsEndpoint::new(root_id, instance, std::process::id())
@@ -155,6 +260,7 @@ impl ControlServer {
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let (req_tx, req_rx) = mpsc::sync_channel::<PendingControl>(32);
         let (conn_closed_tx, conn_closed_rx) = mpsc::channel::<u64>();
+        let subscribers = Arc::new(Mutex::new(BTreeMap::new()));
         let active_workers = Arc::new(AtomicUsize::new(0));
 
         let acceptor = spawn_acceptor(AcceptorConfig {
@@ -163,6 +269,7 @@ impl ControlServer {
             sddl,
             req_tx,
             conn_closed_tx,
+            subscribers: subscribers.clone(),
             shutdown_flag: shutdown_flag.clone(),
             shutdown_event: shutdown_event.clone(),
             active_workers,
@@ -179,6 +286,7 @@ impl ControlServer {
             endpoint_path,
             req_rx: Mutex::new(req_rx),
             conn_closed_rx: Mutex::new(conn_closed_rx),
+            subscribers,
             shutdown_flag,
             shutdown_event,
             acceptor: Mutex::new(Some(acceptor)),
@@ -195,12 +303,49 @@ impl ControlServer {
         self.req_rx.lock().unwrap().try_recv().ok()
     }
 
+    /// Number of connected pipe clients currently in streaming `subscribe` mode.
+    pub fn subscriber_count(&self) -> usize {
+        self.subscribers.lock().unwrap().len()
+    }
+
+    /// Non-blockingly queues `event` for every matching pipe subscriber and signals
+    /// their worker threads without blocking the main dispatch thread.
+    pub fn emit_stream_event(&mut self, event: &StreamEvent) {
+        let channels: Vec<Arc<SubscriberChannel>> = {
+            let guard = self.subscribers.lock().unwrap();
+            guard.values().cloned().collect()
+        };
+        for ch in channels {
+            ch.push_event(event);
+        }
+    }
+
     /// Drains connection IDs for all client pipe workers that have exited.
-    pub fn drain_closed_conns(&self) -> Vec<u64> {
+    pub fn drain_closed_conns(&mut self) -> Vec<u64> {
         let mut closed = Vec::new();
         let rx = self.conn_closed_rx.lock().unwrap();
         while let Ok(conn_id) = rx.try_recv() {
             closed.push(conn_id);
+        }
+        if !closed.is_empty() {
+            let mut subs = self.subscribers.lock().unwrap();
+            for cid in &closed {
+                subs.remove(cid);
+            }
+        }
+        closed
+    }
+
+    /// Serves all currently pending control requests on the caller's thread with
+    /// connection IDs and returns any closed connection IDs.
+    pub fn service_clients(
+        &mut self,
+        dispatch: &mut dyn FnMut(&Request, u64) -> Response,
+    ) -> Vec<u64> {
+        let closed = self.drain_closed_conns();
+        while let Some(pending) = self.try_recv() {
+            let response = dispatch(&pending.request, pending.conn_id);
+            pending.reply(response);
         }
         closed
     }
@@ -265,6 +410,7 @@ struct AcceptorConfig {
     sddl: String,
     req_tx: mpsc::SyncSender<PendingControl>,
     conn_closed_tx: mpsc::Sender<u64>,
+    subscribers: Arc<Mutex<BTreeMap<u64, Arc<SubscriberChannel>>>>,
     shutdown_flag: Arc<AtomicBool>,
     shutdown_event: Arc<OwnedHandle>,
     active_workers: Arc<AtomicUsize>,
@@ -380,6 +526,7 @@ fn acceptor_loop(cfg: AcceptorConfig) {
         next_conn_id += 1;
         let req_tx = cfg.req_tx.clone();
         let conn_closed_tx = cfg.conn_closed_tx.clone();
+        let subscribers = cfg.subscribers.clone();
         let shutdown_flag = cfg.shutdown_flag.clone();
         let shutdown_event = cfg.shutdown_event.clone();
         let active = cfg.active_workers.clone();
@@ -390,9 +537,11 @@ fn acceptor_loop(cfg: AcceptorConfig) {
                     active: Arc<AtomicUsize>,
                     conn_id: u64,
                     conn_closed_tx: mpsc::Sender<u64>,
+                    subscribers: Arc<Mutex<BTreeMap<u64, Arc<SubscriberChannel>>>>,
                 }
                 impl Drop for WorkerGuard {
                     fn drop(&mut self) {
+                        self.subscribers.lock().unwrap().remove(&self.conn_id);
                         self.active.fetch_sub(1, Ordering::AcqRel);
                         let _ = self.conn_closed_tx.send(self.conn_id);
                     }
@@ -401,8 +550,16 @@ fn acceptor_loop(cfg: AcceptorConfig) {
                     active,
                     conn_id,
                     conn_closed_tx,
+                    subscribers: subscribers.clone(),
                 };
-                serve_pipe_worker(conn_id, pipe, req_tx, shutdown_flag, shutdown_event);
+                serve_pipe_worker(
+                    conn_id,
+                    pipe,
+                    req_tx,
+                    subscribers,
+                    shutdown_flag,
+                    shutdown_event,
+                );
             });
         if let Err(err) = spawn {
             cfg.active_workers.fetch_sub(1, Ordering::AcqRel);
@@ -698,37 +855,47 @@ fn handle_pipe_frame(
     conn_id: u64,
     frame: &[u8],
     req_tx: &mpsc::SyncSender<PendingControl>,
+    subscribers: &Arc<Mutex<BTreeMap<u64, Arc<SubscriberChannel>>>>,
     shutdown_flag: &AtomicBool,
-) -> Response {
+) -> ControlReply {
     if frame.is_empty() {
-        return Response::err(
-            0,
-            codes::INVALID_PARAMS,
-            "control frame must not be empty",
-            None,
-        );
+        return ControlReply {
+            response: Response::err(
+                0,
+                codes::INVALID_PARAMS,
+                "control frame must not be empty",
+                None,
+            ),
+            subscriber: None,
+        };
     }
     let request = match serde_json::from_slice::<Request>(frame) {
         Ok(request) => request,
         Err(err) => {
-            return Response::err(
-                0,
-                codes::INVALID_PARAMS,
-                format!("malformed control request: {err}"),
-                None,
-            );
+            return ControlReply {
+                response: Response::err(
+                    0,
+                    codes::INVALID_PARAMS,
+                    format!("malformed control request: {err}"),
+                    None,
+                ),
+                subscriber: None,
+            };
         }
     };
     if request.version != PROTOCOL_VERSION {
-        return Response::err(
-            request.id,
-            codes::PROTOCOL_VERSION,
-            format!(
-                "protocol version {} is not supported; this daemon speaks version {PROTOCOL_VERSION}",
-                request.version
+        return ControlReply {
+            response: Response::err(
+                request.id,
+                codes::PROTOCOL_VERSION,
+                format!(
+                    "protocol version {} is not supported; this daemon speaks version {PROTOCOL_VERSION}",
+                    request.version
+                ),
+                None,
             ),
-            None,
-        );
+            subscriber: None,
+        };
     }
     let req_id = request.id;
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
@@ -737,15 +904,19 @@ fn handle_pipe_frame(
             request,
             conn_id,
             reply_tx,
+            subscribers: subscribers.clone(),
         })
         .is_err()
     {
-        return Response::err(
-            req_id,
-            codes::INTERNAL,
-            "daemon runtime stopped before dispatching request",
-            None,
-        );
+        return ControlReply {
+            response: Response::err(
+                req_id,
+                codes::INTERNAL,
+                "daemon runtime stopped before dispatching request",
+                None,
+            ),
+            subscriber: None,
+        };
     }
     wait_for_dispatch(req_id, reply_rx, shutdown_flag)
 }
@@ -763,10 +934,244 @@ fn write_terminal_error(
     }
 }
 
+fn create_manual_reset_event() -> io::Result<OwnedHandle> {
+    let raw_ev = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+    if raw_ev.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedHandle::from_raw_handle(raw_ev as std::os::windows::io::RawHandle) })
+}
+
+fn write_overlapped_bytes(
+    pipe_raw: HANDLE,
+    write_event: HANDLE,
+    shutdown_event: HANDLE,
+    bytes: &[u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let remaining = &bytes[offset..];
+        let len = u32::try_from(remaining.len()).unwrap_or(u32::MAX);
+        unsafe { ResetEvent(write_event) };
+        let mut ov = OVERLAPPED::default();
+        ov.hEvent = write_event;
+        let ok = unsafe {
+            WriteFile(
+                pipe_raw,
+                remaining.as_ptr(),
+                len,
+                std::ptr::null_mut(),
+                &mut ov,
+            )
+        };
+        let n = if ok != 0 {
+            let mut transferred = 0u32;
+            let got = unsafe { GetOverlappedResult(pipe_raw, &ov, &mut transferred, 0) };
+            if got == 0 {
+                let err = io::Error::last_os_error();
+                return if is_pipe_eof(&err) {
+                    Err(io::Error::new(io::ErrorKind::BrokenPipe, err))
+                } else {
+                    Err(err)
+                };
+            }
+            transferred as usize
+        } else {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_IO_PENDING as i32) {
+                let now = Instant::now();
+                if now >= deadline {
+                    unsafe {
+                        CancelIoEx(pipe_raw, &ov);
+                        let mut dummy = 0u32;
+                        GetOverlappedResult(pipe_raw, &ov, &mut dummy, 1);
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "subscriber write exceeded deadline",
+                    ));
+                }
+                let ms = deadline
+                    .saturating_duration_since(now)
+                    .as_millis()
+                    .clamp(1, u32::MAX as u128 - 1) as u32;
+                let handles = [write_event, shutdown_event];
+                let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, ms) };
+                if wait != WAIT_OBJECT_0 {
+                    unsafe {
+                        CancelIoEx(pipe_raw, &ov);
+                        let mut dummy = 0u32;
+                        GetOverlappedResult(pipe_raw, &ov, &mut dummy, 1);
+                    }
+                    if wait == WAIT_OBJECT_0 + 1 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "daemon shutting down",
+                        ));
+                    }
+                    if wait == WAIT_TIMEOUT {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "subscriber write exceeded deadline",
+                        ));
+                    }
+                    return Err(io::Error::last_os_error());
+                }
+                let mut transferred = 0u32;
+                let got = unsafe { GetOverlappedResult(pipe_raw, &ov, &mut transferred, 0) };
+                if got == 0 {
+                    let err = io::Error::last_os_error();
+                    return if is_pipe_eof(&err) {
+                        Err(io::Error::new(io::ErrorKind::BrokenPipe, err))
+                    } else {
+                        Err(err)
+                    };
+                }
+                transferred as usize
+            } else if is_pipe_eof(&err) {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, err));
+            } else {
+                return Err(err);
+            }
+        };
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "subscriber pipe wrote 0 bytes",
+            ));
+        }
+        offset += n;
+    }
+    Ok(())
+}
+
+fn run_pipe_subscriber(
+    conn_id: u64,
+    pipe: &mut ServerOverlappedPipe,
+    channel: &SubscriberChannel,
+    shutdown_flag: &AtomicBool,
+) {
+    let Ok(read_event) = create_manual_reset_event() else {
+        return;
+    };
+    let Ok(write_event) = create_manual_reset_event() else {
+        return;
+    };
+    let pipe_raw = pipe.raw_handle();
+    let read_ev_raw = read_event.as_raw_handle() as HANDLE;
+    let write_ev_raw = write_event.as_raw_handle() as HANDLE;
+    let notify_ev_raw = channel.notify_event.as_raw_handle() as HANDLE;
+    let shutdown_ev_raw = pipe.shutdown_event.as_raw_handle() as HANDLE;
+
+    let mut read_buf = [0u8; 256];
+    let mut read_ov = OVERLAPPED::default();
+    let mut read_pending = false;
+
+    'outer: loop {
+        if shutdown_flag.load(Ordering::Acquire) {
+            break;
+        }
+
+        let batch = channel.pop_all();
+        for ev in batch {
+            if shutdown_flag.load(Ordering::Acquire) {
+                break 'outer;
+            }
+            let Ok(mut wire) = serde_json::to_vec(&ev) else {
+                continue;
+            };
+            if wire.len() + 1 > MAX_FRAME_BYTES {
+                tracing::warn!(
+                    conn_id,
+                    bytes = wire.len() + 1,
+                    "dropping oversized stream event"
+                );
+                continue;
+            }
+            wire.push(b'\n');
+            if let Err(err) = write_overlapped_bytes(
+                pipe_raw,
+                write_ev_raw,
+                shutdown_ev_raw,
+                &wire,
+                Instant::now() + DEADLINE,
+            ) {
+                tracing::debug!(
+                    conn_id,
+                    error = %err,
+                    "closing Windows subscriber after outbound write failure"
+                );
+                break 'outer;
+            }
+        }
+
+        while !read_pending {
+            unsafe { ResetEvent(read_ev_raw) };
+            read_ov = OVERLAPPED::default();
+            read_ov.hEvent = read_ev_raw;
+            let ok = unsafe {
+                ReadFile(
+                    pipe_raw,
+                    read_buf.as_mut_ptr(),
+                    read_buf.len() as u32,
+                    std::ptr::null_mut(),
+                    &mut read_ov,
+                )
+            };
+            if ok != 0 {
+                let mut transferred = 0u32;
+                let got = unsafe { GetOverlappedResult(pipe_raw, &read_ov, &mut transferred, 0) };
+                if got == 0 || transferred == 0 {
+                    break 'outer;
+                }
+                continue;
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_IO_PENDING as i32) {
+                read_pending = true;
+            } else if is_pipe_eof(&err) {
+                break 'outer;
+            } else {
+                tracing::debug!(
+                    conn_id,
+                    error = %err,
+                    "closing Windows subscriber after read failure"
+                );
+                break 'outer;
+            }
+        }
+
+        let handles = [read_ev_raw, notify_ev_raw, shutdown_ev_raw];
+        let wait = unsafe { WaitForMultipleObjects(3, handles.as_ptr(), 0, INFINITE) };
+        if wait == WAIT_OBJECT_0 {
+            let mut transferred = 0u32;
+            let got = unsafe { GetOverlappedResult(pipe_raw, &read_ov, &mut transferred, 0) };
+            read_pending = false;
+            if got == 0 || transferred == 0 {
+                break;
+            }
+        } else if wait == WAIT_OBJECT_0 + 1 {
+            continue;
+        } else {
+            break;
+        }
+    }
+
+    if read_pending {
+        unsafe {
+            CancelIoEx(pipe_raw, &read_ov);
+            let mut dummy = 0u32;
+            GetOverlappedResult(pipe_raw, &read_ov, &mut dummy, 1);
+        }
+    }
+}
+
 fn serve_pipe_worker(
     conn_id: u64,
     handle: OwnedHandle,
     req_tx: mpsc::SyncSender<PendingControl>,
+    subscribers: Arc<Mutex<BTreeMap<u64, Arc<SubscriberChannel>>>>,
     shutdown_flag: Arc<AtomicBool>,
     shutdown_event: Arc<OwnedHandle>,
 ) {
@@ -783,7 +1188,7 @@ fn serve_pipe_worker(
         if shutdown_flag.load(Ordering::Acquire) {
             break;
         }
-        let response = match read_next_pipe_frame(&mut pipe, &mut read_buf) {
+        let reply = match read_next_pipe_frame(&mut pipe, &mut read_buf) {
             PipeFrame::CleanEof | PipeFrame::Shutdown => break,
             PipeFrame::TruncatedEof => {
                 tracing::warn!(conn_id, "control pipe closed before a complete control frame");
@@ -816,7 +1221,7 @@ fn serve_pipe_worker(
                 break;
             }
             PipeFrame::Frame(frame) => {
-                handle_pipe_frame(conn_id, &frame, &req_tx, &shutdown_flag)
+                handle_pipe_frame(conn_id, &frame, &req_tx, &subscribers, &shutdown_flag)
             }
         };
 
@@ -824,15 +1229,19 @@ fn serve_pipe_worker(
             break;
         }
         pipe.deadline = Instant::now() + DEADLINE;
-        if let Err(err) = write_frame(&mut pipe, &response) {
+        if let Err(err) = write_frame(&mut pipe, &reply.response) {
             if err.kind() != io::ErrorKind::Interrupted {
                 tracing::warn!(
                     conn_id,
                     error = %err,
-                    id = response.id,
+                    id = reply.response.id,
                     "control response write failed"
                 );
             }
+            break;
+        }
+        if let Some(channel) = reply.subscriber {
+            run_pipe_subscriber(conn_id, &mut pipe, &channel, &shutdown_flag);
             break;
         }
     }
@@ -846,34 +1255,43 @@ fn serve_pipe_worker(
 
 fn wait_for_dispatch(
     req_id: u64,
-    reply_rx: mpsc::Receiver<Response>,
+    reply_rx: mpsc::Receiver<ControlReply>,
     shutdown_flag: &AtomicBool,
-) -> Response {
+) -> ControlReply {
     let deadline = Instant::now() + DEADLINE;
     loop {
         if shutdown_flag.load(Ordering::Acquire) {
-            return Response::err(req_id, codes::INTERNAL, "daemon shutting down", None);
+            return ControlReply {
+                response: Response::err(req_id, codes::INTERNAL, "daemon shutting down", None),
+                subscriber: None,
+            };
         }
         let now = Instant::now();
         if now >= deadline {
-            return Response::err(
-                req_id,
-                codes::INTERNAL,
-                "control dispatch timed out waiting for store owner",
-                None,
-            );
+            return ControlReply {
+                response: Response::err(
+                    req_id,
+                    codes::INTERNAL,
+                    "control dispatch timed out waiting for store owner",
+                    None,
+                ),
+                subscriber: None,
+            };
         }
         let step = deadline.saturating_duration_since(now).min(Duration::from_millis(50));
         match reply_rx.recv_timeout(step) {
             Ok(resp) => return resp,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Response::err(
-                    req_id,
-                    codes::INTERNAL,
-                    "daemon runtime dropped request without response",
-                    None,
-                );
+                return ControlReply {
+                    response: Response::err(
+                        req_id,
+                        codes::INTERNAL,
+                        "daemon runtime dropped request without response",
+                        None,
+                    ),
+                    subscriber: None,
+                };
             }
         }
     }
@@ -1303,5 +1721,66 @@ mod tests {
             stalled_pipe.deadlines[1].saturating_duration_since(Instant::now())
                 <= DEADLINE + Duration::from_secs(1)
         );
+    }
+
+    #[test]
+    fn bind_path_and_subscriber_channel_enforce_filters_and_lagged_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let ep_path = dir.path().join("hub").join("hub-v2.endpoint");
+        let mut server = ControlServer::bind_path(&ep_path).unwrap();
+        assert_eq!(server.socket_path(), ep_path.as_path());
+        assert!(ep_path.is_file());
+        assert_eq!(server.subscriber_count(), 0);
+
+        let filter = SubscribeFilter::from_json(&serde_json::json!({
+            "roots": [dir.path().display().to_string()],
+            "events": ["sheet"],
+            "since_lsn": 5
+        }))
+        .unwrap();
+        let ch = Arc::new(SubscriberChannel::new(filter).unwrap());
+        server.subscribers.lock().unwrap().insert(1, ch.clone());
+        assert_eq!(server.subscriber_count(), 1);
+
+        // Filtered out by since_lsn and event kind.
+        server.emit_stream_event(&StreamEvent {
+            version: PROTOCOL_VERSION,
+            event: "sheet".into(),
+            root: Some(dir.path().display().to_string()),
+            lsn: Some(5),
+            dropped: None,
+            data: serde_json::json!({}),
+        });
+        server.emit_stream_event(&StreamEvent {
+            version: PROTOCOL_VERSION,
+            event: "view_spawn".into(),
+            root: Some(dir.path().display().to_string()),
+            lsn: Some(6),
+            dropped: None,
+            data: serde_json::json!({}),
+        });
+        assert!(ch.pop_all().is_empty());
+
+        // 75 matching events -> capped at 64 with coalesced "lagged".
+        for seq in 1..=75u64 {
+            server.emit_stream_event(&StreamEvent {
+                version: PROTOCOL_VERSION,
+                event: "sheet".into(),
+                root: Some(dir.path().display().to_string()),
+                lsn: Some(10 + seq),
+                dropped: None,
+                data: serde_json::json!({ "seq": seq }),
+            });
+        }
+        let popped = ch.pop_all();
+        assert_eq!(popped.len(), super::super::MAX_SUBSCRIBER_QUEUE);
+        assert_eq!(popped.last().unwrap().event, "lagged");
+        assert_eq!(popped.last().unwrap().dropped, Some(75 - 63));
+        assert_eq!(popped.last().unwrap().lsn, Some(85));
+
+        server.subscribers.lock().unwrap().remove(&1);
+        assert!(server.drain_closed_conns().is_empty());
+        server.remove_socket();
+        assert!(!ep_path.exists());
     }
 }

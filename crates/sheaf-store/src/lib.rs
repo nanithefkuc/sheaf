@@ -55,7 +55,7 @@ pub mod worktree;
 
 pub use actors::ActorRecord;
 pub use blobs::BlobStore;
-pub use config::StoreConfig;
+pub use config::{StoreConfig, WatcherLeaseTrust};
 pub use exec::{ExecError, ExecReport, Executor};
 pub use format::{FormatVersion, OpenFormat, StoreProbe};
 pub use fs::{Fs, RealFs};
