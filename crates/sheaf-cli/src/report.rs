@@ -1,0 +1,1126 @@
+//! Human-mode reports: concise, useful views of protocol results.
+//!
+//! `--json` keeps the daemon's bytes verbatim and never passes through here.
+//! Every formatter reads only fields the protocol/daemon actually reports;
+//! missing fields are omitted and unknown shapes fall back to pretty JSON —
+//! never invented text or statistics.
+
+use serde_json::Value;
+
+use crate::error::CliError;
+
+/// Print a command result: compact JSON under `--json`, a concise human view
+/// otherwise.
+pub fn print_result(label: &str, value: &Value, json_mode: bool) -> Result<(), CliError> {
+    if json_mode {
+        println!("{}", value.to_string());
+        return Ok(());
+    }
+    let text = match label {
+        "init" => format_init(value),
+        "status" => format_status(value),
+        "discover" => format_discover(value),
+        "report_issue" => format_report_issue(value),
+        "log" => format_log(value),
+        "diff" => format_diff(value),
+        "doctor" => format_doctor(value),
+        "doctor_repair" => format_doctor_repair(value),
+        "mount_doctor" => format_mount_doctor(value),
+        "recover" => format_recover(value),
+        "mount_recover" => format_mount_recover(value),
+        "chapter" => format_chapter(value),
+        "undo" | "redo" | "rewind" => format_mutation(value),
+        "compact" => format_compact(value),
+        "gc" => format_gc(value),
+        "branch" => format_branch(value),
+        "grep" => format_grep(value),
+        "view" => format_view(value),
+        "view_apply" => format_view_apply(value),
+        "usage" => format_usage(value),
+        "session_summary" => format_session_summary(value),
+        "view_diff" => format_diff(value),
+        "view_exec" => format_view_exec(value),
+        "verify" => format_verify(value),
+        "commit" => format_commit(value),
+        "purge" => format_purge(value),
+        "up" => format_up(value),
+        "down" => format_down(value),
+        "shutdown" => format_shutdown(value),
+        "daemon_start" => format_daemon_start(value),
+        _ => fallback(value),
+    };
+    println!("{text}");
+    Ok(())
+}
+
+fn get_str<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str)
+}
+
+fn yes_no(value: &Value) -> &'static str {
+    match value.as_bool() {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unknown",
+    }
+}
+
+fn fallback(value: &Value) -> String {
+    serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
+}
+
+fn format_init(value: &Value) -> String {
+    let mut lines = Vec::new();
+    if let Some(root) = get_str(value, "root") {
+        lines.push(format!("root:    {root}"));
+    }
+    if let Some(format) = value.get("format") {
+        let major = format.get("major").cloned().unwrap_or(Value::Null);
+        let minor = format.get("minor").cloned().unwrap_or(Value::Null);
+        lines.push(format!("format:  {major}.{minor}"));
+    }
+    if let Some(archived) = get_str(value, "archived_legacy") {
+        lines.push(format!("archived legacy store to {archived}"));
+    }
+    if let Some(import) = value.get("import") {
+        let txn = import.get("txn").cloned().unwrap_or(Value::Null);
+        let files = import.get("files").cloned().unwrap_or(Value::Null);
+        let dirs = import.get("dirs").cloned().unwrap_or(Value::Null);
+        lines.push(format!(
+            "import:  atomic base txn {txn}: {files} files, {dirs} directories"
+        ));
+    }
+    if let Some(reconcile) = value.get("reconcile") {
+        let commits = reconcile.get("commits").cloned().unwrap_or(Value::Null);
+        let events = reconcile.get("events_processed").cloned().unwrap_or(Value::Null);
+        let deferred = reconcile.get("events_deferred").cloned().unwrap_or(Value::Null);
+        let bytes = reconcile.get("bytes_captured").cloned().unwrap_or(Value::Null);
+        lines.push(format!(
+            "reconcile: {commits} commits, {events} events committed, {deferred} deferred, {bytes} bytes"
+        ));
+    }
+    lines.push("start the daemon with `sheaf daemon start`".to_owned());
+    lines.join("\n")
+}
+
+fn format_status(value: &Value) -> String {
+    let mut lines = Vec::new();
+    if let Some(root) = get_str(value, "root") {
+        lines.push(format!("root:      {root}"));
+    }
+    if let Some(backend) = get_str(value, "backend") {
+        lines.push(format!("backend:   {backend}"));
+    }
+    if let Some(enrolled) = value.get("enrolled") {
+        lines.push(format!("enrolled:  {}", yes_no(enrolled)));
+    }
+    if let Some(watching) = value.get("watching") {
+        lines.push(format!("watching:  {watching}"));
+    }
+    if let Some(last_lsn) = value.get("last_lsn") {
+        lines.push(format!("last_lsn:  {last_lsn}"));
+    }
+    if let Some(chapters) = value.get("chapters") {
+        lines.push(format!("chapters:  {chapters}"));
+    }
+    if let Some(branches) = value.get("branches") {
+        lines.push(format!("branches:  {branches}"));
+    }
+    if let Some(conflicts) = value.get("open_conflicts") {
+        lines.push(format!("conflicts: {conflicts}"));
+    }
+    if let Some(daemon_running) = value.get("daemon_running") {
+        lines.push(format!("daemon:    {}", if daemon_running == &Value::Bool(true) { "running" } else { "offline" }));
+    }
+    if let Some(dirty) = value.get("dirty_buffers_count") {
+        lines.push(format!("dirty:     {dirty}"));
+    }
+    if let Some(views_cnt) = value.get("active_views_count") {
+        lines.push(format!("views:     {views_cnt}"));
+    }
+    if let Some(integrity) = get_str(value, "integrity") {
+        let checked = value.get("doctor_checked").and_then(Value::as_bool).unwrap_or(false);
+        lines.push(format!("integrity: {integrity} (doctor_checked: {checked})"));
+    }
+    if let Some(warnings) = value.get("secret_warnings").and_then(Value::as_array) {
+        if !warnings.is_empty() {
+            lines.push(format!(
+                "secrets:   {} warning(s) (run `sheaf purge` to redact)",
+                warnings.len()
+            ));
+        }
+    }
+    if let Some(git) = value.get("git").filter(|v| v.is_object()) {
+        let branch = get_str(git, "branch").unwrap_or("detached");
+        let state = get_str(git, "state").unwrap_or("?");
+        let diverged = git.get("diverged_from_head").and_then(Value::as_bool) == Some(true);
+        let warn = if diverged { " (worktree diverges from HEAD)" } else { "" };
+        lines.push(format!("git:       {branch} [{state}]{warn}"));
+    }
+    match value.get("mount") {
+        None | Some(Value::Null) => lines.push("mount:     none".to_owned()),
+        Some(mount) => {
+            let mounted = mount.get("mounted").and_then(Value::as_bool).unwrap_or(false);
+            if let Some(topology) = get_str(mount, "topology") {
+                let mount_root = get_str(mount, "mount_root").unwrap_or("-");
+                lines.push(format!(
+                    "mount:     winfsp ({topology}, mounted: {}, root: {mount_root})",
+                    yes_no(&Value::Bool(mounted))
+                ));
+            } else {
+                let unmounting = mount.get("unmounting").and_then(Value::as_bool).unwrap_or(false);
+                lines.push(format!(
+                    "mount:     fuse (mounted: {}, unmounting: {unmounting})",
+                    yes_no(&Value::Bool(mounted))
+                ));
+            }
+        }
+    }
+    if let Some(capture) = value.get("capture") {
+        let commits = capture.get("commits").cloned().unwrap_or(Value::Null);
+        let events = capture.get("events_processed").cloned().unwrap_or(Value::Null);
+        let deferred = capture.get("events_deferred").cloned().unwrap_or(Value::Null);
+        let bytes = capture.get("bytes_captured").cloned().unwrap_or(Value::Null);
+        lines.push(format!(
+            "capture:   {commits} commits, {events} events, {deferred} deferred, {bytes} bytes"
+        ));
+    }
+    if let Some(daemon) = value.get("daemon") {
+        if let Some(pid) = daemon.get("pid") {
+            let uptime = daemon.get("uptime_s").cloned().unwrap_or(Value::Null);
+            lines.push(format!("daemon:    pid {pid}, up {uptime}s"));
+        }
+    }
+    lines.join("\n")
+}
+
+fn format_log(value: &Value) -> String {
+    let Some(entries) = value.get("entries").and_then(Value::as_array) else {
+        return fallback(value);
+    };
+    let mut lines = Vec::new();
+    if entries.is_empty() {
+        lines.push("no entries".to_owned());
+    }
+    for entry in entries {
+        let lsn = entry.get("lsn").cloned().unwrap_or(Value::Null);
+        match entry.get("kind").and_then(Value::as_str) {
+            Some("sheet") => {
+                let path = get_str(entry, "path").unwrap_or("-");
+                let actor = get_str(entry, "actor").unwrap_or("-");
+                let badge = match entry.get("on").and_then(Value::as_bool) {
+                    Some(true) => "[ON] ",
+                    Some(false) => "[OFF]",
+                    None => "",
+                };
+                let stats = match entry.get("diff_stats") {
+                    Some(st) if st.get("inserted_bytes").is_some() => {
+                        let ins = st["inserted_bytes"].as_u64().unwrap_or(0);
+                        let del = st["deleted_bytes"].as_u64().unwrap_or(0);
+                        format!(" +{ins}B/-{del}B")
+                    }
+                    Some(st) if st.get("whole_bytes").is_some() => {
+                        let sz = st["whole_bytes"].as_u64().unwrap_or(0);
+                        format!(" {sz}B")
+                    }
+                    _ => String::new(),
+                };
+                lines.push(format!(
+                    "lsn {lsn}: {badge} sheet {path} (actor {actor}{stats})"
+                ));
+            }
+            Some("dirop") => {
+                let path = get_str(entry, "path").unwrap_or("-");
+                let op = get_str(entry, "op").unwrap_or("?");
+                let badge = match entry.get("on").and_then(Value::as_bool) {
+                    Some(true) => "[ON] ",
+                    Some(false) => "[OFF]",
+                    None => "",
+                };
+                lines.push(format!("lsn {lsn}: {badge} dirop {path} ({op})"));
+            }
+            Some("chapter") => {
+                let label = get_str(entry, "label").unwrap_or("?");
+                let id = entry.get("id").cloned().unwrap_or(Value::Null);
+                let pinned = entry.get("pinned").and_then(Value::as_bool).unwrap_or(false);
+                let pinned_suffix = if pinned { " (pinned)" } else { "" };
+                lines.push(format!(
+                    "lsn {lsn}: chapter {id} {label:?}{pinned_suffix}"
+                ));
+            }
+            Some("branch") => {
+                let name = get_str(entry, "name").unwrap_or("?");
+                let view = entry.get("view").cloned().unwrap_or(Value::Null);
+                lines.push(format!("lsn {lsn}: branch {name} (view {view})"));
+            }
+            Some("commit_frame") => {
+                let sha = get_str(entry, "sha").unwrap_or("?");
+                let short: String = sha.chars().take(10).collect();
+                let msg = get_str(entry, "message").unwrap_or("");
+                let branch = get_str(entry, "git_branch").unwrap_or("detached");
+                lines.push(format!("lsn {lsn}: commit {short} ({branch}) {msg}"));
+            }
+            _ => lines.push(entry.to_string()),
+        }
+    }
+    if let Some(total) = value.get("total") {
+        let truncated = value.get("truncated").and_then(Value::as_bool).unwrap_or(false);
+        let suffix = if truncated { " (truncated)" } else { "" };
+        lines.push(format!("total: {total}{suffix}"));
+    }
+    lines.join("\n")
+}
+
+fn format_diff(value: &Value) -> String {
+    let Some(files) = value.get("files").and_then(Value::as_array) else {
+        return fallback(value);
+    };
+    let from = value.get("from").cloned().unwrap_or(Value::Null);
+    let to = value.get("to").cloned().unwrap_or(Value::Null);
+    let mut lines = vec![format!("diff {from} -> {to}:")];
+    if files.is_empty() {
+        lines.push("no files".to_owned());
+    }
+    for file in files {
+        let path = get_str(file, "path").unwrap_or("<unknown>");
+        let changed = file.get("changed").and_then(Value::as_bool).unwrap_or(false);
+        if !changed {
+            lines.push(format!("{path}: unchanged"));
+            continue;
+        }
+        if let Some(unified) = get_str(file, "unified_diff") {
+            lines.push(unified.trim_end_matches('\n').to_owned());
+        } else {
+            lines.push(format!("{path}:"));
+            lines.push(format!(
+                "  before: {}",
+                describe_image(file.get("before"), "absent")
+            ));
+            lines.push(format!("  after:  {}", describe_image(file.get("after"), "absent")));
+        }
+        if let Some(sheets) = file.get("view_only_sheets").and_then(Value::as_array) {
+            if !sheets.is_empty() {
+                let ids: Vec<String> = sheets.iter().map(|v| v.to_string()).collect();
+                lines.push(format!("  sheets: {}", ids.join(", ")));
+            }
+        }
+        if let Some(hunks) = file.get("hunks").and_then(Value::as_array) {
+            for h in hunks {
+                if let Some(id) = get_str(h, "id") {
+                    let hdr = get_str(h, "header").unwrap_or("");
+                    lines.push(format!("  hunk:   {id} {hdr}"));
+                }
+            }
+        }
+    }
+    if let Some(groups) = value.get("op_groups").and_then(Value::as_array) {
+        for g in groups {
+            let gid = g.get("group").cloned().unwrap_or(Value::Null);
+            lines.push(format!("op_group {gid}: {}", g.get("paths").cloned().unwrap_or(Value::Null)));
+        }
+    }
+    if value.get("truncated").and_then(Value::as_bool) == Some(true) {
+        lines.push("(truncated)".to_owned());
+    }
+    lines.join("\n")
+}
+
+fn describe_image(image: Option<&Value>, absent: &str) -> String {
+    match image {
+        None | Some(Value::Null) => absent.to_owned(),
+        Some(image) => {
+            let kind = get_str(image, "kind").unwrap_or("?");
+            let size = image.get("size").cloned().unwrap_or(Value::Null);
+            let hash = get_str(image, "hash").unwrap_or("?");
+            let hash_prefix: String = hash.chars().take(12).collect();
+            format!("{kind}, {size} bytes, hash {hash_prefix}")
+        }
+    }
+}
+
+fn format_doctor(value: &Value) -> String {
+    let mut lines = Vec::new();
+    if let Some(clean) = value.get("clean") {
+        lines.push(format!("clean:    {}", yes_no(clean)));
+    }
+    if let Some(records) = value.get("records") {
+        lines.push(format!("records:  {records}"));
+    }
+    if let Some(last_lsn) = value.get("last_lsn") {
+        lines.push(format!("last_lsn: {last_lsn}"));
+    }
+    if let Some(segments) = value.get("segments").and_then(Value::as_array) {
+        lines.push(format!("segments: {}", segments.len()));
+    }
+    match value.get("problems").and_then(Value::as_array) {
+        None => {}
+        Some(problems) if problems.is_empty() => lines.push("problems: none".to_owned()),
+        Some(problems) => {
+            lines.push(format!("problems: {}", problems.len()));
+            for problem in problems {
+                lines.push(format!("  {problem}"));
+            }
+        }
+    }
+    if let Some(pending) = value.get("pending_transactions").and_then(Value::as_array) {
+        if !pending.is_empty() {
+            lines.push(format!("pending txns: {}", pending.len()));
+            for txn in pending {
+                lines.push(format!("  {txn}"));
+            }
+        }
+    }
+    if let Some(archives) = value.get("orphan_archives").and_then(Value::as_array) {
+        if !archives.is_empty() {
+            let mut txns: Vec<u64> =
+                archives.iter().filter_map(|archive| archive["txn"].as_u64()).collect();
+            txns.sort_unstable();
+            txns.dedup();
+            let hint = txns
+                .iter()
+                .map(|txn| format!("sheaf recover --txn {txn}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            lines.push(format!(
+                "orphan archives: {} preserved ({hint})",
+                archives.len()
+            ));
+        }
+    }
+    if lines.is_empty() {
+        return fallback(value);
+    }
+    lines.join("\n")
+}
+
+fn format_recover(value: &Value) -> String {
+    let mut lines = Vec::new();
+    if matches!(get_str(value, "source"), Some("volatile_ring")) {
+        if let Some(source) = get_str(value, "source") {
+            lines.push(format!("source: {source}"));
+        }
+        if let Some(path) = get_str(value, "path") {
+            lines.push(format!("path:   {path}"));
+        }
+        if let Some(size) = value.get("size") {
+            lines.push(format!("size:   {size} bytes"));
+        }
+        if let Some(hash) = get_str(value, "hash") {
+            lines.push(format!("hash:   {hash}"));
+        }
+        if let Some(text) = get_str(value, "text") {
+            lines.push(format!("text:   {text}"));
+        }
+    } else if value.get("txn").is_some() {
+        let txn = value.get("txn").cloned().unwrap_or(Value::Null);
+        let found = value.get("found").and_then(Value::as_bool).unwrap_or(false);
+        lines.push(format!(
+            "txn {txn}: {}",
+            if found { "artifacts found" } else { "not found" }
+        ));
+        if let Some(note) = get_str(value, "note") {
+            lines.push(format!("note:   {note}"));
+        }
+        if let Some(artifacts) = value.get("artifacts").and_then(Value::as_array) {
+            for artifact in artifacts {
+                lines.push(format!("  artifact: {artifact}"));
+            }
+        }
+        if let Some(archives) = value.get("archives").and_then(Value::as_array) {
+            for archive in archives {
+                let dir = get_str(archive, "dir").unwrap_or("?");
+                lines.push(format!("  archive: {dir}"));
+                if let Some(artifacts) = archive.get("artifacts").and_then(Value::as_array) {
+                    for artifact in artifacts {
+                        lines.push(format!("    artifact: {artifact}"));
+                    }
+                }
+                if archive.get("truncated").and_then(Value::as_bool) == Some(true) {
+                    lines.push("    (truncated)".to_owned());
+                }
+            }
+        }
+    } else {
+        return fallback(value);
+    }
+    lines.join("\n")
+}
+
+fn format_chapter(value: &Value) -> String {
+    match value.get("chapter") {
+        Some(chapter) => {
+            let label = get_str(chapter, "label").unwrap_or("?");
+            let id = chapter.get("id").cloned().unwrap_or(Value::Null);
+            let lsn = chapter.get("lsn").cloned().unwrap_or(Value::Null);
+            let scope = get_str(chapter, "scope").unwrap_or("?");
+            let pinned = chapter.get("pinned").and_then(Value::as_bool).unwrap_or(false);
+            let pinned_suffix = if pinned { ", pinned" } else { "" };
+            format!("chapter {label:?} stamped: id {id}, lsn {lsn}, scope {scope}{pinned_suffix}")
+        }
+        None => fallback(value),
+    }
+}
+
+fn format_mutation(value: &Value) -> String {
+    if value.get("dry_run").and_then(Value::as_bool) == Some(true) {
+        let mut lines = Vec::new();
+        let kind = get_str(value, "kind").unwrap_or("mutation");
+        let empty = value.get("empty").and_then(Value::as_bool).unwrap_or(false);
+        lines.push(format!("dry-run ({kind}): {}", if empty { "no changes" } else { "planned" }));
+        if let Some(actors) = value.get("actors_involved").and_then(Value::as_array) {
+            let names: Vec<&str> = actors.iter().filter_map(Value::as_str).collect();
+            if !names.is_empty() {
+                lines.push(format!("actors:  {}", names.join(", ")));
+            }
+        }
+        if let Some(writes) = value.get("writes").and_then(Value::as_array) {
+            for w in writes {
+                let path = get_str(w, "path").unwrap_or("?");
+                let action = get_str(w, "action").unwrap_or("?");
+                lines.push(format!("  {action}: {path}"));
+            }
+        }
+        return lines.join("\n");
+    }
+    let mut lines = Vec::new();
+    match value.get("txn") {
+        Some(Value::Null) => lines.push("txn:     none".to_owned()),
+        Some(txn) => lines.push(format!("txn:     {txn}")),
+        None => {}
+    }
+    for key in ["applied", "skipped", "drift"] {
+        if let Some(list) = value.get(key).and_then(Value::as_array) {
+            if list.is_empty() {
+                continue;
+            }
+            let names: Vec<&str> = list.iter().filter_map(Value::as_str).collect();
+            if !names.is_empty() && names.len() <= 8 {
+                lines.push(format!("{key}: {}", names.join(", ")));
+            } else {
+                lines.push(format!("{key}: {} entries", list.len()));
+            }
+        }
+    }
+    if let Some(note) = get_str(value, "note") {
+        lines.push(format!("note:    {note}"));
+    }
+    if lines.is_empty() {
+        return fallback(value);
+    }
+    lines.join("\n")
+}
+
+fn format_view_apply(value: &Value) -> String {
+    let mut lines = vec![format_mutation(value)];
+    if let Some(tok) = get_str(value, "plan_token") {
+        lines.push(format!("plan_token: {tok}"));
+    }
+    if let Some(diffs) = value.get("resulting_diff").and_then(Value::as_array) {
+        if !diffs.is_empty() {
+            lines.push(format!("resulting_diff: {} path(s)", diffs.len()));
+            for d in diffs {
+                if let Some(u) = get_str(d, "unified_diff") {
+                    lines.push(u.trim_end_matches('\n').to_owned());
+                }
+            }
+        }
+    }
+    if let Some(excluded) = value.get("excluded_edits").and_then(Value::as_array) {
+        if !excluded.is_empty() {
+            lines.push(format!("excluded_edits: {} file(s) remaining in view", excluded.len()));
+        }
+    }
+    if let Some(rem) = value.get("remaining_unintegrated_paths").and_then(Value::as_array) {
+        if !rem.is_empty() {
+            let paths: Vec<&str> = rem.iter().filter_map(Value::as_str).collect();
+            lines.push(format!("remaining: {}", paths.join(", ")));
+        }
+    }
+    if let Some(v) = value.get("verify") {
+        if let Some(passed) = v.get("passed").and_then(Value::as_bool) {
+            lines.push(format!("verify:  {}", if passed { "passed" } else { "failed" }));
+        }
+    }
+    lines.join("\n")
+}
+
+fn format_doctor_repair(value: &Value) -> String {
+    let old_gen = value.get("old_generation").cloned().unwrap_or(Value::Null);
+    let new_gen = value.get("new_generation").cloned().unwrap_or(Value::Null);
+    let valid_cut = value.get("valid_cut").cloned().unwrap_or(Value::Null);
+    let next_lsn = value.get("next_lsn").cloned().unwrap_or(Value::Null);
+    let records = value.get("records_replayed").cloned().unwrap_or(Value::Null);
+    let blobs = value.get("blobs_copied").cloned().unwrap_or(Value::Null);
+    format!(
+        "repaired: gen {old_gen} -> gen {new_gen}\nvalid cut: {valid_cut}, next_lsn: {next_lsn}\nreplayed: {records} records, copied: {blobs} blobs"
+    )
+}
+
+fn format_compact(value: &Value) -> String {
+    let dry = value.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+    let from = value.get("from").cloned().unwrap_or(Value::Null);
+    let to = value.get("to").cloned().unwrap_or(Value::Null);
+    let compacted = value.get("compacted").and_then(Value::as_u64).unwrap_or(0);
+    let mut lines = vec![format!(
+        "compact {from}..{to}{}: {compacted} file(s) compacted",
+        if dry { " (dry-run)" } else { "" }
+    )];
+    if let Some(files) = value.get("files").and_then(Value::as_array) {
+        for f in files {
+            let path = get_str(f, "path").unwrap_or("<unlinked>");
+            let status = get_str(f, "status").unwrap_or("?");
+            if let Some(reason) = get_str(f, "reason") {
+                lines.push(format!("  {path}: {status} ({reason})"));
+            } else {
+                lines.push(format!("  {path}: {status}"));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+fn format_gc(value: &Value) -> String {
+    let dry = value.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+    let mut lines = vec![format!("gc{}:", if dry { " (dry-run)" } else { "" })];
+    if let Some(days) = value.get("horizon_days").and_then(Value::as_u64) {
+        lines.push(format!("  horizon: {days} day(s)"));
+    } else {
+        lines.push("  horizon: infinite (no expiry configured)".to_owned());
+    }
+    if let Some(pins) = value.get("pinned_chapters").and_then(Value::as_array) {
+        if !pins.is_empty() {
+            lines.push(format!("  pinned chapters blocking retention: {}", pins.len()));
+            for pin in pins {
+                let label = get_str(pin, "label").unwrap_or("?");
+                let lsn = pin.get("lsn").cloned().unwrap_or(Value::Null);
+                lines.push(format!("    - {label:?} (lsn {lsn})"));
+            }
+        }
+    }
+    let dropped = value.get("total_dropped_sheets").and_then(Value::as_u64).unwrap_or(0);
+    let unreachable = value.get("unreachable_blobs").and_then(Value::as_u64).unwrap_or(0);
+    let removed = value.get("blobs_removed").and_then(Value::as_u64).unwrap_or(0);
+    lines.push(format!("  dropped sheets (non-redoable): {dropped}"));
+    lines.push(format!("  blobs: {unreachable} unreachable, {removed} removed"));
+    if let Some(snap) = value.get("snapshot_lsn").and_then(Value::as_u64) {
+        let segs = value.get("segments_removed").and_then(Value::as_u64).unwrap_or(0);
+        lines.push(format!("  snapshot: lsn {snap}, {segs} old WAL segment(s) removed"));
+    }
+    lines.join("\n")
+}
+
+fn format_branch(value: &Value) -> String {
+    match get_str(value, "action") {
+        Some("list") => {
+            let Some(branches) = value.get("branches").and_then(Value::as_array) else {
+                return fallback(value);
+            };
+            if branches.is_empty() {
+                return "no branches".to_owned();
+            }
+            branches
+                .iter()
+                .map(|b| {
+                    let name = get_str(b, "name").unwrap_or("?");
+                    let at = b.get("at").cloned().unwrap_or(Value::Null);
+                    let files = b.get("files").cloned().unwrap_or(Value::Null);
+                    format!("{name}  at lsn {at} ({files} files)")
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        Some("create") => {
+            let name = value.get("branch").and_then(|b| get_str(b, "name")).unwrap_or("?");
+            let at = value.get("branch").and_then(|b| b.get("at")).cloned().unwrap_or(Value::Null);
+            format!("branch {name:?} created at lsn {at}")
+        }
+        Some("rename") => {
+            let from = get_str(value, "from").unwrap_or("?");
+            let to = get_str(value, "to").unwrap_or("?");
+            format!("branch {from:?} renamed to {to:?}")
+        }
+        Some("delete") => {
+            let name = get_str(value, "name").unwrap_or("?");
+            format!("branch {name:?} deleted")
+        }
+        _ => fallback(value),
+    }
+}
+
+fn format_grep(value: &Value) -> String {
+    let Some(matches) = value.get("matches").and_then(Value::as_array) else {
+        return fallback(value);
+    };
+    if matches.is_empty() {
+        return "no matches".to_owned();
+    }
+    let mut lines = Vec::with_capacity(matches.len() + 1);
+    for m in matches {
+        let path = get_str(m, "path").unwrap_or("<unlinked>");
+        let line = m.get("line").and_then(Value::as_u64).unwrap_or(0);
+        let ann = get_str(m, "annotation").unwrap_or("");
+        let text = get_str(m, "text").unwrap_or("");
+        lines.push(format!("{path}:{line}: {ann} {text}"));
+    }
+    if value.get("truncated").and_then(Value::as_bool) == Some(true) {
+        lines.push("(truncated)".to_owned());
+    }
+    lines.join("\n")
+}
+
+fn format_view(value: &Value) -> String {
+    match get_str(value, "action") {
+        Some("list") => {
+            let Some(views) = value.get("views").and_then(Value::as_array) else {
+                return fallback(value);
+            };
+            if views.is_empty() {
+                return "no child views".to_owned();
+            }
+            views
+                .iter()
+                .map(|v| {
+                    let id = v.get("id").cloned().unwrap_or(Value::Null);
+                    let name = get_str(v, "name").unwrap_or("?");
+                    let root = get_str(v, "root").unwrap_or("?");
+                    let git_mode = get_str(v, "git_mode").unwrap_or("stub_boundary");
+                    format!("view {id} {name}  ({root}, git: {git_mode})")
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        Some("spawn") => {
+            let name = value.get("view").and_then(|v| get_str(v, "name")).unwrap_or("?");
+            let root = value.get("view").and_then(|v| get_str(v, "root")).unwrap_or("?");
+            let git_mode = value.get("view").and_then(|v| get_str(v, "git_mode")).unwrap_or("stub_boundary");
+            let policy = value.get("view").and_then(|v| get_str(v, "policy")).unwrap_or("persistent");
+            let mut out = format!("view {name:?} spawned at {root} (policy: {policy}, git: {git_mode})");
+            if let Some(reason) = value.get("view").and_then(|v| get_str(v, "git_fallback_reason")) {
+                out.push_str(&format!("\n  git fallback: {reason}"));
+            }
+            out
+        }
+        Some("drop") => {
+            let name = get_str(value, "name").unwrap_or("?");
+            format!("view {name:?} dropped")
+        }
+        Some("attach_worker" | "detach_worker") => {
+            let name = value.get("view").and_then(|v| get_str(v, "name")).unwrap_or("?");
+            let count = value
+                .get("view")
+                .and_then(|v| v.get("delegated_workers"))
+                .and_then(Value::as_array)
+                .map(|w| w.iter().filter(|x| x.get("active").and_then(Value::as_bool) == Some(true)).count())
+                .unwrap_or(0);
+            format!("view {name:?} workers updated (active: {count})")
+        }
+        Some("finish") => {
+            let name = get_str(value, "name").unwrap_or("?");
+            if value.get("dry_run").and_then(Value::as_bool) == Some(true) {
+                let can = value.get("can_finish").and_then(Value::as_bool).unwrap_or(false);
+                format!("view {name:?} finish (dry-run): {}", if can { "ready" } else { "blocked" })
+            } else {
+                format!("view {name:?} finished (materialization dropped, history retained)")
+            }
+        }
+        Some("abandon") => {
+            let name = get_str(value, "name").unwrap_or("?");
+            if value.get("dry_run").and_then(Value::as_bool) == Some(true) {
+                format!("view {name:?} abandon (dry-run): history will be retained")
+            } else {
+                format!("view {name:?} abandoned (history retained)")
+            }
+        }
+        Some("orphans") => {
+            let cand = value.get("candidates").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+            let blocked = value.get("blocked").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+            let prot = value.get("protected").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+            format!("orphans: {cand} candidate(s), {blocked} blocked, {prot} protected")
+        }
+        Some("cleanup") => {
+            let dry = value.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+            let cleaned = value.get("cleaned").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+            let skipped = value.get("skipped").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+            let prot = value.get("protected").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+            format!(
+                "cleanup{}: {cleaned} cleaned, {skipped} skipped, {prot} protected (history retained)",
+                if dry { " (dry-run)" } else { "" }
+            )
+        }
+        _ => fallback(value),
+    }
+}
+
+fn format_session_summary(value: &Value) -> String {
+    let owned = value.get("owned_count").and_then(Value::as_u64).unwrap_or(0);
+    let other = value.get("other_views_count").and_then(Value::as_u64).unwrap_or(0);
+    let orphans = value.get("orphan_candidates_count").and_then(Value::as_u64).unwrap_or(0);
+    let mut lines = vec![format!(
+        "session summary: {owned} owned view(s), {other} other view(s), {orphans} orphan candidate(s)"
+    )];
+    if let Some(views) = value.get("views").and_then(Value::as_array) {
+        for v in views {
+            let name = get_str(v, "name").unwrap_or("?");
+            let policy = get_str(v, "policy").unwrap_or("?");
+            let unint = v.get("unintegrated_paths").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+            let pending = v.get("pending_capture_paths").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+            let ver = v.get("verification").and_then(|x| get_str(x, "status")).unwrap_or("unknown");
+            lines.push(format!(
+                "  {name} [{policy}]: {unint} unintegrated, {pending} pending capture, verify={ver}"
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
+fn format_view_exec(value: &Value) -> String {
+    let view = get_str(value, "view").unwrap_or("?");
+    let code = value.get("exit_code").cloned().unwrap_or(Value::Null);
+    let ms = value.get("duration_ms").and_then(Value::as_u64).unwrap_or(0);
+    let synced = value.get("synced_commits").and_then(Value::as_u64).unwrap_or(0);
+    let mut lines = vec![format!(
+        "view {view:?} exec: exit {code} ({ms} ms, {synced} synced commit(s))"
+    )];
+    if let Some(out) = get_str(value, "stdout") {
+        if !out.is_empty() {
+            lines.push(out.trim_end_matches('\n').to_owned());
+        }
+    }
+    if let Some(err) = get_str(value, "stderr") {
+        if !err.is_empty() {
+            lines.push(format!("stderr:\n{}", err.trim_end_matches('\n')));
+        }
+    }
+    lines.join("\n")
+}
+
+fn format_verify(value: &Value) -> String {
+    let mode = get_str(value, "mode").unwrap_or("?");
+    let res = value.get("result");
+    let passed = res.and_then(|r| r.get("passed")).and_then(Value::as_bool).unwrap_or(false);
+    let code = res.and_then(|r| r.get("exit_code")).cloned().unwrap_or(Value::Null);
+    let ms = res.and_then(|r| r.get("duration_ms")).and_then(Value::as_u64).unwrap_or(0);
+    let mut lines = vec![format!(
+        "verify ({mode}): {} (exit {code}, {ms} ms)",
+        if passed { "PASSED" } else { "FAILED" }
+    )];
+    if let Some(out) = res.and_then(|r| get_str(r, "stdout")) {
+        if !out.is_empty() {
+            lines.push(out.trim_end_matches('\n').to_owned());
+        }
+    }
+    if let Some(err) = res.and_then(|r| get_str(r, "stderr")) {
+        if !err.is_empty() {
+            lines.push(format!("stderr:\n{}", err.trim_end_matches('\n')));
+        }
+    }
+    lines.join("\n")
+}
+
+fn format_commit(value: &Value) -> String {
+    if value.get("dry_run").and_then(Value::as_bool) == Some(true) {
+        let from = value.get("from_lsn").cloned().unwrap_or(Value::Null);
+        let to = value.get("to_lsn").cloned().unwrap_or(Value::Null);
+        let files = value
+            .get("changed_files")
+            .and_then(Value::as_array)
+            .map(|a| a.len())
+            .unwrap_or(0);
+        return format!("commit dry-run ({from}..{to}): {files} changed file(s)");
+    }
+    let sha = get_str(value, "sha").unwrap_or("?");
+    let short: String = sha.chars().take(10).collect();
+    let branch = get_str(value, "branch").unwrap_or("detached");
+    let frame = value.get("frame_lsn").cloned().unwrap_or(Value::Null);
+    format!("committed {short} on {branch} (frame lsn {frame})")
+}
+
+fn format_purge(value: &Value) -> String {
+    let dry = value.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+    let old_g = value.get("old_generation").cloned().unwrap_or(Value::Null);
+    let new_g = value.get("new_generation").cloned().unwrap_or(Value::Null);
+    let files = value.get("redacted_files").and_then(Value::as_u64).unwrap_or(0);
+    let sheets = value.get("redacted_sheets").and_then(Value::as_u64).unwrap_or(0);
+    let blobs = value.get("redacted_blobs").and_then(Value::as_u64).unwrap_or(0);
+    let live = value.get("live_files_redacted").and_then(Value::as_u64).unwrap_or(0);
+    let ring = value.get("ring_files_redacted").and_then(Value::as_u64).unwrap_or(0);
+    let rule = value.get("registered_rule").and_then(Value::as_bool).unwrap_or(false);
+    let mut lines = vec![format!(
+        "purge{}: gen {old_g} -> {new_g}",
+        if dry { " (dry-run)" } else { "" }
+    )];
+    lines.push(format!(
+        "  redacted: {files} file(s), {sheets} sheet(s), {blobs} blob(s), {live} live file(s), {ring} ring file(s)"
+    ));
+    if rule {
+        lines.push("  persistent secret-free redaction rule registered".to_owned());
+    }
+    lines.join("\n")
+}
+
+fn format_up(value: &Value) -> String {
+    let mut lines = Vec::new();
+    if let Some(mounted) = value.get("mounted") {
+        lines.push(format!("mounted: {}", yes_no(mounted)));
+    }
+    if let Some(backend) = get_str(value, "backend") {
+        lines.push(format!("backend: {backend}"));
+    }
+    if let Some(topology) = get_str(value, "topology") {
+        lines.push(format!("topology: {topology}"));
+    }
+    if let Some(mount_root) = get_str(value, "mount_root") {
+        lines.push(format!("mount root: {mount_root}"));
+    }
+    if let Some(backing_root) = get_str(value, "backing_root") {
+        lines.push(format!("backing root: {backing_root}"));
+    }
+    if let Some(pid) = value.get("watchdog_pid") {
+        lines.push(format!("watchdog pid: {pid}"));
+    }
+    if let Some(holders) = value.get("holders").and_then(Value::as_array) {
+        lines.push(format!("holders: {}", holders.len()));
+    }
+    if lines.is_empty() {
+        return fallback(value);
+    }
+    lines.join("\n")
+}
+
+fn format_down(value: &Value) -> String {
+    let mut lines = Vec::new();
+    if let Some(unmounted) = value.get("unmounted") {
+        lines.push(format!("unmounted: {}", yes_no(unmounted)));
+    }
+    if let Some(pending) = value.get("pending") {
+        lines.push(format!("pending:   {}", yes_no(pending)));
+    }
+    if let Some(backend) = get_str(value, "backend") {
+        lines.push(format!("backend:   {backend}"));
+    }
+    if let Some(topology) = get_str(value, "topology") {
+        lines.push(format!("topology:  {topology}"));
+    }
+    if let Some(prev_mount) = get_str(value, "previous_mount_root") {
+        lines.push(format!("mount was: {prev_mount}"));
+    }
+    if let Some(lazy) = value.get("lazy") {
+        lines.push(format!("lazy:      {}", yes_no(lazy)));
+    }
+    if let Some(note) = get_str(value, "note") {
+        lines.push(format!("note:      {note}"));
+    }
+    if lines.is_empty() {
+        return fallback(value);
+    }
+    lines.join("\n")
+}
+
+fn format_mount_recover(value: &Value) -> String {
+    let mut lines = Vec::new();
+    if let Some(root) = get_str(value, "root") {
+        lines.push(format!("root:      {root}"));
+    }
+    if let Some(status) = get_str(value, "status") {
+        lines.push(format!("status:    {status}"));
+    }
+    if let Some(recovered) = value.get("recovered") {
+        lines.push(format!("recovered: {}", yes_no(recovered)));
+    }
+    if let Some(mount_id) = get_str(value, "mount_id") {
+        lines.push(format!("mount id:  {mount_id}"));
+    }
+    if let Some(parked) = get_str(value, "parked_path") {
+        lines.push(format!("parked:    {parked}"));
+    }
+    if let Some(note) = get_str(value, "note") {
+        lines.push(format!("note:      {note}"));
+    }
+    if lines.is_empty() {
+        fallback(value)
+    } else {
+        lines.join("\n")
+    }
+}
+
+fn format_mount_doctor(value: &Value) -> String {
+    let mut lines = Vec::new();
+    if let Some(root) = get_str(value, "root") {
+        lines.push(format!("root:    {root}"));
+    }
+    if let Some(winfsp) = value.get("winfsp") {
+        let installed = yes_no(&winfsp.get("installed").cloned().unwrap_or(Value::Null));
+        let ver = get_str(winfsp, "version").unwrap_or("-");
+        lines.push(format!("winfsp:  installed={installed} version={ver}"));
+        if let Some(err) = get_str(winfsp, "error") {
+            lines.push(format!("  note:  {err}"));
+        }
+    }
+    if let Some(ledger) = value.get("in_place_ledger") {
+        let present = yes_no(&ledger.get("present").cloned().unwrap_or(Value::Null));
+        lines.push(format!("ledger:  present={present}"));
+        if let Some(phase) = ledger.get("phase").and_then(Value::as_str) {
+            lines.push(format!("  phase: {phase}"));
+        }
+        if let Some(parked) = get_str(ledger, "parked_path") {
+            lines.push(format!("  parked: {parked}"));
+        }
+    }
+    if lines.is_empty() {
+        fallback(value)
+    } else {
+        lines.join("\n")
+    }
+}
+
+fn format_shutdown(value: &Value) -> String {
+    if value.get("shutting_down").and_then(Value::as_bool) == Some(true) {
+        "shutting down".to_owned()
+    } else {
+        fallback(value)
+    }
+}
+
+fn format_daemon_start(value: &Value) -> String {
+    let mut lines = Vec::new();
+    if value.get("ready").and_then(Value::as_bool) == Some(true) {
+        lines.push("sheafd ready".to_owned());
+    }
+    if let Some(pid) = value.get("pid") {
+        lines.push(format!("pid:    {pid}"));
+    }
+    if let Some(socket) = get_str(value, "socket") {
+        lines.push(format!("socket: {socket}"));
+    }
+    if lines.is_empty() {
+        return fallback(value);
+    }
+    lines.join("\n")
+}
+
+fn format_usage(value: &Value) -> String {
+    let mut lines = Vec::new();
+    let conf = get_str(value, "confidence").unwrap_or("unknown");
+    let sharing = get_str(value, "sharing_accounting").unwrap_or("unknown");
+    let partial = value.get("partial").and_then(Value::as_bool).unwrap_or(false);
+    lines.push(format!(
+        "confidence: {conf} (sharing: {sharing}{})",
+        if partial { ", partial" } else { "" }
+    ));
+    if let Some(t) = value.get("totals") {
+        let alloc_dedup = t.get("allocated_bytes_deduped").and_then(Value::as_u64).unwrap_or(0);
+        let alloc_raw = t.get("allocated_bytes_raw").and_then(Value::as_u64).unwrap_or(0);
+        let logical = t.get("logical_bytes_deduped").and_then(Value::as_u64).unwrap_or(0);
+        let uniq = t.get("unique_allocated_bytes").and_then(Value::as_u64).unwrap_or(0);
+        let shared = t.get("shared_allocated_bytes").and_then(Value::as_u64).unwrap_or(0);
+        lines.push(format!(
+            "totals:     {alloc_dedup} alloc deduped ({alloc_raw} raw alloc, {logical} logical; unique {uniq}, shared {shared})"
+        ));
+    }
+    if let Some(views) = value.get("views").filter(|v| !v.is_null()) {
+        if let Some(active) = views.get("active").and_then(Value::as_array) {
+            lines.push(format!("active views: {}", active.len()));
+            for v in active {
+                let name = get_str(v, "name").unwrap_or("?");
+                let alloc = v.get("allocated_bytes").and_then(Value::as_u64).unwrap_or(0);
+                let uniq = v.get("unique_allocated_bytes").and_then(Value::as_u64).unwrap_or(0);
+                let shared = v.get("shared_allocated_bytes").and_then(Value::as_u64).unwrap_or(0);
+                let oos = if v.get("out_of_store").and_then(Value::as_bool) == Some(true) {
+                    ", out-of-store"
+                } else {
+                    ""
+                };
+                lines.push(format!("  {name}: {alloc} alloc ({uniq} unique, {shared} shared{oos})"));
+            }
+        }
+        if let Some(dropped) = views.get("dropped_in_history").and_then(Value::as_array) {
+            if !dropped.is_empty() {
+                lines.push(format!("dropped views in history: {} (0 on disk; history retained)", dropped.len()));
+            }
+        }
+    }
+    if let Some(hist) = value.get("history").and_then(Value::as_object) {
+        lines.push("history categories:".to_owned());
+        for (cat, v) in hist {
+            let alloc = v.get("allocated_bytes").and_then(Value::as_u64).unwrap_or(0);
+            let files = v.get("file_count").and_then(Value::as_u64).unwrap_or(0);
+            lines.push(format!("  {cat}: {alloc} alloc ({files} files)"));
+        }
+    }
+    if let Some(inacc) = value.get("inaccessible_paths").and_then(Value::as_array) {
+        if !inacc.is_empty() {
+            lines.push(format!("inaccessible: {} path(s)", inacc.len()));
+        }
+    }
+    lines.join("\n")
+}
+
+fn format_discover(value: &Value) -> String {
+    let mut lines = Vec::new();
+    let ws = get_str(value, "workspace").unwrap_or("?");
+    let scanned = value.get("entries_scanned").and_then(Value::as_u64).unwrap_or(0);
+    let truncated = value.get("truncated").and_then(Value::as_bool).unwrap_or(false);
+    lines.push(format!(
+        "workspace: {ws} (scanned {scanned}{})",
+        if truncated { ", truncated" } else { "" }
+    ));
+    if let Some(repos) = value.get("repos").and_then(Value::as_array) {
+        if repos.is_empty() {
+            lines.push("repos: none".to_owned());
+        } else {
+            lines.push(format!("repos: {}", repos.len()));
+            for r in repos {
+                let root = get_str(r, "root").unwrap_or("?");
+                let kind = get_str(r, "kind").unwrap_or("?");
+                let readiness = get_str(r, "readiness").unwrap_or("-");
+                let integrity = get_str(r, "integrity").unwrap_or("unchecked");
+                lines.push(format!("  {root}  [{kind}, readiness: {readiness}, integrity: {integrity}]"));
+            }
+        }
+    }
+    if let Some(mvs) = value.get("managed_views_targeted").and_then(Value::as_array) {
+        for mv in mvs {
+            let vname = get_str(mv, "view_name").unwrap_or("?");
+            let sroot = get_str(mv, "store_root").unwrap_or("?");
+            let vroot = get_str(mv, "view_root").unwrap_or("?");
+            lines.push(format!("view target: {vname} ({vroot}) -> store_root: {sroot}"));
+        }
+    }
+    lines.join("\n")
+}
+
+fn format_report_issue(value: &Value) -> String {
+    let status = get_str(value, "status").unwrap_or("?");
+    let mut lines = vec![format!("status:  {status}")];
+    if value.get("blocked").and_then(Value::as_bool) == Some(true) {
+        if let Some(findings) = value.get("findings").and_then(Value::as_array) {
+            for f in findings {
+                let field = get_str(f, "field").unwrap_or("?");
+                let cat = get_str(f, "category").unwrap_or("?");
+                let reason = get_str(f, "reason").unwrap_or("?");
+                lines.push(format!("  blocked [{field}] ({cat}): {reason}"));
+            }
+        }
+        return lines.join("\n");
+    }
+    if let Some(url) = get_str(value, "tracker_url") {
+        lines.push(format!("tracker: {url}"));
+    }
+    if let Some(fp) = get_str(value, "fingerprint") {
+        lines.push(format!("fp:      {fp}"));
+    }
+    if let Some(tok) = get_str(value, "approval_token") {
+        lines.push(format!("token:   {tok}"));
+    }
+    if let Some(draft) = get_str(value, "draft_path") {
+        lines.push(format!("draft:   {draft}"));
+    }
+    if let Some(issue_url) = get_str(value, "issue_url") {
+        lines.push(format!("issue:   {issue_url}"));
+    }
+    if let Some(md) = get_str(value, "markdown") {
+        lines.push(String::new());
+        lines.push(md.to_owned());
+    }
+    lines.join("\n")
+}

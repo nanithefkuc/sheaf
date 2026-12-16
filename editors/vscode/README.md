@@ -1,61 +1,46 @@
-# Sheaf for VS Code
+# Sheaf for VS Code / Code OSS
 
-Persistent editor-buffer capture and native-first `Ctrl+Z` fall-through into
-Sheaf's text history, for VS Code, VSCodium, Cursor, Windsurf, and compatible
-forks whose **workspace** extension host runs on Linux.
+VS Code integration for **Sheaf v2**. Talks directly to `sheafd` over `.sheaf/run/control-v2.sock` (Unix) or `.sheaf/run/control-v2.endpoint` (Windows local named pipe) using the v2 NDJSON control protocol — zero runtime dependencies, no CLI subprocess spawning on read/mutation hot paths.
 
-While you type, the extension records unsaved buffer states into the running
-Sheaf daemon (300 ms idle / 2 s hard cap by default, or the project's
-`[watch]` values). `Ctrl+Z` and `Ctrl+Shift+Z` first run VS Code's built-in
-undo/redo; only when the native stack is exhausted does the keypress fall
-through into persistent Sheaf text history.
+## Features
 
-## Prerequisites
+- **Activity Bar & 3 Tree Views:**
+  - **Timeline**: live workspace Sheets, Chapters, and Git commit frames with actor icons (`human/vscode`, `agent/*`, `git`), diff stats, and stale/conflict badges.
+  - **Active File History**: rename-aware (`--follow`) Sheet history plus pre-save unsaved drafts for the focused editor tab.
+  - **Views & Branches**: Daemon & Health summary (with one-click FUSE `up`/`down` toggle), Overlay Views (`spawn`, `apply`, `drop`), Branches, and Unsaved Drafts.
+- **Native Side-by-Side Diffs:** Click any Sheet or Draft to open a VS Code Diff Editor backed by `sheaf:` and `sheaf-draft:` virtual documents.
+- **Selective Undo / Redo / Rewind:** Right-click or inline-click any Sheet, Chapter, or Branch, or run `Sheaf: Undo Last Change in Current File`.
+- **Dirty-Buffer Hazard Guard:** Automatically streams open unsaved buffer paths to `sheafd`. If an undo/redo/rewind would clobber an unsaved editor buffer, `sheafd` rejects it and VS Code prompts **Save & Retry** or **Force Overwrite**.
+- **Pre-Save Draft Capture:** Debounced snapshots of unsaved buffers are stored under `.sheaf/volatile/drafts/` (bypassing FUSE and without advancing WAL LSN) so you can inspect diffs or recover text after a crash.
+- **Time-Travel Grep:** Search across live, historical, and undone Sheets and jump directly to the matching line in a read-only `sheaf://` snapshot.
+- **Status Bar:** Live indicator (`FUSE` / `Watcher`, open conflicts, guarded dirty buffers) with Quick Actions menu.
 
-- A matching `sheaf` / `sheafd` build whose `ping` advertises
-  `project.resolve`, `editor.capture`, and `editor.step`. Older daemons keep
-  serving their existing methods, and this extension stays inactive until all
-  three capabilities are present.
-- The project is enrolled with `sheaf init`.
-- The Sheaf daemon (`sheafd`) is running and watching the project.
-
-The extension only activates for **regular, non-symlink UTF-8 text files** whose
-path is classified `Durable` and whose size is at most **1 MiB**. Larger,
-binary, symlinked, virtual, untitled, or volatile files keep VS Code's built-in
-undo unchanged and continue through the filesystem watcher.
-
-## Build and install the VSIX locally
+## Build & Test
 
 ```sh
-npm ci --prefix editors/vscode
-npm --prefix editors/vscode run package   # produces sheaf-0.1.0.vsix
-code --install-extension editors/vscode/sheaf-0.1.0.vsix
+cd editors/vscode
+npm install
+npm run compile
+
+# End-to-end socket client test against live v2 sheafd
+SHEAF_TEST_BIN_DIR=/path/to/target/release npm test
 ```
 
-There is no Marketplace/Open VSX publishing automation; the locally built VSIX
-is the artifact.
+## Running in Code OSS or VS Code
 
-## Status bar
-
-- `$(history) Sheaf` — the active file is tracked.
-- `$(warning) Sheaf` — the project is enrolled but the daemon is unavailable or
-  the file is unsupported. Click it to run **Sheaf: Reconnect**.
-
-`Sheaf: Show Output` reveals stable errors plus capability/version details. It
-never logs document content.
-
-## Platform support
-
-The daemon is Linux-only. A Windows or macOS editor connected to a Linux
-Remote/WSL/SSH/Codespaces workspace is supported because the extension declares
-`extensionKind: ["workspace"]`, so its socket client runs next to the Linux
-daemon. If a fork cannot run workspace extensions there, the `sheaf.editorActive`
-context stays false and native undo is untouched.
-
-## Development
+Launch directly from source without packaging:
 
 ```sh
-npm --prefix editors/vscode run check         # type-check only
-npm --prefix editors/vscode run test:unit     # pure Node unit tests
-npm --prefix editors/vscode run test:integration
+code-oss --extensionDevelopmentPath=/path/to/sheaf/editors/vscode /path/to/your/repo
 ```
+
+Or install locally by symlinking into your extensions directory:
+
+```sh
+ln -s /path/to/sheaf/editors/vscode ~/.vscode-oss/extensions/sheaf.sheaf-vscode-0.2.0
+```
+
+If `sheaf` (v2) is not yet on your `PATH`, set `"sheaf.binaryPath"` in your user or workspace `.vscode/settings.json`.
+
+Optional Windows Tier F (`sheaf up`) dynamically uses [WinFsp](https://github.com/winfsp/winfsp):
+`WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos`.

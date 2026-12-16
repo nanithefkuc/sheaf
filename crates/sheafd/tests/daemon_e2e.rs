@@ -1,0 +1,1985 @@
+#![cfg(target_os = "linux")]
+
+//! Focused, CLI-independent daemon end-to-end tests: initial import,
+//! offline changes, restart persistence, stale-socket cleanup, undo/redo/
+//! rewind, structured errors, and the version handshake.
+//!
+//! Every test runs against an isolated temporary repo (its own store,
+//! socket, and lock). The daemon is the real `sheafd` binary
+//! (`CARGO_BIN_EXE_sheafd`); front-end code is never involved. Tests are
+//! written to be run on the verification host, not here.
+
+use std::os::unix::net::UnixListener;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use sheaf_protocol::{Request, Response, RpcError, call, codes};
+use sheaf_store::fs::RealFs;
+use sheaf_store::store::Store;
+use tempfile::TempDir;
+
+/// Generous deadline for watcher-driven state to settle.
+const SETTLE: Duration = Duration::from_secs(20);
+
+struct DaemonGuard(Child);
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn init_store(root: &Path) {
+    Store::init(Arc::new(RealFs), root).expect("store init");
+}
+
+fn spawn_daemon(root: &Path) -> DaemonGuard {
+    let child = Command::new(env!("CARGO_BIN_EXE_sheafd"))
+        .arg("run")
+        .arg("--root")
+        .arg(root)
+        .arg("--backend")
+        .arg("watcher")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn sheafd");
+    DaemonGuard(child)
+}
+
+fn try_call(root: &Path, method: &str, params: Value) -> Option<Value> {
+    let response = call(root, &Request::new(1, method, params)).ok()?;
+    // An errored response carries no result: only success does.
+    if response.error.is_some() {
+        return None;
+    }
+    response.result
+}
+
+fn call_ok(root: &Path, method: &str, params: Value) -> Value {
+    match call(root, &Request::new(1, method, params)) {
+        Ok(Response {
+            error: None,
+            result: Some(result),
+            ..
+        }) => result,
+        Ok(Response { error, .. }) => panic!("{method} failed: {error:?}"),
+        Err(err) => panic!("{method} transport failed: {err}"),
+    }
+}
+
+fn call_err(root: &Path, method: &str, params: Value) -> RpcError {
+    match call(root, &Request::new(1, method, params)) {
+        Ok(Response {
+            error: Some(error), ..
+        }) => error,
+        Ok(_) => panic!("{method} unexpectedly succeeded"),
+        Err(err) => panic!("{method} transport failed: {err}"),
+    }
+}
+
+fn daemon_ready(root: &Path) -> bool {
+    matches!(
+        call(root, &Request::new(1, "status", json!({}))),
+        Ok(Response {
+            error: None, ..
+        })
+    )
+}
+
+fn wait_daemon(root: &Path) {
+    wait_until(|| daemon_ready(root), SETTLE, "daemon readiness");
+}
+
+fn watching(root: &Path) -> usize {
+    try_call(root, "status", json!({}))
+        .and_then(|status| status["watching"].as_u64())
+        .map_or(0, |count| count as usize)
+}
+
+fn wait_until<F: FnMut() -> bool>(mut condition: F, timeout: Duration, what: &str) {
+    let deadline = Instant::now() + timeout;
+    while !condition() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The live projection text of `path` per the diff report, or `None`.
+fn diff_text(root: &Path, path: &str) -> Option<String> {
+    let result = try_call(root, "diff", json!({}))?;
+    let file = result["files"]
+        .as_array()?
+        .iter()
+        .find(|file| file["path"] == json!(path))?;
+    file["after"]["text"].as_str().map(str::to_owned)
+}
+
+#[test]
+fn version_handshake_is_explicit() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().to_path_buf();
+    init_store(&root);
+    let daemon = spawn_daemon(&root);
+    wait_daemon(&root);
+
+    let response = call(
+        &root,
+        &Request {
+            version: 1,
+            id: 99,
+            method: "status".to_owned(),
+            params: json!({}),
+        },
+    )
+    .expect("transport");
+    let error = response.error.expect("a v1 request must be refused explicitly");
+    assert_eq!(error.code, codes::PROTOCOL_VERSION);
+    assert_eq!(response.id, 99);
+    drop(daemon);
+}
+
+#[test]
+fn initial_import_covers_files_symlinks_and_empty_dirs() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().to_path_buf();
+    std::fs::write(root.join("a.txt"), "alpha\n").unwrap();
+    std::os::unix::fs::symlink("a.txt", root.join("link")).unwrap();
+    std::fs::create_dir(root.join("emptydir")).unwrap();
+    init_store(&root);
+    let daemon = spawn_daemon(&root);
+    wait_daemon(&root);
+
+    // The watcher's initial reconcile imports tracked files, symlinks, and
+    // empty directories before the daemon serves.
+    wait_until(|| watching(&root) >= 3, SETTLE, "initial import");
+
+    let log = call_ok(&root, "log", json!({"limit": 200}));
+    let entries = log["entries"].as_array().unwrap();
+    assert!(
+        entries.iter().any(|entry| entry["kind"] == json!("sheet")
+            && entry["path"] == json!("a.txt")
+            && entry["content_kind"] == json!("text")),
+        "a.txt sheet missing: {entries:#?}"
+    );
+    assert!(
+        entries.iter().any(|entry| entry["kind"] == json!("sheet")
+            && entry["path"] == json!("link")
+            && entry["content_kind"] == json!("symlink")),
+        "symlink sheet missing: {entries:#?}"
+    );
+    assert!(
+        entries.iter().any(|entry| entry["kind"] == json!("dirop")
+            && entry["path"] == json!("emptydir")
+            && entry["op"] == json!("link")),
+        "emptydir link missing: {entries:#?}"
+    );
+
+    let diff = call_ok(&root, "diff", json!({}));
+    let file = diff["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| file["path"] == json!("a.txt"))
+        .expect("a.txt in diff");
+    assert_eq!(file["after"]["text"], json!("alpha\n"));
+    assert!(file["before"].is_null());
+    drop(daemon);
+}
+
+#[test]
+fn offline_changes_are_reconciled_after_restart() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().to_path_buf();
+    std::fs::write(root.join("a.txt"), "one\n").unwrap();
+    init_store(&root);
+    let mut daemon = spawn_daemon(&root);
+    wait_daemon(&root);
+    wait_until(|| watching(&root) >= 1, SETTLE, "initial import");
+    wait_until(
+        || diff_text(&root, "a.txt") == Some("one\n".to_owned()),
+        SETTLE,
+        "initial content",
+    );
+
+    // Kill the daemon, change the file while it is offline, restart.
+    daemon.0.kill().unwrap();
+    daemon.0.wait().unwrap();
+    std::fs::write(root.join("a.txt"), "two\n").unwrap();
+
+    let daemon2 = spawn_daemon(&root);
+    wait_daemon(&root);
+    wait_until(
+        || diff_text(&root, "a.txt") == Some("two\n".to_owned()),
+        SETTLE,
+        "offline change reconciliation",
+    );
+    drop(daemon2);
+}
+
+#[test]
+fn shutdown_cleans_up_and_stale_sockets_are_removed_under_lock() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().to_path_buf();
+    std::fs::write(root.join("a.txt"), "persist\n").unwrap();
+    init_store(&root);
+    let mut daemon = spawn_daemon(&root);
+    wait_daemon(&root);
+    wait_until(|| watching(&root) >= 1, SETTLE, "initial import");
+
+    // Graceful shutdown removes the socket and releases the lock.
+    let result = call_ok(&root, "shutdown", json!({}));
+    assert_eq!(result["shutting_down"], json!(true));
+    let status = daemon.0.wait().unwrap();
+    assert!(status.success(), "daemon exited cleanly: {status}");
+    assert!(!sheaf_protocol::socket_path(&root).exists());
+
+    // A stale socket file (bound then abandoned) is cleaned under the lock.
+    {
+        let listener = UnixListener::bind(sheaf_protocol::socket_path(&root)).unwrap();
+        drop(listener);
+    }
+    assert!(sheaf_protocol::socket_path(&root).exists());
+    let daemon2 = spawn_daemon(&root);
+    wait_daemon(&root);
+    let status2 = call_ok(&root, "status", json!({}));
+    assert!(
+        status2["last_lsn"].as_u64().unwrap_or(0) >= 1,
+        "store state persisted across restart: {status2:#?}"
+    );
+    // The restarted daemon owns the socket again.
+    assert!(sheaf_protocol::socket_path(&root).exists());
+    drop(daemon2);
+}
+
+#[test]
+fn live_listener_refuses_daemon_startup() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().to_path_buf();
+    init_store(&root);
+    // An unknown live listener holds the socket path: the daemon refuses
+    // instead of removing it.
+    let live = UnixListener::bind(sheaf_protocol::socket_path(&root)).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_sheafd"))
+        .arg("run")
+        .arg("--root")
+        .arg(&root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+        .wait_with_output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("unknown listener"),
+        "startup must name the occupied socket: {stderr}"
+    );
+    drop(live);
+}
+
+#[test]
+fn undo_redo_rewind_round_trip() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().to_path_buf();
+    std::fs::write(root.join("a.txt"), "v1\n").unwrap();
+    init_store(&root);
+    let daemon = spawn_daemon(&root);
+    wait_daemon(&root);
+    wait_until(|| watching(&root) >= 1, SETTLE, "initial import");
+
+    // Capture a second version.
+    std::fs::write(root.join("a.txt"), "v2\n").unwrap();
+    wait_until(
+        || diff_text(&root, "a.txt") == Some("v2\n".to_owned()),
+        SETTLE,
+        "v2 capture",
+    );
+
+    // Undo the newest a.txt sheet: the projection reverts and materializes.
+    let log = call_ok(&root, "log", json!({"path": "a.txt", "limit": 50}));
+    let sheet = log["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["kind"] == json!("sheet"))
+        .expect("a.txt sheet in log");
+    let sheet_lsn = sheet["lsn"].as_u64().unwrap();
+    let undo = call_ok(&root, "undo", json!({"sheets": [sheet_lsn]}));
+    assert!(
+        undo["txn"].as_u64().is_some(),
+        "undo committed: {undo:#?}"
+    );
+    wait_until(
+        || diff_text(&root, "a.txt") == Some("v1\n".to_owned()),
+        SETTLE,
+        "undo materialization",
+    );
+
+    // Redo re-applies it.
+    let redo = call_ok(&root, "redo", json!({"sheets": [sheet_lsn]}));
+    let redo_txn = redo["txn"].as_u64().expect("redo committed");
+    wait_until(
+        || diff_text(&root, "a.txt") == Some("v2\n".to_owned()),
+        SETTLE,
+        "redo materialization",
+    );
+
+    // Capture v3, then rewind to the redo transaction: exact v2 state.
+    std::fs::write(root.join("a.txt"), "v3\n").unwrap();
+    wait_until(
+        || diff_text(&root, "a.txt") == Some("v3\n".to_owned()),
+        SETTLE,
+        "v3 capture",
+    );
+    call_ok(&root, "rewind", json!({"lsn": redo_txn}));
+    wait_until(
+        || {
+            std::fs::read_to_string(root.join("a.txt"))
+                .map(|text| text == "v2\n")
+                .unwrap_or(false)
+        },
+        SETTLE,
+        "rewind materialization",
+    );
+    drop(daemon);
+}
+
+#[test]
+fn chapter_is_persisted_and_listed() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().to_path_buf();
+    std::fs::write(root.join("a.txt"), "chapter\n").unwrap();
+    init_store(&root);
+    let daemon = spawn_daemon(&root);
+    wait_daemon(&root);
+    wait_until(|| watching(&root) >= 1, SETTLE, "initial import");
+
+    let chapter = call_ok(&root, "chapter", json!({"label": "turn-1"}));
+    assert!(chapter["chapter"]["id"].as_u64().is_some());
+    assert!(chapter["chapter"]["lsn"].as_u64().is_some());
+    assert_eq!(chapter["chapter"]["label"], json!("turn-1"));
+
+    let log = call_ok(&root, "log", json!({"limit": 200}));
+    assert!(
+        log["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["kind"] == json!("chapter")
+                && entry["label"] == json!("turn-1")),
+        "chapter missing from log: {log:#?}"
+    );
+
+    // An empty label is refused.
+    assert_eq!(
+        call_err(&root, "chapter", json!({"label": "   "})).code,
+        codes::INVALID_PARAMS
+    );
+    drop(daemon);
+}
+
+#[test]
+fn errors_are_structured_and_mutations_refuse_safely() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().to_path_buf();
+    std::fs::write(root.join("a.txt"), "errors\n").unwrap();
+    init_store(&root);
+    let daemon = spawn_daemon(&root);
+    wait_daemon(&root);
+    wait_until(|| watching(&root) >= 1, SETTLE, "initial import");
+
+    assert_eq!(
+        call_err(&root, "bogus", json!({})).code,
+        codes::METHOD_NOT_FOUND
+    );
+    assert_eq!(
+        call_err(&root, "undo", json!({})).code,
+        codes::INVALID_PARAMS
+    );
+    assert_eq!(
+        call_err(&root, "undo", json!({"sheets": [1], "chapter": "x"})).code,
+        codes::INVALID_PARAMS
+    );
+    // Path-limited rewind is supported (§5.1): an invalid path is refused
+    // as invalid_params before any state changes.
+    assert_eq!(
+        call_err(&root, "rewind", json!({"lsn": 1, "path": ""})).code,
+        codes::INVALID_PARAMS
+    );
+    assert_eq!(
+        call_err(&root, "recover", json!({})).code,
+        codes::INVALID_PARAMS
+    );
+    assert_eq!(
+        call_err(&root, "recover", json!({"path": "missing.env"})).code,
+        codes::NOT_RETAINED
+    );
+    assert_eq!(
+        call_err(&root, "log", json!({"bogus_field": 1})).code,
+        codes::INVALID_PARAMS
+    );
+
+    // discard_pending: the retention queue starts empty after the initial
+    // import settles; discarding nothing is a clean no-op, and a malformed
+    // count is refused.
+    let discarded = call_ok(&root, "discard_pending", json!({}));
+    assert_eq!(discarded["discarded"], json!(0));
+    assert_eq!(discarded["remaining"], json!(0));
+    assert_eq!(
+        call_err(&root, "discard_pending", json!({"count": "x"})).code,
+        codes::INVALID_PARAMS
+    );
+
+    // doctor reports real store integrity.
+    let doctor = call_ok(&root, "doctor", json!({}));
+    assert_eq!(doctor["clean"], json!(true));
+    assert!(doctor["records"].as_u64().unwrap_or(0) >= 1);
+
+    // reconcile is real in watcher mode.
+    let reconcile = call_ok(&root, "reconcile", json!({}));
+    assert_eq!(reconcile["backend"], json!("watcher"));
+
+    drop(daemon);
+}
+
+#[test]
+fn orphan_archives_are_listed_by_doctor_and_recovered_by_txn() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().to_path_buf();
+    std::fs::write(root.join("a.txt"), "alpha\n").unwrap();
+    init_store(&root);
+
+    // Fabricate a crashed attempt's staging directory and preserve it the
+    // way the store's startup pass does (§3.9): the public Staging API.
+    let txn = 77u64;
+    let staging_dir = root.join(format!(".sheaf-txn-{txn}"));
+    std::fs::create_dir_all(staging_dir.join("0")).unwrap();
+    std::fs::write(staging_dir.join("0").join("payload.bin"), b"orphan payload\n").unwrap();
+    let staging = sheaf_store::staging::Staging::new(Arc::new(RealFs), root.clone());
+    staging
+        .preserve_orphan(&sheaf_store::staging::RecoveryArtifact {
+            txn,
+            dir: staging_dir.clone(),
+            owner: None,
+            entries: vec![staging_dir.join("0")],
+        })
+        .expect("preserve orphan");
+
+    let daemon = spawn_daemon(&root);
+    wait_daemon(&root);
+
+    // doctor lists the preserved archive with its real manifest; the store
+    // itself stays clean.
+    let doctor = call_ok(&root, "doctor", json!({}));
+    assert_eq!(doctor["clean"], json!(true));
+    let archives = doctor["orphan_archives"].as_array().expect("orphan_archives");
+    let archive = archives
+        .iter()
+        .find(|archive| archive["txn"] == json!(txn))
+        .expect("the orphan archive");
+    let dir_str = archive["dir"].as_str().expect("archive dir");
+    assert!(
+        dir_str.contains("ingress") && dir_str.contains(&format!("orphan-{txn}-")),
+        "archive dir under .sheaf/ingress/orphans carrying the txn: {dir_str}"
+    );
+    assert_eq!(archive["entries"], json!(["0"]));
+    assert!(archive["archived_at_secs"].as_u64().is_some());
+
+    // recover --txn N: no live staging exists, so the preserved archive
+    // answers — found, with its walked artifacts.
+    let recover = call_ok(&root, "recover", json!({"txn": txn}));
+    assert_eq!(recover["found"], json!(true));
+    assert_eq!(recover["source"], json!("orphan_archive"));
+    let found = recover["archives"].as_array().expect("archives");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0]["dir"], archive["dir"]);
+    let slots = found[0]["artifacts"].as_array().expect("artifacts");
+    assert!(
+        slots.iter().any(|slot| slot["slot"] == json!("0/payload.bin")
+            && slot["text"] == json!("orphan payload\n")),
+        "the archived payload must be recoverable: {slots:#?}"
+    );
+
+    // An unknown txn stays explicitly not found.
+    let missing = call_ok(&root, "recover", json!({"txn": 999999}));
+    assert_eq!(missing["found"], json!(false));
+    drop(daemon);
+}
+
+// ---------------------------------------------------------------------------
+// §3.7 identity rule 3: the path-reuse window (`identity.reuse_window_ms`)
+// ---------------------------------------------------------------------------
+
+/// The `file_id` of the newest Sheet under `path`, or `None` when the path
+/// holds no sheet (it is untracked, or nothing was ever captured there).
+fn newest_sheet_file_id(root: &Path, path: &str) -> Option<u64> {
+    let log = call_ok(root, "log", json!({"path": path, "limit": 50}));
+    log["entries"]
+        .as_array()?
+        .iter()
+        .find(|entry| entry["kind"] == json!("sheet"))
+        .and_then(|entry| entry["file_id"].as_u64())
+}
+
+/// Whether an `unlink` DirOp for `file` is durably logged (the log's path
+/// filter cannot see it: an unlinked file has no current path).
+fn unlink_logged(root: &Path, file: u64) -> bool {
+    try_call(root, "log", json!({"limit": 200}))
+        .and_then(|log| log["entries"].as_array().cloned())
+        .is_some_and(|entries| {
+            entries.iter().any(|entry| {
+                entry["kind"] == json!("dirop")
+                    && entry["op"] == json!("unlink")
+                    && entry["file_id"] == json!(file)
+            })
+        })
+}
+
+#[test]
+fn path_reuse_within_window_keeps_file_id() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().to_path_buf();
+    std::fs::write(root.join("a.txt"), "v1\n").unwrap();
+    init_store(&root);
+    // An explicit window; the default is the same 2000 ms (§3.7 rule 3).
+    std::fs::write(
+        root.join(".sheaf").join("config.toml"),
+        "[identity]\nreuse_window_ms = 2000\n",
+    )
+    .unwrap();
+    let daemon = spawn_daemon(&root);
+    wait_daemon(&root);
+    wait_until(|| watching(&root) >= 1, SETTLE, "initial import");
+
+    let log = call_ok(&root, "log", json!({"path": "a.txt", "limit": 50}));
+    let sheet = log["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["kind"] == json!("sheet"))
+        .expect("the initial sheet");
+    let first = sheet["file_id"].as_u64().unwrap();
+    let first_lsn = sheet["lsn"].as_u64().unwrap();
+
+    // Delete the tracked file; wait until its Unlink is durably logged
+    // (observable log state, never a sleep hiding a race).
+    std::fs::remove_file(root.join("a.txt")).unwrap();
+    wait_until(|| unlink_logged(&root, first), SETTLE, "the unlink commit");
+
+    // Re-create within the window: the same FileId is kept.
+    std::fs::write(root.join("a.txt"), "v2\n").unwrap();
+    wait_until(
+        || newest_sheet_file_id(&root, "a.txt") == Some(first),
+        SETTLE,
+        "the revival capture",
+    );
+
+    // The earlier Sheets stay listed under the same FileId, and the
+    // projection continues that history.
+    let log = call_ok(&root, "log", json!({"path": "a.txt", "limit": 50}));
+    let entries = log["entries"].as_array().unwrap();
+    assert!(
+        entries
+            .iter()
+            .all(|entry| entry["kind"] != json!("sheet") || entry["file_id"] == json!(first)),
+        "every a.txt sheet belongs to the reused FileId: {entries:#?}"
+    );
+    assert!(
+        entries.iter().any(|entry| entry["lsn"] == json!(first_lsn)),
+        "the pre-unlink Sheet must still be listed: {entries:#?}"
+    );
+    wait_until(
+        || diff_text(&root, "a.txt") == Some("v2\n".to_owned()),
+        SETTLE,
+        "the revived projection",
+    );
+    drop(daemon);
+}
+
+#[test]
+fn path_reuse_outside_window_gets_a_fresh_file_id() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().to_path_buf();
+    std::fs::write(root.join("a.txt"), "v1\n").unwrap();
+    init_store(&root);
+    // A tiny window: the re-create below lands outside it.
+    std::fs::write(
+        root.join(".sheaf").join("config.toml"),
+        "[identity]\nreuse_window_ms = 1\n",
+    )
+    .unwrap();
+    let daemon = spawn_daemon(&root);
+    wait_daemon(&root);
+    wait_until(|| watching(&root) >= 1, SETTLE, "initial import");
+
+    let first = newest_sheet_file_id(&root, "a.txt").expect("the initial sheet");
+
+    std::fs::remove_file(root.join("a.txt")).unwrap();
+    wait_until(|| unlink_logged(&root, first), SETTLE, "the unlink commit");
+
+    // Wait past the 1 ms window: a bounded spin on the monotonic clock.
+    // Expiry is a fact about elapsed time, not a race to hide.
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(100) {
+        std::hint::spin_loop();
+    }
+
+    std::fs::write(root.join("a.txt"), "v2\n").unwrap();
+    // A fresh FileId means the stale entry expired (or was never honored).
+    wait_until(
+        || newest_sheet_file_id(&root, "a.txt").is_some_and(|id| id != first),
+        SETTLE,
+        "the post-window capture",
+    );
+    drop(daemon);
+}
+
+fn git_stdout(root: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn init_git_repo(root: &Path, with_commit: bool) {
+    let _ = git_stdout(root, &["init", "-b", "main"]);
+    let _ = git_stdout(root, &["config", "user.name", "Sheaf Test"]);
+    let _ = git_stdout(root, &["config", "user.email", "sheaf@example.test"]);
+    std::fs::write(root.join("alpha.txt"), "base\n").unwrap();
+    let _ = git_stdout(root, &["add", "alpha.txt"]);
+    if with_commit {
+        let _ = git_stdout(root, &["commit", "-m", "initial"]);
+    }
+}
+
+#[test]
+fn view_stub_boundary_and_linked_worktree_modes() {
+    // 1. Repository with a commit: test stub boundary vs opt-in linked worktree.
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().to_path_buf();
+    init_git_repo(&root, true);
+    init_store(&root);
+    let daemon = spawn_daemon(&root);
+    wait_daemon(&root);
+    wait_until(|| watching(&root) >= 1, SETTLE, "initial import");
+
+    let worktrees_before = git_stdout(&root, &["worktree", "list", "--porcelain"]);
+    let branches_before = git_stdout(&root, &["branch", "--list"]);
+    let index_before = std::fs::read(root.join(".git/index")).unwrap();
+
+    // Stub boundary mode leaves Git registrations untouched across spawn/diff/apply/drop.
+    let stub_spawn = call_ok(
+        &root,
+        "view",
+        json!({ "action": "spawn", "name": "stub-v", "no_git_worktree": true }),
+    );
+    assert_eq!(stub_spawn["view"]["git_mode"], json!("stub_boundary"));
+    assert_eq!(stub_spawn["view"]["git_worktree_requested"], json!(false));
+    assert_eq!(stub_spawn["view"]["git_fallback_reason"], Value::Null);
+    let stub_root = Path::new(stub_spawn["view"]["root"].as_str().unwrap()).to_path_buf();
+
+    assert_eq!(git_stdout(&root, &["worktree", "list", "--porcelain"]), worktrees_before);
+    assert_eq!(git_stdout(&root, &["branch", "--list"]), branches_before);
+    assert_eq!(std::fs::read(root.join(".git/index")).unwrap(), index_before);
+
+    // Git commands inside the stub View must NOT discover the parent repo.
+    let git_inside_stub = Command::new("git")
+        .arg("-C")
+        .arg(&stub_root)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .unwrap();
+    assert!(!git_inside_stub.status.success(), "git inside stub view unexpectedly succeeded");
+
+    std::fs::write(stub_root.join("alpha.txt"), "base\nstub edit\n").unwrap();
+    let stub_diff = call_ok(&root, "view", json!({ "action": "diff", "name": "stub-v" }));
+    assert!(stub_diff["files"].as_array().unwrap().len() == 1);
+    call_ok(&root, "view", json!({ "action": "apply", "name": "stub-v" }));
+    assert_eq!(std::fs::read_to_string(root.join("alpha.txt")).unwrap(), "base\nstub edit\n");
+    call_ok(&root, "view", json!({ "action": "drop", "name": "stub-v" }));
+    assert!(!stub_root.exists());
+    assert_eq!(git_stdout(&root, &["worktree", "list", "--porcelain"]), worktrees_before);
+    assert_eq!(git_stdout(&root, &["branch", "--list"]), branches_before);
+    assert_eq!(std::fs::read(root.join(".git/index")).unwrap(), index_before);
+
+    // Linked worktree opt-in (`no_git_worktree: false`) registers a real checkout and cleans up on drop.
+    let wt_spawn = call_ok(
+        &root,
+        "view",
+        json!({ "action": "spawn", "name": "wt-v", "no_git_worktree": false }),
+    );
+    assert_eq!(wt_spawn["view"]["git_mode"], json!("linked_worktree"));
+    assert_eq!(wt_spawn["view"]["git_worktree_requested"], json!(true));
+    assert_eq!(wt_spawn["view"]["git_fallback_reason"], Value::Null);
+    let wt_root = Path::new(wt_spawn["view"]["root"].as_str().unwrap()).to_path_buf();
+    let worktrees_during = git_stdout(&root, &["worktree", "list", "--porcelain"]);
+    assert_ne!(worktrees_during, worktrees_before);
+    let toplevel = git_stdout(&wt_root, &["rev-parse", "--show-toplevel"]);
+    assert_eq!(
+        Path::new(toplevel.trim()).canonicalize().unwrap(),
+        wt_root.canonicalize().unwrap()
+    );
+
+    std::fs::write(wt_root.join("alpha.txt"), "base\nwt edit\n").unwrap();
+    let wt_diff = call_ok(&root, "view", json!({ "action": "diff", "name": "wt-v" }));
+    assert_eq!(wt_diff["files"].as_array().unwrap().len(), 1);
+    call_ok(&root, "view", json!({ "action": "apply", "name": "wt-v" }));
+    assert_eq!(std::fs::read_to_string(root.join("alpha.txt")).unwrap(), "base\nwt edit\n");
+    call_ok(&root, "view", json!({ "action": "drop", "name": "wt-v" }));
+    assert!(!wt_root.exists());
+    assert_eq!(git_stdout(&root, &["worktree", "list", "--porcelain"]), worktrees_before);
+    assert_eq!(git_stdout(&root, &["branch", "--list"]), branches_before);
+    assert_eq!(std::fs::read(root.join(".git/index")).unwrap(), index_before);
+    drop(daemon);
+
+    // 2. Repository without commits: requesting worktree falls back cleanly to stub_boundary.
+    let dir2 = TempDir::new().unwrap();
+    let root2 = dir2.path().to_path_buf();
+    init_git_repo(&root2, false);
+    init_store(&root2);
+    let daemon2 = spawn_daemon(&root2);
+    wait_daemon(&root2);
+    wait_until(|| watching(&root2) >= 1, SETTLE, "initial import commitless");
+
+    let index2_before = std::fs::read(root2.join(".git/index")).unwrap();
+    let fb_spawn = call_ok(
+        &root2,
+        "view",
+        json!({ "action": "spawn", "name": "unborn-v", "no_git_worktree": false }),
+    );
+    assert_eq!(fb_spawn["view"]["git_mode"], json!("stub_boundary"));
+    assert_eq!(fb_spawn["view"]["git_worktree_requested"], json!(true));
+    assert!(
+        fb_spawn["view"]["git_fallback_reason"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "expected non-empty fallback reason: {fb_spawn}"
+    );
+    let fb_root = Path::new(fb_spawn["view"]["root"].as_str().unwrap()).to_path_buf();
+    let git_inside_fb = Command::new("git")
+        .arg("-C")
+        .arg(&fb_root)
+        .args(["status"])
+        .output()
+        .unwrap();
+    assert!(!git_inside_fb.status.success());
+
+    std::fs::write(fb_root.join("alpha.txt"), "base\nunborn edit\n").unwrap();
+    let fb_diff = call_ok(&root2, "view", json!({ "action": "diff", "name": "unborn-v" }));
+    assert_eq!(fb_diff["files"].as_array().unwrap().len(), 1);
+    call_ok(&root2, "view", json!({ "action": "apply", "name": "unborn-v" }));
+    assert_eq!(std::fs::read_to_string(root2.join("alpha.txt")).unwrap(), "base\nunborn edit\n");
+    call_ok(&root2, "view", json!({ "action": "drop", "name": "unborn-v" }));
+    assert!(!fb_root.exists());
+    assert_eq!(std::fs::read(root2.join(".git/index")).unwrap(), index2_before);
+    drop(daemon2);
+}
+
+#[test]
+fn view_ownership_persists_across_restart_and_summary_is_readonly() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().to_path_buf();
+    std::fs::write(root.join("alpha.txt"), "base\n").unwrap();
+    init_store(&root);
+    let daemon = spawn_daemon(&root);
+    wait_daemon(&root);
+    wait_until(|| watching(&root) >= 1, SETTLE, "initial import");
+
+    let my_pid = std::process::id();
+    let sp = call_ok(
+        &root,
+        "view",
+        json!({
+            "action": "spawn",
+            "name": "owned-v",
+            "no_git_worktree": true,
+            "policy": "temporary",
+            "purpose": "parser-fix",
+            "session": "agent/parent-1",
+            "caller_actor": "agent/claude",
+            "owner_pid": my_pid,
+        }),
+    );
+    let v_meta = &sp["view"];
+    let uid = v_meta["view_uid"].as_str().unwrap().to_owned();
+    assert!(uid.starts_with("vw-"));
+    assert_eq!(v_meta["owner_session"], json!("agent/parent-1"));
+    assert_eq!(v_meta["owner_actor"], json!("agent/claude"));
+    assert_eq!(v_meta["policy"], json!("temporary"));
+    assert_eq!(v_meta["purpose"], json!("parser-fix"));
+    let v_root = Path::new(v_meta["root"].as_str().unwrap()).to_path_buf();
+
+    // Attach a delegated worker (distinct from owner).
+    let aw = call_ok(
+        &root,
+        "view",
+        json!({
+            "action": "attach_worker",
+            "name": "owned-v",
+            "session": "agent/parent-1",
+            "worker_id": "w-codex",
+            "worker_session": "agent/worker-9",
+            "worker_actor": "agent/codex",
+            "worker_pid": my_pid,
+            "role": "implementer",
+        }),
+    );
+    assert_eq!(aw["view"]["owner_session"], json!("agent/parent-1"));
+    assert_eq!(aw["view"]["delegated_workers"].as_array().unwrap().len(), 1);
+
+    // Write an unobserved edit inside the View (do NOT sync!).
+    std::fs::write(v_root.join("unobserved.txt"), "pending edit\n").unwrap();
+    let doc_before = call_ok(&root, "doctor", json!({}));
+
+    // session_summary must report pending capture + unknown verification WITHOUT mutating WAL.
+    let summary = call_ok(
+        &root,
+        "session_summary",
+        json!({ "session": "agent/parent-1" }),
+    );
+    let doc_after = call_ok(&root, "doctor", json!({}));
+    assert_eq!(doc_before["last_lsn"], doc_after["last_lsn"]);
+    assert_eq!(doc_before["records"], doc_after["records"]);
+
+    assert_eq!(summary["owned_count"], json!(1));
+    let owned = &summary["owned_views"][0];
+    assert_eq!(owned["view_uid"], json!(uid));
+    assert_eq!(owned["has_pending_capture"], json!(true));
+    assert_eq!(owned["pending_capture_paths"], json!(["unobserved.txt"]));
+    assert_eq!(owned["verification"]["status"], json!("unknown"));
+    assert_eq!(owned["active_workers_count"], json!(1));
+    assert_eq!(owned["safe_to_reap"], json!(false));
+
+    // Restart daemon and confirm metadata survives identically.
+    drop(daemon);
+    let daemon2 = spawn_daemon(&root);
+    wait_daemon(&root);
+    let summary2 = call_ok(
+        &root,
+        "session_summary",
+        json!({ "session": "agent/parent-1" }),
+    );
+    assert_eq!(summary2["owned_count"], json!(1));
+    let owned2 = &summary2["owned_views"][0];
+    assert_eq!(owned2["view_uid"], json!(uid));
+    assert_eq!(owned2["owner_session"], json!("agent/parent-1"));
+    assert_eq!(owned2["owner_actor"], json!("agent/claude"));
+    assert_eq!(owned2["purpose"], json!("parser-fix"));
+    assert_eq!(owned2["delegated_workers"].as_array().unwrap().len(), 1);
+    assert_eq!(owned2["delegated_workers"][0]["actor"], json!("agent/codex"));
+    drop(daemon2);
+}
+
+#[test]
+fn view_finish_refuses_partial_apply_and_abandon_captures_and_retains_history() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().to_path_buf();
+    std::fs::write(root.join("alpha.txt"), "base a\n").unwrap();
+    std::fs::write(root.join("beta.txt"), "base b\n").unwrap();
+    init_store(&root);
+    let daemon = spawn_daemon(&root);
+    wait_daemon(&root);
+    wait_until(|| watching(&root) >= 2, SETTLE, "initial import");
+
+    let sp = call_ok(
+        &root,
+        "view",
+        json!({
+            "action": "spawn",
+            "name": "partial-v",
+            "no_git_worktree": true,
+            "policy": "temporary",
+            "session": "agent/p1",
+            "caller_actor": "agent/claude",
+            "owner_pid": std::process::id(),
+        }),
+    );
+    let v_root = Path::new(sp["view"]["root"].as_str().unwrap()).to_path_buf();
+    std::fs::write(v_root.join("alpha.txt"), "view a\n").unwrap();
+    std::fs::write(v_root.join("beta.txt"), "view b\n").unwrap();
+
+    // Partial apply: only alpha.txt.
+    let app = call_ok(
+        &root,
+        "view",
+        json!({
+            "action": "apply",
+            "name": "partial-v",
+            "paths": ["alpha.txt"],
+            "session": "agent/p1",
+            "caller_actor": "agent/claude",
+        }),
+    );
+    assert_eq!(app["lifecycle_state"], json!("applied_partial"));
+    assert_eq!(app["remaining_unintegrated_paths"], json!(["beta.txt"]));
+
+    // Foreign session cannot finish or abandon.
+    let err_foreign = call_err(
+        &root,
+        "view",
+        json!({
+            "action": "finish",
+            "name": "partial-v",
+            "session": "agent/other",
+        }),
+    );
+    assert_eq!(err_foreign.code, codes::FORBIDDEN);
+    assert!(v_root.exists());
+
+    // Owner finish MUST refuse when beta.txt remainder exists (never silently drop remainder).
+    let err_rem = call_err(
+        &root,
+        "view",
+        json!({
+            "action": "finish",
+            "name": "partial-v",
+            "session": "agent/p1",
+            "caller_actor": "agent/claude",
+        }),
+    );
+    assert_eq!(err_rem.code, codes::REJECTED);
+    assert!(v_root.exists());
+    assert_eq!(std::fs::read_to_string(v_root.join("beta.txt")).unwrap(), "view b\n");
+
+    // Add an unobserved last edit, then abandon -> durably captures & retains history.
+    std::fs::write(v_root.join("scratch_note.txt"), "ABANDON_RECOVERABLE_TOKEN\n").unwrap();
+    let ab = call_ok(
+        &root,
+        "view",
+        json!({
+            "action": "abandon",
+            "name": "partial-v",
+            "session": "agent/p1",
+            "caller_actor": "agent/claude",
+            "reason": "kept alpha only",
+        }),
+    );
+    assert_eq!(ab["abandoned"], json!(true));
+    assert_eq!(ab["history_retained"], json!(true));
+    assert!(!v_root.exists());
+
+    // Retry abandon is idempotent.
+    let ab_retry = call_ok(
+        &root,
+        "view",
+        json!({
+            "action": "abandon",
+            "name": "partial-v",
+            "session": "agent/p1",
+        }),
+    );
+    assert_eq!(ab_retry["already_abandoned"], json!(true));
+
+    // Recover the unobserved edit from WAL history via grep --history and diff --sheet.
+    let gr = call_ok(
+        &root,
+        "grep",
+        json!({ "pattern": "ABANDON_RECOVERABLE_TOKEN", "history": true }),
+    );
+    assert_eq!(gr["count"], json!(1), "expected history hit: {gr}");
+    let sheet_id = gr["matches"][0]["sheet"].as_u64().unwrap();
+    let sd = call_ok(&root, "diff", json!({ "sheet": sheet_id }));
+    assert!(
+        sd["files"][0]["after"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("ABANDON_RECOVERABLE_TOKEN")
+    );
+    drop(daemon);
+}
+
+#[test]
+fn view_orphan_cleanup_protects_live_child_persistent_legacy_and_captures_last_edit() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().to_path_buf();
+    std::fs::write(root.join("alpha.txt"), "base\n").unwrap();
+    init_store(&root);
+
+    // Inject a legacy unowned ViewSpawn record directly into the store before daemon startup.
+    {
+        let mut store = Store::open(Arc::new(RealFs), root.clone()).unwrap();
+        let legacy_dir = root.join(".sheaf/views/legacy-unowned-v");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        store
+            .publish_metadata(sheaf_store::record::Record::ViewSpawn {
+                view: 1,
+                name: "legacy-unowned-v".to_owned(),
+                parent: 0,
+                at_lsn: store.timeline().last_lsn(),
+                root: legacy_dir.display().to_string(),
+            })
+            .unwrap();
+    }
+
+    let daemon = spawn_daemon(&root);
+    wait_daemon(&root);
+    wait_until(|| watching(&root) >= 1, SETTLE, "initial import");
+
+    // Simulate a parent process that will crash/disconnect.
+    let mut dead_parent = Command::new("sleep")
+        .arg("60")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let dead_parent_pid = dead_parent.id();
+
+    let sp_temp = call_ok(
+        &root,
+        "view",
+        json!({
+            "action": "spawn",
+            "name": "orphan-v",
+            "no_git_worktree": true,
+            "policy": "temporary",
+            "session": "agent/crashed-parent",
+            "caller_actor": "agent/claude",
+            "owner_pid": dead_parent_pid,
+        }),
+    );
+    let orphan_root = Path::new(sp_temp["view"]["root"].as_str().unwrap()).to_path_buf();
+
+    // Also spawn a persistent view with the same dead owner_pid -> must stay protected.
+    let sp_pers = call_ok(
+        &root,
+        "view",
+        json!({
+            "action": "spawn",
+            "name": "keep-v",
+            "no_git_worktree": true,
+            "policy": "persistent",
+            "session": "agent/crashed-parent",
+            "caller_actor": "agent/claude",
+            "owner_pid": dead_parent_pid,
+        }),
+    );
+    let keep_root = Path::new(sp_pers["view"]["root"].as_str().unwrap()).to_path_buf();
+
+    // Launch a live child worker holding cwd inside orphan_root AND register it.
+    let mut live_child = Command::new("sleep")
+        .arg("60")
+        .current_dir(&orphan_root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let child_pid = live_child.id();
+    call_ok(
+        &root,
+        "view",
+        json!({
+            "action": "attach_worker",
+            "name": "orphan-v",
+            "session": "agent/crashed-parent",
+            "worker_id": "live-child",
+            "worker_pid": child_pid,
+        }),
+    );
+
+    // Kill the parent process and reap it so owner_liveness == exited.
+    let _ = dead_parent.kill();
+    let _ = dead_parent.wait();
+
+    // Even with stale_after_s = 0 (expired), live child blocks reaping!
+    let orph_blocked = call_ok(
+        &root,
+        "view",
+        json!({ "action": "orphans", "stale_after_s": 0 }),
+    );
+    assert_eq!(orph_blocked["candidates"].as_array().unwrap().len(), 0);
+    assert_eq!(orph_blocked["blocked"].as_array().unwrap().len(), 1);
+    assert_eq!(orph_blocked["protected"].as_array().unwrap().len(), 2);
+
+    let cl_blocked = call_ok(
+        &root,
+        "view",
+        json!({ "action": "cleanup", "stale_after_s": 0 }),
+    );
+    assert_eq!(cl_blocked["cleaned"].as_array().unwrap().len(), 0);
+    assert!(orphan_root.exists());
+
+    // Now the child writes an unobserved edit, finishes, and detaches.
+    std::fs::write(orphan_root.join("last_edit.txt"), "ORPHAN_LAST_EDIT_99\n").unwrap();
+    let _ = live_child.kill();
+    let _ = live_child.wait();
+    call_ok(
+        &root,
+        "view",
+        json!({ "action": "detach_worker", "name": "orphan-v", "worker_id": "live-child", "allow_foreign_owner": true }),
+    );
+
+    // Dry-run cleanup previews orphan-v without deleting it yet.
+    let dry = call_ok(
+        &root,
+        "view",
+        json!({ "action": "cleanup", "dry_run": true, "stale_after_s": 0 }),
+    );
+    assert_eq!(dry["cleaned"].as_array().unwrap().len(), 1);
+    assert_eq!(dry["protected"].as_array().unwrap().len(), 2);
+    assert!(orphan_root.exists());
+
+    // Actual cleanup captures unobserved edit durably, removes orphan-v, and keeps persistent + legacy.
+    let clean = call_ok(
+        &root,
+        "view",
+        json!({ "action": "cleanup", "stale_after_s": 0 }),
+    );
+    assert_eq!(clean["cleaned"].as_array().unwrap().len(), 1);
+    assert_eq!(clean["cleaned"][0]["history_retained"], json!(true));
+    assert!(!orphan_root.exists());
+    assert!(keep_root.exists());
+    assert!(root.join(".sheaf/views/legacy-unowned-v").exists());
+
+    // Repeated cleanup is idempotent and harmless.
+    let clean2 = call_ok(
+        &root,
+        "view",
+        json!({ "action": "cleanup", "stale_after_s": 0, "names": ["orphan-v"] }),
+    );
+    assert_eq!(clean2["already_cleaned"].as_array().unwrap().len(), 1);
+
+    // Last captured content from the cleaned orphan is recoverable in WAL history.
+    let gr = call_ok(
+        &root,
+        "grep",
+        json!({ "pattern": "ORPHAN_LAST_EDIT_99", "history": true }),
+    );
+    assert_eq!(gr["count"], json!(1), "expected recovered orphan edit: {gr}");
+    drop(daemon);
+}
+
+#[test]
+fn view_selective_cherry_pick_hunks_sheets_opgroups_and_drift() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().to_path_buf();
+    let mut initial = String::new();
+    for i in 0..20 {
+        initial.push_str(&format!("line_{i}\n"));
+    }
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/lib.rs"), &initial).unwrap();
+    std::fs::write(root.join("seq.txt"), "s0\n").unwrap();
+    std::fs::write(root.join("m1.txt"), "m1_base\n").unwrap();
+    std::fs::write(root.join("m2.txt"), "m2_base\n").unwrap();
+    std::fs::write(root.join("ren.txt"), "ren_0\nren_1\nren_2\n").unwrap();
+    std::fs::write(root.join("del.txt"), "to_delete\n").unwrap();
+    std::fs::write(root.join("bin.dat"), &[0u8, 159, 146, 150, 0, 1]).unwrap();
+
+    init_store(&root);
+    let daemon = spawn_daemon(&root);
+    wait_daemon(&root);
+    wait_until(
+        || {
+            let files = call_ok(&root, "diff", json!({}))["files"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            ["src/lib.rs", "seq.txt", "m1.txt", "m2.txt", "ren.txt", "del.txt", "bin.dat"]
+                .iter()
+                .all(|p| files.iter().any(|f| f["path"] == *p))
+        },
+        SETTLE,
+        "initial files tracked",
+    );
+
+    let sp = call_ok(
+        &root,
+        "view",
+        json!({ "action": "spawn", "name": "sel-v", "no_git_worktree": true }),
+    );
+    let v_root = Path::new(sp["view"]["root"].as_str().unwrap()).to_path_buf();
+
+    // Empty explicit selector arrays must be refused cleanly.
+    for (field, val) in [
+        ("paths", json!([])),
+        ("sheets", json!([])),
+        ("op_groups", json!([])),
+        ("hunks", json!([])),
+    ] {
+        let mut p = json!({ "action": "apply", "name": "sel-v", "dry_run": true });
+        p[field] = val;
+        let err = call_err(&root, "view", p);
+        assert_eq!(err.code, sheaf_protocol::codes::INVALID_PARAMS, "{field}: {err:?}");
+    }
+
+    // 1. Same-file independent hunks + concurrent human edit on `main`.
+    let mut main_lines: Vec<String> = initial.lines().map(|l| format!("{l}\n")).collect();
+    main_lines[10] = "line_10_HUMAN\n".to_owned();
+    std::fs::write(root.join("src/lib.rs"), main_lines.concat()).unwrap();
+    wait_until(
+        || {
+            call_ok(&root, "grep", json!({ "pattern": "line_10_HUMAN" }))["count"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 1
+        },
+        SETTLE,
+        "human edit captured on main",
+    );
+
+    let mut view_lines: Vec<String> = initial.lines().map(|l| format!("{l}\n")).collect();
+    view_lines[0] = "line_0_AGENT\n".to_owned();
+    view_lines[19] = "line_19_AGENT\n".to_owned();
+    std::fs::write(v_root.join("src/lib.rs"), view_lines.concat()).unwrap();
+
+    // Sequential dependent Sheets on `seq.txt` (S1 -> S2).
+    std::fs::write(v_root.join("seq.txt"), "s0\ns1\n").unwrap();
+    let _ = call_ok(&root, "view", json!({ "action": "diff", "name": "sel-v" }));
+    std::fs::write(v_root.join("seq.txt"), "s0\ns1\ns2\n").unwrap();
+    let _ = call_ok(&root, "view", json!({ "action": "diff", "name": "sel-v" }));
+
+    // Multi-file OpGroup sync on m1.txt + m2.txt together.
+    std::fs::write(v_root.join("m1.txt"), "m1_agent\n").unwrap();
+    std::fs::write(v_root.join("m2.txt"), "m2_agent\n").unwrap();
+
+    // Binary change on bin.dat.
+    std::fs::write(v_root.join("bin.dat"), &[0u8, 159, 146, 150, 9, 9]).unwrap();
+
+    let diff = call_ok(&root, "view", json!({ "action": "diff", "name": "sel-v" }));
+    let files = diff["files"].as_array().unwrap();
+
+    let lib_entry = files.iter().find(|f| f["path"] == "src/lib.rs").unwrap();
+    assert_eq!(lib_entry["hunk_splittable"], json!(true), "{lib_entry}");
+    let lib_hunks = lib_entry["hunks"].as_array().unwrap();
+    assert_eq!(lib_hunks.len(), 2, "{lib_entry}");
+    let h0 = lib_hunks[0]["id"].as_str().unwrap().to_owned();
+    let h1 = lib_hunks[1]["id"].as_str().unwrap().to_owned();
+
+    let bin_entry = files.iter().find(|f| f["path"] == "bin.dat").unwrap();
+    assert_eq!(bin_entry["hunk_splittable"], json!(false), "{bin_entry}");
+    assert_eq!(bin_entry["hunks"].as_array().unwrap().len(), 0);
+    let fake_bin_err = call_err(
+        &root,
+        "view",
+        json!({ "action": "apply", "name": "sel-v", "hunks": ["bin.dat#h0:00000000"], "dry_run": true }),
+    );
+    assert_eq!(fake_bin_err.code, sheaf_protocol::codes::INVALID_PARAMS);
+
+    // Dependent Sheet refusal without silent expansion: try applying S2 without parent S1.
+    let seq_entry = files.iter().find(|f| f["path"] == "seq.txt").unwrap();
+    let seq_sheets: Vec<u64> = seq_entry["view_only_sheets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap())
+        .collect();
+    assert_eq!(seq_sheets.len(), 2, "{seq_entry}");
+    let child_sheet = *seq_sheets.iter().max().unwrap();
+    let dep_err = call_err(
+        &root,
+        "view",
+        json!({
+            "action": "apply",
+            "name": "sel-v",
+            "sheets": [child_sheet],
+            "dry_run": true
+        }),
+    );
+    assert_eq!(dep_err.code, sheaf_protocol::codes::REJECTED, "{dep_err:?}");
+    let missing_deps = dep_err.data.unwrap()["missing_dependencies"].clone();
+    assert_eq!(missing_deps, json!([*seq_sheets.iter().min().unwrap()]));
+    assert_eq!(std::fs::read_to_string(root.join("seq.txt")).unwrap(), "s0\n");
+
+    // Sub-path apply without plan_token is rejected.
+    let no_tok_err = call_err(
+        &root,
+        "view",
+        json!({ "action": "apply", "name": "sel-v", "hunks": [h0] }),
+    );
+    assert_eq!(no_tok_err.code, sheaf_protocol::codes::REJECTED, "{no_tok_err:?}");
+
+    // Dry-run hunk 0 returns plan_token, resulting_diff, excluded_edits.
+    let preview_h0 = call_ok(
+        &root,
+        "view",
+        json!({ "action": "apply", "name": "sel-v", "hunks": [h0], "dry_run": true }),
+    );
+    let tok_h0 = preview_h0["plan_token"].as_str().unwrap().to_owned();
+    assert!(tok_h0.starts_with("vplan-"), "{preview_h0}");
+    assert!(!preview_h0["excluded_edits"].as_array().unwrap().is_empty());
+
+    // Dirty buffer added between preview and apply blocks apply until forced or cleared.
+    call_ok(
+        &root,
+        "dirty_buffers",
+        json!({ "session": "ed-1", "paths": ["src/lib.rs"] }),
+    );
+    let dirty_err = call_err(
+        &root,
+        "view",
+        json!({ "action": "apply", "name": "sel-v", "hunks": [h0], "plan_token": tok_h0 }),
+    );
+    assert_eq!(dirty_err.code, sheaf_protocol::codes::REJECTED, "{dirty_err:?}");
+    // Clear dirty buffer and test source drift detection!
+    call_ok(
+        &root,
+        "dirty_buffers",
+        json!({ "session": "ed-1", "paths": [] }),
+    );
+
+    // Destination drift between preview and apply rejects stale plan_token with zero writes.
+    let mut main_drifted = std::fs::read_to_string(root.join("src/lib.rs")).unwrap();
+    main_drifted = main_drifted.replace("line_11\n", "line_11_HUMAN_DRIFT\n");
+    std::fs::write(root.join("src/lib.rs"), &main_drifted).unwrap();
+    let drift_err = call_err(
+        &root,
+        "view",
+        json!({ "action": "apply", "name": "sel-v", "hunks": [h0], "plan_token": tok_h0 }),
+    );
+    assert_eq!(drift_err.code, sheaf_protocol::codes::DRIFT, "{drift_err:?}");
+    assert_eq!(drift_err.data.as_ref().unwrap()["stale_plan"], json!(true));
+    assert!(!std::fs::read_to_string(root.join("src/lib.rs")).unwrap().contains("line_0_AGENT"));
+
+    // Source drift between preview and apply also rejects stale plan_token with zero writes.
+    let fresh_p0 = call_ok(
+        &root,
+        "view",
+        json!({ "action": "apply", "name": "sel-v", "hunks": [h0], "dry_run": true }),
+    );
+    let fresh_tok = fresh_p0["plan_token"].as_str().unwrap().to_owned();
+    std::fs::write(v_root.join("extra_drift.txt"), "new drift\n").unwrap();
+    let src_drift_err = call_err(
+        &root,
+        "view",
+        json!({ "action": "apply", "name": "sel-v", "hunks": [h0], "plan_token": fresh_tok }),
+    );
+    assert_eq!(src_drift_err.code, sheaf_protocol::codes::DRIFT, "{src_drift_err:?}");
+    assert_eq!(src_drift_err.data.as_ref().unwrap()["drift_side"], json!("source"));
+    assert!(!std::fs::read_to_string(root.join("src/lib.rs")).unwrap().contains("line_0_AGENT"));
+
+    // Clean preview -> apply Hunk 0 succeeds and preserves concurrent main edits!
+    let p_h0 = call_ok(
+        &root,
+        "view",
+        json!({ "action": "apply", "name": "sel-v", "hunks": [h0], "dry_run": true }),
+    );
+    let a_h0 = call_ok(
+        &root,
+        "view",
+        json!({
+            "action": "apply",
+            "name": "sel-v",
+            "hunks": [h0],
+            "plan_token": p_h0["plan_token"]
+        }),
+    );
+    assert!(a_h0["txn"].as_u64().is_some(), "{a_h0}");
+    let after_h0 = std::fs::read_to_string(root.join("src/lib.rs")).unwrap();
+    assert!(after_h0.contains("line_0_AGENT\n"), "{after_h0}");
+    assert!(after_h0.contains("line_10_HUMAN\n"), "{after_h0}");
+    assert!(after_h0.contains("line_11_HUMAN_DRIFT\n"), "{after_h0}");
+    assert!(!after_h0.contains("line_19_AGENT\n"), "{after_h0}");
+
+    // Round 2 diff shows ONLY Hunk 1 remaining on src/lib.rs!
+    let diff2 = call_ok(&root, "view", json!({ "action": "diff", "name": "sel-v" }));
+    let lib2 = diff2["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "src/lib.rs")
+        .unwrap();
+    let rem_hunks = lib2["hunks"].as_array().unwrap();
+    assert_eq!(rem_hunks.len(), 1, "{lib2}");
+    assert_eq!(rem_hunks[0]["id"], json!(h1));
+
+    // Apply multi-file OpGroup (`m1.txt` + `m2.txt`) together cleanly.
+    let og = diff2["op_groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["paths"].as_array().unwrap().iter().any(|p| p == "m1.txt"))
+        .expect("expected OpGroup covering m1.txt and m2.txt");
+    let gid = og["group"].as_u64().unwrap();
+    let p_og = call_ok(
+        &root,
+        "view",
+        json!({ "action": "apply", "name": "sel-v", "op_groups": [gid], "dry_run": true }),
+    );
+    call_ok(
+        &root,
+        "view",
+        json!({
+            "action": "apply",
+            "name": "sel-v",
+            "op_groups": [gid],
+            "plan_token": p_og["plan_token"]
+        }),
+    );
+    assert_eq!(std::fs::read_to_string(root.join("m1.txt")).unwrap(), "m1_agent\n");
+    assert_eq!(std::fs::read_to_string(root.join("m2.txt")).unwrap(), "m2_agent\n");
+
+    // Rename + modify (`ren.txt` -> `ren_moved.txt`), plus deletion (`del.txt`).
+    std::fs::remove_file(v_root.join("ren.txt")).unwrap();
+    std::fs::write(v_root.join("ren_moved.txt"), "ren_0_mod\nren_1\nren_2\n").unwrap();
+    std::fs::remove_file(v_root.join("del.txt")).unwrap();
+    let diff3 = call_ok(&root, "view", json!({ "action": "diff", "name": "sel-v" }));
+    let ren_entry = diff3["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["view_path"] == "ren_moved.txt")
+        .expect("renamed entry");
+    assert_eq!(ren_entry["change_kind"], json!("renamed_and_modified"));
+    let ren_hunk = ren_entry["hunks"][0]["id"].as_str().unwrap();
+    // Selecting hunk on renamed file rejects cleanly due to unselected rename.
+    let ren_hunk_err = call_err(
+        &root,
+        "view",
+        json!({ "action": "apply", "name": "sel-v", "hunks": [ren_hunk], "dry_run": true }),
+    );
+    assert_eq!(ren_hunk_err.code, sheaf_protocol::codes::REJECTED);
+
+    // Selecting Sheet on renamed file updates content at `ren.txt` WITHOUT renaming!
+    let ren_sheet = ren_entry["view_only_sheets"][0].as_u64().unwrap();
+    let p_rs = call_ok(
+        &root,
+        "view",
+        json!({ "action": "apply", "name": "sel-v", "sheets": [ren_sheet], "dry_run": true }),
+    );
+    call_ok(
+        &root,
+        "view",
+        json!({
+            "action": "apply",
+            "name": "sel-v",
+            "sheets": [ren_sheet],
+            "plan_token": p_rs["plan_token"]
+        }),
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("ren.txt")).unwrap(),
+        "ren_0_mod\nren_1\nren_2\n"
+    );
+    assert!(!root.join("ren_moved.txt").exists());
+
+    // Applying rename & unlink via paths works cleanly.
+    call_ok(
+        &root,
+        "view",
+        json!({ "action": "apply", "name": "sel-v", "paths": ["ren_moved.txt", "del.txt"] }),
+    );
+    assert!(!root.join("ren.txt").exists());
+    assert!(root.join("ren_moved.txt").exists());
+    assert!(!root.join("del.txt").exists());
+
+    drop(daemon);
+}
+
+#[test]
+fn view_selective_apply_verifies_proposed_integrated_result() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().to_path_buf();
+    std::fs::write(root.join("a.txt"), "base_a\n").unwrap();
+    std::fs::write(root.join("b.txt"), "ok_b\n").unwrap();
+    init_store(&root);
+    std::fs::write(
+        root.join(".sheaf/config.toml"),
+        "[verify]\ncommand = \"grep -q CLEAN_OK a.txt && ! grep -q BROKEN b.txt\"\ntimeout_s = 15\non_fail = \"revert\"\n",
+    )
+    .unwrap();
+
+    let daemon = spawn_daemon(&root);
+    wait_daemon(&root);
+    wait_until(
+        || {
+            let files = call_ok(&root, "diff", json!({}))["files"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            files.iter().any(|f| f["path"] == "a.txt")
+                && files.iter().any(|f| f["path"] == "b.txt")
+        },
+        SETTLE,
+        "verify initial files tracked",
+    );
+
+    let sp = call_ok(
+        &root,
+        "view",
+        json!({ "action": "spawn", "name": "verify-sel", "no_git_worktree": true }),
+    );
+    let v_root = Path::new(sp["view"]["root"].as_str().unwrap()).to_path_buf();
+
+    std::fs::write(v_root.join("a.txt"), "CLEAN_OK\n").unwrap();
+    std::fs::write(v_root.join("b.txt"), "BROKEN\n").unwrap();
+
+    // Whole-View apply fails verification because View's b.txt has BROKEN.
+    let whole_err = call_err(&root, "view", json!({ "action": "apply", "name": "verify-sel" }));
+    assert_eq!(whole_err.code, sheaf_protocol::codes::REJECTED, "{whole_err:?}");
+    assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "base_a\n");
+
+    // Cherry-picking only a.txt runs [verify].command against the proposed integrated result
+    // (`main + a.txt`), NOT unfiltered View, so dry-run & real apply BOTH pass!
+    let preview = call_ok(
+        &root,
+        "view",
+        json!({
+            "action": "apply",
+            "name": "verify-sel",
+            "paths": ["a.txt"],
+            "dry_run": true
+        }),
+    );
+    assert_eq!(preview["verify"]["passed"], json!(true), "{preview}");
+    let res = call_ok(
+        &root,
+        "view",
+        json!({
+            "action": "apply",
+            "name": "verify-sel",
+            "paths": ["a.txt"],
+            "plan_token": preview["plan_token"]
+        }),
+    );
+    assert_eq!(res["verify"]["passed"], json!(true), "{res}");
+    assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "CLEAN_OK\n");
+    assert_eq!(std::fs::read_to_string(root.join("b.txt")).unwrap(), "ok_b\n");
+
+    drop(daemon);
+}
+
+#[test]
+fn usage_tracks_views_out_of_store_dropped_history_sparse_partial_and_readonly() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("repo");
+    let external_views_parent = dir.path().join("external_views");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&external_views_parent).unwrap();
+    // Large untracked-size main worktree file must NEVER be counted under active Views.
+    std::fs::write(root.join(".sheafignore"), "ignored_main.bin\n").unwrap();
+    std::fs::write(root.join("ignored_main.bin"), vec![b'X'; 512 * 1024]).unwrap();
+    std::fs::write(root.join("base.txt"), "hello world\n").unwrap();
+
+    init_store(&root);
+    let template = format!("{}/{{view}}", external_views_parent.display());
+    std::fs::write(
+        root.join(".sheaf/config.toml"),
+        format!("[views]\nroot = {template:?}\n"),
+    )
+    .unwrap();
+
+    let daemon = spawn_daemon(&root);
+    wait_daemon(&root);
+    wait_until(
+        || {
+            call_ok(&root, "diff", json!({}))["files"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|f| f["path"] == "base.txt"))
+        },
+        SETTLE,
+        "base.txt tracked",
+    );
+
+    // Spawn view 1 (dropped after capturing unique edit) and view 2 (stays active, out-of-store).
+    let sp1 = call_ok(
+        &root,
+        "view",
+        json!({ "action": "spawn", "name": "dropped-exp", "no_git_worktree": true }),
+    );
+    let v1_root = Path::new(sp1["view"]["root"].as_str().unwrap()).to_path_buf();
+    std::fs::write(v1_root.join("dropped_only.txt"), "DROPPED_SEARCHABLE_TOKEN\n").unwrap();
+    call_ok(&root, "view", json!({ "action": "diff", "name": "dropped-exp" }));
+    call_ok(&root, "view", json!({ "action": "drop", "name": "dropped-exp" }));
+
+    let sp2 = call_ok(
+        &root,
+        "view",
+        json!({ "action": "spawn", "name": "active-oos", "no_git_worktree": true }),
+    );
+    let v2_root = Path::new(sp2["view"]["root"].as_str().unwrap()).to_path_buf();
+    assert!(v2_root.starts_with(&external_views_parent), "expected out-of-store view: {}", v2_root.display());
+    // Sparse file inside active view.
+    {
+        let mut f = std::fs::File::create(v2_root.join("sparse.dat")).unwrap();
+        f.seek(SeekFrom::Start(2 * 1024 * 1024)).unwrap();
+        f.write_all(b"sparse_end").unwrap();
+    }
+
+    // Create an untracked directory under .sheaf/views/stray-dir.
+    std::fs::create_dir_all(root.join(".sheaf/views/stray-dir")).unwrap();
+    std::fs::write(root.join(".sheaf/views/stray-dir/junk.txt"), vec![b'J'; 8192]).unwrap();
+
+    // Unreadable directory check when non-root.
+    #[cfg(unix)]
+    let secret_dir = v2_root.join("unreadable_sub");
+    #[cfg(unix)]
+    let locked = {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } != 0 {
+            std::fs::create_dir_all(&secret_dir).unwrap();
+            std::fs::set_permissions(&secret_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+            true
+        } else {
+            false
+        }
+    };
+
+    let lsn_before = call_ok(&root, "status", json!({}))["last_lsn"].as_u64().unwrap();
+    let u = call_ok(&root, "usage", json!({}));
+    let lsn_after = call_ok(&root, "status", json!({}))["last_lsn"].as_u64().unwrap();
+    assert_eq!(lsn_before, lsn_after, "usage must be read-only");
+
+    let active_arr = u["views"]["active"].as_array().unwrap();
+    assert_eq!(active_arr.len(), 1, "{u}");
+    assert_eq!(active_arr[0]["name"], json!("active-oos"));
+    assert_eq!(active_arr[0]["out_of_store"], json!(true));
+    let v2_logical = active_arr[0]["logical_bytes"].as_u64().unwrap();
+    let v2_alloc = active_arr[0]["allocated_bytes"].as_u64().unwrap();
+    assert!(v2_logical >= 2 * 1024 * 1024);
+    assert!(v2_alloc < v2_logical, "sparse allocation {v2_alloc} < {v2_logical}");
+
+    let untracked = u["views"]["untracked_view_dirs"].as_array().unwrap();
+    assert!(untracked.iter().any(|d| d["name"] == "stray-dir"), "{u}");
+
+    let dropped = u["views"]["dropped_in_history"].as_array().unwrap();
+    assert_eq!(dropped.len(), 1, "{u}");
+    assert_eq!(dropped[0]["name"], json!("dropped-exp"));
+    assert_eq!(dropped[0]["on_disk_allocated_bytes"], json!(0));
+    assert_eq!(dropped[0]["history_retained"], json!(true));
+
+    // History still holds dropped view's searchable content.
+    let gr = call_ok(&root, "grep", json!({ "pattern": "DROPPED_SEARCHABLE_TOKEN", "history": true }));
+    assert_eq!(gr["count"], json!(1));
+
+    // Check history buckets present.
+    assert!(u["history"]["blobs"]["file_count"].as_u64().unwrap() >= 1);
+    assert!(u["history"]["wal_segments"]["file_count"].as_u64().unwrap() >= 1);
+    assert!(u["history"]["recoverable_staging"]["sub_buckets"].is_object());
+
+    #[cfg(unix)]
+    if locked {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(u["partial"], json!(true), "{u}");
+        assert!(!u["inaccessible_paths"].as_array().unwrap().is_empty(), "{u}");
+        assert_eq!(u["confidence"], json!("estimate"), "{u}");
+        let _ = std::fs::set_permissions(&secret_dir, std::fs::Permissions::from_mode(0o755));
+    }
+
+    drop(daemon);
+}
+
+#[test]
+fn astra_regression_guards_finish_retry_hunk_auth_verify_drift_drop_and_fifo() {
+    use std::ffi::{CString, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("repo");
+    let drift_flag = tmp.path().join("trigger_drift");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("seed.txt"), "SEED\n").unwrap();
+    let base_hunk_text = (1..=14)
+        .map(|i| format!("line-{i}\n"))
+        .collect::<String>();
+    std::fs::write(root.join("auth.txt"), &base_hunk_text).unwrap();
+    std::fs::write(root.join("other.txt"), "orig\n").unwrap();
+    std::fs::write(root.join("drift.txt"), "d0\n").unwrap();
+
+    init_store(&root);
+    let v_drift_file = root.join(".sheaf/views/v_drift/drift.txt");
+    let cfg_drift = format!(
+        "[agents]\nmay_undo_actors = [\"self\"]\n\n[verify]\ncommand = \"sh -c 'if [ -f {} ]; then rm {}; echo DRIFTED >> {}; fi; exit 0'\"\ntimeout_s = 10\non_fail = \"revert\"\n",
+        drift_flag.display(),
+        drift_flag.display(),
+        v_drift_file.display()
+    );
+    std::fs::write(root.join(".sheaf/config.toml"), cfg_drift).unwrap();
+
+    let daemon = spawn_daemon(&root);
+    wait_daemon(&root);
+    wait_until(|| watching(&root) >= 4, SETTLE, "initial import");
+
+    // 1. H1: Abandoning/cleaning a historical View must never delete a recreated directory (even non-empty).
+    let sp_h1 = call_ok(
+        &root,
+        "view",
+        json!({ "action": "spawn", "name": "h1-v", "no_git_worktree": true, "policy": "temporary" }),
+    );
+    let h1_root = Path::new(sp_h1["view"]["root"].as_str().unwrap()).to_path_buf();
+    std::fs::write(h1_root.join("h1.txt"), "H1\n").unwrap();
+    call_ok(&root, "view", json!({ "action": "abandon", "name": "h1-v" }));
+    assert!(!h1_root.exists());
+    std::fs::create_dir_all(&h1_root).unwrap();
+    std::fs::write(h1_root.join("keep_me.txt"), "SAFE\n").unwrap();
+    let ab_dry = call_ok(
+        &root,
+        "view",
+        json!({ "action": "abandon", "name": "h1-v", "dry_run": true }),
+    );
+    assert_eq!(ab_dry["already_abandoned"], json!(true));
+    assert!(h1_root.join("keep_me.txt").exists(), "H1 dry-run deleted recreated dir");
+    call_ok(&root, "view", json!({ "action": "abandon", "name": "h1-v" }));
+    assert!(h1_root.join("keep_me.txt").exists(), "H1 retry deleted recreated dir");
+    call_ok(
+        &root,
+        "view",
+        json!({ "action": "cleanup", "names": ["h1-v"] }),
+    );
+    assert!(h1_root.join("keep_me.txt").exists(), "H1 cleanup deleted recreated dir");
+
+    // 2. H6 & M4: Foreign session cannot drop, attach_worker, or detach_worker on owned View.
+    let _sp_own = call_ok(
+        &root,
+        "view",
+        json!({
+            "action": "spawn",
+            "name": "own-guard",
+            "no_git_worktree": true,
+            "policy": "temporary",
+            "session": "agent/sess-a",
+            "caller_actor": "agent/bob",
+        }),
+    );
+    let drop_forb = call_err(
+        &root,
+        "view",
+        json!({ "action": "drop", "name": "own-guard", "session": "agent/sess-b" }),
+    );
+    assert_eq!(drop_forb.code, codes::FORBIDDEN);
+    let attach_forb = call_err(
+        &root,
+        "view",
+        json!({ "action": "attach_worker", "name": "own-guard", "session": "agent/sess-b", "worker_id": "w1" }),
+    );
+    assert_eq!(attach_forb.code, codes::FORBIDDEN);
+    call_ok(
+        &root,
+        "view",
+        json!({ "action": "attach_worker", "name": "own-guard", "session": "agent/sess-a", "worker_id": "w1" }),
+    );
+    let detach_forb = call_err(
+        &root,
+        "view",
+        json!({ "action": "detach_worker", "name": "own-guard", "session": "agent/sess-b", "worker_id": "w1" }),
+    );
+    assert_eq!(detach_forb.code, codes::FORBIDDEN);
+    call_ok(
+        &root,
+        "view",
+        json!({ "action": "detach_worker", "name": "own-guard", "session": "agent/sess-a", "worker_id": "w1" }),
+    );
+
+    // 3. H3: Non-UTF-8 filename inside a View must block abandon with IO error instead of silent loss.
+    let sp_h3 = call_ok(
+        &root,
+        "view",
+        json!({ "action": "spawn", "name": "h3-nonutf8", "no_git_worktree": true, "policy": "temporary" }),
+    );
+    let h3_root = Path::new(sp_h3["view"]["root"].as_str().unwrap()).to_path_buf();
+    let bad_path = h3_root.join(OsStr::from_bytes(b"bad_\xff_name.txt"));
+    std::fs::write(&bad_path, b"PRESERVE_ME").unwrap();
+    let h3_err = call_err(
+        &root,
+        "view",
+        json!({ "action": "abandon", "name": "h3-nonutf8" }),
+    );
+    assert_eq!(h3_err.code, codes::IO);
+    assert!(bad_path.exists(), "H3 deleted uncapturable non-UTF-8 file!");
+    std::fs::remove_file(&bad_path).unwrap();
+    call_ok(&root, "view", json!({ "action": "abandon", "name": "h3-nonutf8" }));
+
+    // 4. H4 & M1: Hunk apply checks original source Sheet actor authorization, and applying all
+    // hunks marks applied_full and lets `finish` succeed even with independent main edits.
+    let sp_auth = call_ok(
+        &root,
+        "view",
+        json!({ "action": "spawn", "name": "v-auth", "no_git_worktree": true, "policy": "persistent" }),
+    );
+    let auth_root = Path::new(sp_auth["view"]["root"].as_str().unwrap()).to_path_buf();
+    let edited_hunks = base_hunk_text
+        .replace("line-2\n", "line-2-BY-BOB\n")
+        .replace("line-13\n", "line-13-BY-BOB\n");
+    std::fs::write(auth_root.join("auth.txt"), &edited_hunks).unwrap();
+    // Capture edit specifically as `agent/bob`.
+    call_ok(
+        &root,
+        "view",
+        json!({
+            "action": "exec",
+            "name": "v-auth",
+            "caller_actor": "agent/bob",
+            "command": ["true"],
+        }),
+    );
+    let diff_auth = call_ok(&root, "view", json!({ "action": "diff", "name": "v-auth" }));
+    let auth_file_entry = diff_auth["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "auth.txt")
+        .unwrap();
+    let hunks = auth_file_entry["hunks"].as_array().unwrap();
+    assert_eq!(hunks.len(), 2, "{diff_auth}");
+    let h0 = hunks[0]["id"].as_str().unwrap().to_owned();
+    let h1 = hunks[1]["id"].as_str().unwrap().to_owned();
+
+    // Actor `agent/alice` cannot apply `agent/bob`'s hunk when may_undo_actors=["self"]!
+    let alice_err = call_err(
+        &root,
+        "view",
+        json!({
+            "action": "apply",
+            "name": "v-auth",
+            "caller_actor": "agent/alice",
+            "enforce_agent_policy": true,
+            "dry_run": true,
+            "hunks": [&h0],
+        }),
+    );
+    assert_eq!(alice_err.code, codes::FORBIDDEN);
+
+    // Owner/bob applies ALL hunks; M1 must recognize full integration -> applied_full!
+    let bob_dry = call_ok(
+        &root,
+        "view",
+        json!({
+            "action": "apply",
+            "name": "v-auth",
+            "caller_actor": "agent/bob",
+            "enforce_agent_policy": true,
+            "dry_run": true,
+            "verify": false,
+            "hunks": [&h0, &h1],
+        }),
+    );
+    let tok_bob = bob_dry["plan_token"].as_str().unwrap().to_owned();
+    let bob_app = call_ok(
+        &root,
+        "view",
+        json!({
+            "action": "apply",
+            "name": "v-auth",
+            "caller_actor": "agent/bob",
+            "enforce_agent_policy": true,
+            "verify": false,
+            "hunks": [&h0, &h1],
+            "plan_token": tok_bob,
+        }),
+    );
+    assert_eq!(bob_app["lifecycle_state"], json!("applied_full"), "{bob_app}");
+    // Independent main edit after spawn must also NOT falsely block finish!
+    std::fs::write(root.join("other.txt"), "independent-main-edit\n").unwrap();
+    wait_until(
+        || {
+            call_ok(
+                &root,
+                "grep",
+                json!({ "pattern": "independent-main-edit", "path": "other.txt" }),
+            )["count"]
+                == json!(1)
+        },
+        SETTLE,
+        "independent main capture",
+    );
+    let fin_m1 = call_ok(&root, "view", json!({ "action": "finish", "name": "v-auth" }));
+    assert_eq!(fin_m1["finished"], json!(true));
+
+    // 5. H5 & M3: Source View drift during verification hook rejects apply with DRIFT before commit!
+    let sp_drift = call_ok(
+        &root,
+        "view",
+        json!({ "action": "spawn", "name": "v_drift", "no_git_worktree": true }),
+    );
+    let v_drift_root = Path::new(sp_drift["view"]["root"].as_str().unwrap()).to_path_buf();
+    std::fs::write(v_drift_root.join("drift.txt"), "d0\nVIEW_CHANGE\n").unwrap();
+    let drift_dry = call_ok(
+        &root,
+        "view",
+        json!({ "action": "apply", "name": "v_drift", "dry_run": true, "verify": false }),
+    );
+    let drift_tok = drift_dry["plan_token"].as_str().unwrap().to_owned();
+    std::fs::write(&drift_flag, "1").unwrap();
+    let drift_err = call_err(
+        &root,
+        "view",
+        json!({
+            "action": "apply",
+            "name": "v_drift",
+            "verify": true,
+            "plan_token": drift_tok,
+        }),
+    );
+    assert_eq!(drift_err.code, codes::DRIFT);
+    assert_eq!(std::fs::read_to_string(root.join("drift.txt")).unwrap(), "d0\n");
+
+    // M3: explicit verify --view sets frozen=false & current=true.
+    let ver_v = call_ok(&root, "verify", json!({ "view": "v_drift" }));
+    assert_eq!(ver_v["frozen"], json!(false));
+    assert_eq!(ver_v["current"], json!(true));
+
+    // 6. M9: Replacing a View's `.git` with a FIFO must not hang status --compact or session_summary.
+    let sp_fifo = call_ok(
+        &root,
+        "view",
+        json!({ "action": "spawn", "name": "v_fifo", "no_git_worktree": true }),
+    );
+    let fifo_git = Path::new(sp_fifo["view"]["root"].as_str().unwrap()).join(".git");
+    std::fs::remove_file(&fifo_git).unwrap();
+    let c_fifo = CString::new(fifo_git.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o644) }, 0);
+    let st_c = call_ok(&root, "status", json!({ "compact": true }));
+    assert_eq!(st_c["compact"], json!(true));
+    let _sum_c = call_ok(&root, "session_summary", json!({}));
+    std::fs::remove_file(&fifo_git).unwrap();
+
+    // 7. M2: Failed verify under on_fail = "report" stays preserved across update_view_after_apply.
+    drop(daemon);
+    let cfg_report = "[agents]\nmay_undo_actors = [\"self\"]\n\n[verify]\ncommand = \"false\"\ntimeout_s = 10\non_fail = \"report\"\n";
+    std::fs::write(root.join(".sheaf/config.toml"), cfg_report).unwrap();
+    let daemon2 = spawn_daemon(&root);
+    wait_daemon(&root);
+    let sp_m2 = call_ok(
+        &root,
+        "view",
+        json!({ "action": "spawn", "name": "v_m2", "no_git_worktree": true }),
+    );
+    let v_m2_root = Path::new(sp_m2["view"]["root"].as_str().unwrap()).to_path_buf();
+    std::fs::write(v_m2_root.join("seed.txt"), "SEED\nM2_CHANGE\n").unwrap();
+    let app_m2 = call_ok(
+        &root,
+        "view",
+        json!({ "action": "apply", "name": "v_m2", "verify": true }),
+    );
+    assert_eq!(app_m2["verify"]["passed"], json!(false));
+    let sum_m2 = call_ok(&root, "session_summary", json!({}));
+    let v_m2_sum = sum_m2["views"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"] == "v_m2")
+        .unwrap();
+    assert_eq!(
+        v_m2_sum["verification"]["status"],
+        json!("failed"),
+        "M2 verification result was clobbered: {v_m2_sum}"
+    );
+    let fin_fail = call_err(&root, "view", json!({ "action": "finish", "name": "v_m2" }));
+    assert_eq!(fin_fail.code, codes::REJECTED);
+
+    drop(daemon2);
+}

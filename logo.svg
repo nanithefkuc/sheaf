@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <!-- Background (remove this rect if you want a transparent SVG on white pages) -->
+  <rect id="background" width="512" height="512" fill="#FFFFFF" />
+
+  <!-- Bottom stem entering underneath Layer 1 -->
+  <path
+    id="stem-entry"
+    d="M 256 456 L 256 432"
+    stroke="#4C1D95"
+    stroke-width="4"
+    stroke-linecap="round"
+  />
+
+  <!-- Layer 1: Larger bottom state plane -->
+  <path
+    id="layer-1"
+    d="M 237 277 Q 256 266 275 277 L 389 343 Q 408 354 389 365 L 275 431 Q 256 442 237 431 L 123 365 Q 104 354 123 343 Z"
+    fill="#7C3AED"
+  />
+
+  <!-- Stem emerging cleanly through Layer 1 center into underneath Layer 2 -->
+  <g id="stem-middle">
+    <path
+      d="M 256 354 L 256 328"
+      stroke="#FFFFFF"
+      stroke-width="9"
+      stroke-linecap="butt"
+    />
+    <path
+      d="M 256 354 L 256 328"
+      stroke="#4C1D95"
+      stroke-width="4"
+      stroke-linecap="round"
+    />
+  </g>
+
+  <!-- Layer 2: Larger middle state plane (white fill with purple outline) -->
+  <path
+    id="layer-2"
+    d="M 237 171 Q 256 160 275 171 L 389 237 Q 408 248 389 259 L 275 325 Q 256 336 237 325 L 123 259 Q 104 248 123 237 Z"
+    fill="#FFFFFF"
+    stroke="#7C3AED"
+    stroke-width="3.5"
+  />
+
+  <!-- Diverging VCS branches from Layer 2 center to Layer 3 -->
+  <g id="branches">
+    <!-- White separation halo where branches cross Layer 2's upper border -->
+    <path
+      d="M 256 248 C 256 198 146 224 156 172"
+      stroke="#FFFFFF"
+      stroke-width="9.5"
+      stroke-linecap="round"
+    />
+    <path
+      d="M 256 248 C 256 198 366 224 356 172"
+      stroke="#FFFFFF"
+      stroke-width="9.5"
+      stroke-linecap="round"
+    />
+
+    <!-- Branch paths -->
+    <path
+      d="M 256 248 C 256 198 146 224 156 172"
+      stroke="#4C1D95"
+      stroke-width="4"
+      stroke-linecap="round"
+    />
+    <path
+      d="M 256 248 C 256 198 366 224 356 172"
+      stroke="#4C1D95"
+      stroke-width="4"
+      stroke-linecap="round"
+    />
+
+    <!-- Arrowheads -->
+    <path
+      d="M 147.7 177.6 L 156 169 L 160.5 180.0"
+      stroke="#4C1D95"
+      stroke-width="4"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+    <path
+      d="M 364.3 177.6 L 356 169 L 351.5 180.0"
+      stroke="#4C1D95"
+      stroke-width="4"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+  </g>
+
+  <!-- Layer 3: Smaller, separated top squares with crisp outlines -->
+  <g id="layer-3">
+    <path
+      id="layer-3-left"
+      d="M 144 61 Q 156 54 168 61 L 240 103 Q 252 110 240 117 L 168 159 Q 156 166 144 159 L 72 117 Q 60 110 72 103 Z"
+      fill="#7C3AED"
+      stroke="#4C1D95"
+      stroke-width="3"
+    />
+    <path
+      id="layer-3-right"
+      d="M 344 61 Q 356 54 368 61 L 440 103 Q 452 110 440 117 L 368 159 Q 356 166 344 159 L 272 117 Q 260 110 272 103 Z"
+      fill="#7C3AED"
+      stroke="#4C1D95"
+      stroke-width="3"
+    />
+  </g>
+</svg>

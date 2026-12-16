@@ -1,41 +1,53 @@
 [workspace]
-resolver = "2"
-members = ["crates/sheaf-core", "crates/sheaf-daemon", "crates/sheaf-cli", "crates/sheaf-mcp"]
+resolver = "3"
+members = [
+    "crates/sheaf-core",
+    "crates/sheaf-store",
+    "crates/sheaf-oracle",
+    "crates/sheaf-conformance",
+    "crates/sheaf-capture",
+    "crates/sheaf-protocol",
+    "crates/sheafd",
+    "crates/sheaf-cli",
+    "crates/sheaf-mcp",
+]
 
 [workspace.package]
-version = "0.1.0"
-edition = "2021"
-rust-version = "1.82"
-license = "MIT"
-repository = "https://github.com/nanithefkuc/sheaf"
-homepage = "https://github.com/nanithefkuc/sheaf"
-authors = ["nanithefkuc"]
+version = "0.2.0-dev"
+edition = "2024"
+rust-version = "1.85"
+publish = false
 
 [workspace.dependencies]
-anyhow = "1"
-thiserror = "1"
+sheaf-core = { path = "crates/sheaf-core" }
+sheaf-store = { path = "crates/sheaf-store" }
+sheaf-oracle = { path = "crates/sheaf-oracle" }
+sheaf-capture = { path = "crates/sheaf-capture" }
+sheaf-protocol = { path = "crates/sheaf-protocol" }
+
+blake3 = "1.8"
+crc32c = "0.6"
+imara-diff = "0.2"
+postcard = { version = "1", features = ["alloc"] }
+roaring = { version = "0.12", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
+smallvec = { version = "1", features = ["serde", "union"] }
+thiserror = "2"
+zstd = "0.14"
 serde_json = "1"
 toml = "0.8"
+anyhow = "1"
+libc = "0.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-inotify = "0.10"
-walkdir = "2"
-globset = "0.4"
-parking_lot = "0.12"
-chrono = { version = "0.4", features = ["serde", "clock"] }
 clap = { version = "4", features = ["derive"] }
-signal-hook = "0.3"
+ignore = "0.4"
+inotify = "0.11"
+fuser = { version = "0.16", default-features = false, features = ["abi-7-31"] }
+regex = "1"
+regex-syntax = "0.8"
+windows-sys = "0.61"
+
+criterion = "0.8"
+proptest = "1.12"
 tempfile = "3"
-loro = "1"
-sha2 = "0.10"
-crc32c = "0.6"
-hex = "0.4"
-zstd = "0.13"
-
-[profile.dev]
-opt-level = 0
-
-[profile.release]
-lto = "thin"
-strip = true

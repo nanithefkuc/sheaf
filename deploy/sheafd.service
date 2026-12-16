@@ -1,0 +1,42 @@
+# Sheaf v2 systemd user service unit.
+#
+# Install to ~/.config/systemd/user/sheafd.service, set SHEAF_ROOT via a
+# drop-in (`systemctl --user edit sheafd`) or /etc/sheaf/sheafd.env, then run:
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now sheafd.service
+
+[Unit]
+Description=Sheaf v2 workspace versioning daemon
+Documentation=file:../README.md
+
+[Service]
+# Binary prefix (matches `./install.sh --install` default) and repository root.
+# Override via /etc/sheaf/sheafd.env or `systemctl --user edit sheafd`.
+Environment=SHEAF_PREFIX=%h/.local/share/sheaf-staged
+Environment=SHEAF_ROOT=
+Environment=SHEAF_SUPERVISOR=systemd
+Environment=MALLOC_ARENA_MAX=2
+EnvironmentFile=-/etc/sheaf/sheafd.env
+
+# SHEAF_ROOT is mandatory: sheaf is per-repository (.sheaf/run/control-v2.sock).
+ExecStart=/bin/sh -c '\
+  test -n "$SHEAF_ROOT" || { echo "sheafd.service: SHEAF_ROOT must be set (EnvironmentFile or drop-in)" >&2; exit 1; }; \
+  test -x "$SHEAF_PREFIX/bin/current/sheafd" || { echo "sheafd.service: no sheafd at $SHEAF_PREFIX/bin/current/sheafd (run ./install.sh --install first)" >&2; exit 1; }; \
+  exec "$SHEAF_PREFIX/bin/current/sheafd" run --root "$SHEAF_ROOT" --backend watcher'
+
+# Safety net for opt-in FUSE (Tier F) mounts: offline detach validates the
+# Sheaf-owned FUSE marker and mount identity, and is a no-op when unmounted.
+ExecStopPost=/bin/sh -c '\
+  test -n "$SHEAF_ROOT" || exit 0; \
+  exec "$SHEAF_PREFIX/bin/current/sheafd" unmount --root "$SHEAF_ROOT" --lazy'
+
+Restart=on-failure
+RestartSec=2
+
+# Tier F (FUSE) requires the setuid fusermount3 helper and the user's mount
+# namespace. Do not enable NoNewPrivileges or PrivateTmp when using FUSE.
+NoNewPrivileges=false
+PrivateTmp=false
+
+[Install]
+WantedBy=default.target

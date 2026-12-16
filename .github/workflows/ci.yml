@@ -1,50 +1,357 @@
-name: CI
+# Sheaf v2 CI — build, then targeted tests, the end-to-end trace matrix, and a
+# performance smoke, on Linux with FUSE available.
+#
+
+name: ci
 
 on:
   push:
-    pull_request:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      full_perf:
+        description: Run full-scale end-to-end performance gates
+        type: boolean
+        default: false
 
-permissions:
-  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
-  verify:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-  perf:
+  build:
+    name: build v2 binaries
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build release binaries
-        run: cargo build --release --workspace --bins
-      - name: Performance gate
-        run: python3 scripts/perf_gate.py
+      - name: Build the v2 binary set (release)
+        run: cargo build --release --workspace
+      - name: Stage the safe binary set together
+        run: |
+          mkdir -p staging/bin
+          for b in sheaf sheafd sheaf-mcp; do
+            test -x "target/release/$b" || { echo "::error::missing built binary $b"; exit 1; }
+            cp "target/release/$b" "staging/bin/$b"
+          done
+          ls -l staging/bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sheaf-v2-staged
+          path: staging
+          if-no-files-found: error
 
-  editor:
+  test:
+    name: workspace tests
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-node@v4
+      - name: Run workspace tests (cargo targets each crate's tests)
+        run: cargo test --workspace --no-fail-fast
+
+  build-test-arm64:
+    name: arm64 cross-build and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: "qemu-aarch64 -L /usr/aarch64-linux-gnu"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          node-version: "20"
-      - name: Build workspace binaries
-        run: cargo build --workspace --bins
-      - name: Install extension dependencies
-        run: npm ci --prefix editors/vscode
-      - name: Type-check the extension
-        run: npm --prefix editors/vscode run check
-      - name: Extension unit tests
-        run: npm --prefix editors/vscode run test:unit
-      - name: Extension-host end-to-end
-        run: xvfb-run -a ./scripts/e2e_vscode.sh
+          targets: aarch64-unknown-linux-gnu
+      - name: Install aarch64 cross-toolchain and QEMU user-mode emulator
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu libc6-arm64-cross qemu-user file
+      - name: Build release binaries for aarch64-unknown-linux-gnu
+        run: |
+          cargo build --release --workspace --target aarch64-unknown-linux-gnu
+          for b in sheaf sheafd sheaf-mcp; do
+            bin="target/aarch64-unknown-linux-gnu/release/$b"
+            test -x "$bin" || { echo "::error::missing built arm64 binary $b"; exit 1; }
+            file "$bin" | grep -q "ARM aarch64" || { echo "::error::$bin is not ARM aarch64"; file "$bin"; exit 1; }
+            qemu-aarch64 -L /usr/aarch64-linux-gnu "$bin" --version
+          done
+      - name: Compile all test targets for aarch64-unknown-linux-gnu
+        run: cargo test --workspace --no-run --target aarch64-unknown-linux-gnu
+      - name: Run non-nested-exec aarch64 tests under qemu-aarch64
+        run: |
+          cargo test --target aarch64-unknown-linux-gnu --no-fail-fast \
+            -p sheaf-core -p sheaf-oracle -p sheaf-conformance -p sheaf-protocol -p sheaf-store
+          cargo test --target aarch64-unknown-linux-gnu --no-fail-fast \
+            -p sheaf-capture --lib --test classifier --test config --test initial --test ring --test session --test watcher --test fuse_save_cycle
+          cargo test --target aarch64-unknown-linux-gnu --no-fail-fast \
+            -p sheafd --lib --test protocol_server
+          cargo test --target aarch64-unknown-linux-gnu --no-fail-fast -p sheaf-cli --bins
+          cargo test --target aarch64-unknown-linux-gnu --no-fail-fast -p sheaf-mcp --bins
+
+  tooling:
+    name: installer and measurement regressions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python3 -m pip install pytest
+      - run: python3 -m pytest scripts/tests -q
+
+  trace:
+    name: e2e trace matrix (watcher)
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        traces:
+          - p1_inplace_truncate_write,p2_temp_rename,p3_backup_rename,p4_probe_file,p5_lock_autosave
+          - p6_delete_recreate,p7_rename_new,p8_rename_overwrite,p9_long_lived_writer,symlink_exec_bit
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/download-artifact@v4
+        with:
+          name: sheaf-v2-staged
+          path: staged
+      - name: Resolve staged v2 prefix
+        run: |
+          sheaf_path=$(find "$PWD/staged" -type f -name sheaf | head -n1)
+          test -n "$sheaf_path" || { echo "::error::staged 'sheaf' not found after artifact download"; exit 1; }
+          prefix=$(cd "$(dirname "$(dirname "$sheaf_path")")" && pwd)
+          chmod +x "$prefix/bin/"* 2>/dev/null || true
+          echo "SHEAF_STAGED_PREFIX=$prefix" >> "$GITHUB_ENV"
+      - name: Install strace (record real syscall traces when present)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq strace
+      - name: Run the §4.5 save-pattern corpus against the staged daemon
+        run: |
+          python3 scripts/e2e_trace.py --prefix "$SHEAF_STAGED_PREFIX" \
+            --only "${{ matrix.traces }}" \
+            --record-traces \
+            --skip-crash --skip-watchdog \
+            --json-out "trace-results-${{ strategy.job-index }}.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: trace-results-${{ strategy.job-index }}
+          path: |
+            trace-results-*.json
+            scripts/fixtures/recorded/
+          if-no-files-found: ignore
+
+  trace-crash:
+    name: crash recovery
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/download-artifact@v4
+        with:
+          name: sheaf-v2-staged
+          path: staged
+      - name: Resolve staged v2 prefix
+        run: |
+          sheaf_path=$(find "$PWD/staged" -type f -name sheaf | head -n1)
+          test -n "$sheaf_path" || { echo "::error::staged 'sheaf' not found after artifact download"; exit 1; }
+          prefix=$(cd "$(dirname "$(dirname "$sheaf_path")")" && pwd)
+          chmod +x "$prefix/bin/"* 2>/dev/null || true
+          echo "SHEAF_STAGED_PREFIX=$prefix" >> "$GITHUB_ENV"
+      - name: Crash-injection + recovery on an isolated temp repo
+        run: |
+          python3 scripts/e2e_trace.py --prefix "$SHEAF_STAGED_PREFIX" \
+            --skip-patterns --skip-watchdog \
+            --json-out trace-crash-results.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: trace-crash-results
+          path: trace-crash-results.json
+          if-no-files-found: ignore
+
+  trace-fuse:
+    name: e2e trace (Tier F mount) — FUSE required
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/download-artifact@v4
+        with:
+          name: sheaf-v2-staged
+          path: staged
+      - name: Resolve staged v2 prefix
+        run: |
+          sheaf_path=$(find "$PWD/staged" -type f -name sheaf | head -n1)
+          test -n "$sheaf_path" || { echo "::error::staged 'sheaf' not found after artifact download"; exit 1; }
+          prefix=$(cd "$(dirname "$(dirname "$sheaf_path")")" && pwd)
+          chmod +x "$prefix/bin/"* 2>/dev/null || true
+          echo "SHEAF_STAGED_PREFIX=$prefix" >> "$GITHUB_ENV"
+      - name: Install the FUSE mount helper
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq fuse3
+      - name: FUSE availability gate (explicit; never a silent skip)
+        run: |
+          if [ ! -e /dev/fuse ]; then
+            echo "::error::FUSE required by this job but /dev/fuse is absent"
+            exit 1
+          fi
+          if ! command -v fusermount3 >/dev/null 2>&1 && ! command -v fusermount >/dev/null 2>&1; then
+            echo "::error::FUSE required by this job but fusermount3/fusermount is absent"
+            exit 1
+          fi
+          ls -l /dev/fuse
+      - name: Mount, observe the filesystem surface, unmount (required)
+        run: |
+          python3 scripts/e2e_trace.py --prefix "$SHEAF_STAGED_PREFIX" \
+            --fuse --require-fuse \
+            --skip-crash --skip-watchdog \
+            --json-out trace-fuse-results.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: trace-fuse-results
+          path: trace-fuse-results.json
+          if-no-files-found: ignore
+
+  perf-smoke:
+    name: performance smoke (quick, FUSE-independent)
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/download-artifact@v4
+        with:
+          name: sheaf-v2-staged
+          path: staged
+      - name: Resolve staged v2 prefix
+        run: |
+          sheaf_path=$(find "$PWD/staged" -type f -name sheaf | head -n1)
+          test -n "$sheaf_path" || { echo "::error::staged 'sheaf' not found after artifact download"; exit 1; }
+          prefix=$(cd "$(dirname "$(dirname "$sheaf_path")")" && pwd)
+          chmod +x "$prefix/bin/"* 2>/dev/null || true
+          echo "SHEAF_STAGED_PREFIX=$prefix" >> "$GITHUB_ENV"
+      - name: Quick-scale smoke (seconds; no compilation)
+        run: |
+          python3 scripts/perf_gate.py --prefix "$SHEAF_STAGED_PREFIX" \
+            --scale quick --group smoke \
+            --summary-only \
+            --json-out perf-smoke.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: perf-smoke
+          path: perf-smoke.json
+          if-no-files-found: ignore
+
+  perf-fuse:
+    name: performance gate Tier F ratios — FUSE required
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/download-artifact@v4
+        with:
+          name: sheaf-v2-staged
+          path: staged
+      - name: Resolve staged v2 prefix
+        run: |
+          sheaf_path=$(find "$PWD/staged" -type f -name sheaf | head -n1)
+          test -n "$sheaf_path" || { echo "::error::staged 'sheaf' not found after artifact download"; exit 1; }
+          prefix=$(cd "$(dirname "$(dirname "$sheaf_path")")" && pwd)
+          chmod +x "$prefix/bin/"* 2>/dev/null || true
+          echo "SHEAF_STAGED_PREFIX=$prefix" >> "$GITHUB_ENV"
+      - name: Install filesystem verification tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ripgrep fuse3
+      - name: FUSE availability gate (explicit; never a silent skip)
+        run: |
+          if [ ! -e /dev/fuse ]; then
+            echo "::error::FUSE required by this job but /dev/fuse is absent"
+            exit 1
+          fi
+          if ! command -v fusermount3 >/dev/null 2>&1 && ! command -v fusermount >/dev/null 2>&1; then
+            echo "::error::FUSE required by this job but fusermount3/fusermount is absent"
+            exit 1
+          fi
+      - name: Tier F ratios (git status / rg through the mount), quick scale
+        run: |
+          python3 scripts/perf_gate.py --prefix "$SHEAF_STAGED_PREFIX" \
+            --scale quick --group fuse \
+            --summary-only \
+            --json-out perf-fuse.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: perf-fuse
+          path: perf-fuse.json
+          if-no-files-found: ignore
+
+  perf-full:
+    name: full-scale end-to-end budgets
+    if: github.event_name == 'workflow_dispatch' && inputs.full_perf
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      SHEAF_BENCH_WORKSPACE: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rust-analyzer
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/download-artifact@v4
+        with:
+          name: sheaf-v2-staged
+          path: staged
+      - name: Resolve staged v2 prefix
+        run: |
+          test -f staged/bin/sheaf
+          chmod +x staged/bin/*
+          echo "SHEAF_STAGED_PREFIX=$PWD/staged" >> "$GITHUB_ENV"
+      - name: Install filesystem verification tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ripgrep fuse3
+      - name: FUSE availability gate
+        run: test -e /dev/fuse && command -v fusermount3
+      - name: Full-scale capture, Chapter undo, and idle memory budgets
+        run: |
+          python3 scripts/perf_gate.py --prefix "$SHEAF_STAGED_PREFIX" \
+            --scale full --acknowledge-full-scale --group smoke --strict \
+            --summary-only --json-out perf-full-smoke.json
+      - name: Full-scale mounted search, status, build, and index budgets
+        run: |
+          python3 scripts/perf_gate.py --prefix "$SHEAF_STAGED_PREFIX" \
+            --scale full --acknowledge-full-scale --group fuse --build --strict \
+            --summary-only --json-out perf-full-fuse-build.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: perf-full
+          path: perf-full-*.json
+          if-no-files-found: ignore

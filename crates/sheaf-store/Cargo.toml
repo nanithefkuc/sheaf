@@ -1,0 +1,32 @@
+[package]
+name = "sheaf-store"
+description = "Sheaf WAL, blobs, store format, transactions, and recovery (design §6)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+sheaf-core.workspace = true
+blake3.workspace = true
+crc32c.workspace = true
+postcard.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+zstd.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+] }
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
