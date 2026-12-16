@@ -39,7 +39,7 @@ use sheaf_core::chapter::{ActorScope, Chapter, SessionKey};
 use sheaf_core::classify::{classify, ClassifyRules};
 use sheaf_core::content::Resolved;
 use sheaf_core::dirop::{DirOpKind, EntryKind, RelPath};
-use sheaf_core::ids::{ActorId, FileId, Lsn, OpGroupId, SheetId, TxnId, ViewId};
+use sheaf_core::ids::{ActorId, DirOpId, FileId, Lsn, OpGroupId, SheetId, TxnId, ViewId};
 use sheaf_core::mask::Mask;
 use sheaf_core::sheet::{ContentKind, Sheet, SheetFlags, SheetPayload};
 use sheaf_core::timeline::{
@@ -63,7 +63,9 @@ use crate::highwater::{Highwater, Watermark};
 use crate::materialize::MaterializeError;
 use crate::observations::{Observation, ObservationLog};
 use crate::profile::{PROFILE_FILE, StoreProfile};
-use crate::record::{ConsumeBy, DriftImage, ManifestImage, Record, TreeManifest};
+use crate::record::{
+    AnnotationRecord, AnnotationTarget, ConsumeBy, DriftImage, ManifestImage, Record, TreeManifest,
+};
 use crate::receipts::{IngressReceipt, ReceiptLog};
 use crate::recover::{RecoveryError, recover};
 use crate::snapshot::{Snapshot, SnapshotExtras};
@@ -131,6 +133,9 @@ pub enum StoreError {
     /// longer fresh: the initial import is only ever the first history.
     #[error("initial import requires a fresh empty store; the timeline already carries history")]
     ImportNotFresh,
+    /// [`Store::stamp_chapter_full`] was called with an invalid historical `at_lsn`.
+    #[error("invalid chapter at_lsn {at_lsn}: {reason}")]
+    InvalidChapterLsn { at_lsn: Lsn, reason: String },
 }
 
 /// An open store: one worktree, one generation WAL, one in-memory timeline.
@@ -280,14 +285,15 @@ impl Store {
             &records,
         );
 
-        // Replay into a fresh timeline and the durable observation log.
+        // Restore the durable actor registry before replay so numeric ids
+        // resolve and annotation-driven interning preserves persisted actor ids.
         let mut timeline = Timeline::new();
-        let mut observations = ObservationLog::default();
-        replay(&mut timeline, &records, &blobs, &mut observations)?;
-
-        // Restore the durable actor registry so numeric ids resolve.
         let actor_records = actors::load(&*fs, &sheaf)?;
         actors::restore(&mut timeline, &actor_records)?;
+
+        // Replay into the fresh timeline and the durable observation log.
+        let mut observations = ObservationLog::default();
+        replay(&mut timeline, &records, &blobs, &mut observations)?;
         let recovery_actor = timeline.intern_actor("recovery");
 
         let executor = Executor::new(
@@ -617,19 +623,105 @@ impl Store {
         scope: ActorScope,
         pinned: bool,
     ) -> Result<Chapter, StoreError> {
-        let lsn = self.next_lsn();
+        self.stamp_chapter_full(view_id, label, scope, pinned, None, None, BTreeMap::new())
+    }
+
+    /// Stamps a named chapter boundary with optional historical `at_lsn`,
+    /// `external_ref`, and `metadata` annotation.
+    ///
+    /// When `at_lsn` is `Some(target)`, validates before writing any WAL
+    /// bytes that `target <= timeline.last_lsn()`, does not split a committed
+    /// transaction mid-batch, and has not expired due to compaction/re-genesis.
+    /// When `external_ref.is_some()` or `!metadata.is_empty()`, publishes the
+    /// `Chapter` and its `Record::Annotation` atomically in a single WAL batch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stamp_chapter_full(
+        &mut self,
+        view_id: ViewId,
+        label: &str,
+        scope: ActorScope,
+        pinned: bool,
+        at_lsn: Option<Lsn>,
+        external_ref: Option<String>,
+        metadata: BTreeMap<String, String>,
+    ) -> Result<Chapter, StoreError> {
+        if let Some(target) = at_lsn {
+            let last_lsn = self.timeline.last_lsn();
+            if target > last_lsn {
+                return Err(StoreError::InvalidChapterLsn {
+                    at_lsn: target,
+                    reason: format!("target Lsn {target} exceeds timeline last_lsn {last_lsn}"),
+                });
+            }
+            let mut current_txn: Option<TxnId> = None;
+            let mut txn_hi: BTreeMap<TxnId, Lsn> = BTreeMap::new();
+            let mut committed: Vec<(TxnId, Lsn)> = Vec::new();
+            for entry in &self.records {
+                match &entry.record {
+                    Record::TxnBegin(plan) => {
+                        txn_hi.insert(plan.id, 0);
+                        current_txn = Some(plan.id);
+                    }
+                    Record::Sheet(_) | Record::DirOp(_) => {
+                        if let Some(txn) = current_txn {
+                            if let Some(hi) = txn_hi.get_mut(&txn) {
+                                *hi = (*hi).max(entry.lsn);
+                            }
+                        }
+                    }
+                    Record::TxnCommit { txn, .. } => {
+                        if let Some(hi) = txn_hi.remove(txn) {
+                            if hi > 0 {
+                                committed.push((*txn, hi));
+                            }
+                        }
+                        if current_txn == Some(*txn) {
+                            current_txn = None;
+                        }
+                    }
+                    Record::Repair { .. } => {
+                        current_txn = None;
+                    }
+                    _ => {}
+                }
+            }
+            for (plan_id, hi) in committed {
+                if plan_id <= target && target < hi {
+                    return Err(StoreError::InvalidChapterLsn {
+                        at_lsn: target,
+                        reason: format!(
+                            "target Lsn {target} falls mid-transaction inside {plan_id}..{hi}"
+                        ),
+                    });
+                }
+            }
+            // Validate view existence and retention before any WAL publish.
+            self.timeline.dir_mask_at(view_id, target)?;
+            for file in self.timeline.file_ids() {
+                self.timeline.mask_at(view_id, file, target)?;
+            }
+        } else {
+            self.timeline.dir_mask(view_id)?;
+        }
+
+        let wal_lsn = self.next_lsn();
         let chapter = Chapter {
-            id: lsn,
+            id: wal_lsn,
             view_id,
             label: label.to_owned(),
             scope,
-            lsn,
+            lsn: at_lsn.unwrap_or(wal_lsn),
             pinned,
         };
-        self.executor.publish(&[Record::Chapter(chapter.clone())])?;
-        self.records
-            .extend(self.executor.take_published_records());
-        self.timeline.apply_chapter(chapter.clone())?;
+        let mut batch = vec![Record::Chapter(chapter.clone())];
+        if external_ref.is_some() || !metadata.is_empty() {
+            batch.push(Record::Annotation(AnnotationRecord {
+                target: AnnotationTarget::Chapter(chapter.id),
+                external_ref,
+                metadata,
+            }));
+        }
+        self.publish_metadata_batch(&batch)?;
         Ok(chapter)
     }
 
@@ -692,30 +784,28 @@ impl Store {
         Ok(self.timeline.apply_branch_delete(name))
     }
 
-    /// Publishes a standalone metadata record (ViewSpawn, ViewDrop, CommitFrame)
-    /// and updates the live timeline/records cache. Returns its assigned Lsn.
-    pub fn publish_metadata(&mut self, record: Record) -> Result<Lsn, StoreError> {
-        let lsn = self.next_lsn();
-        self.executor.publish(&[record.clone()])?;
-        self.records
-            .extend(self.executor.take_published_records());
-        match record {
-            Record::ViewSpawn {
-                view,
-                parent,
-                at_lsn,
-                ..
-            } => self.timeline.apply_view_spawn(view, parent, at_lsn)?,
-            Record::ViewDrop { view, .. } => self.timeline.apply_view_drop(view)?,
-            Record::Branch { branch } => self.timeline.apply_branch(branch)?,
-            Record::BranchDelete { name } => {
-                self.timeline.apply_branch_delete(&name);
-            }
-            Record::Chapter(chapter) => self.timeline.apply_chapter(chapter)?,
-            Record::CommitFrame { .. } | Record::Purge { .. } | Record::ViewMeta(_) => {}
-            _ => {}
+    /// Publishes an atomic batch of metadata records and updates the live
+    /// timeline/records cache. Returns the first assigned WAL Lsn.
+    pub fn publish_metadata_batch(&mut self, records: &[Record]) -> Result<Lsn, StoreError> {
+        if records.is_empty() {
+            return Err(StoreError::Wal(WalError::EmptyBatch));
         }
-        Ok(lsn)
+        let first_lsn = self.next_lsn();
+        let res = self.executor.publish(records);
+        let published = self.executor.take_published_records();
+        self.records.extend(published.iter().cloned());
+        res?;
+        for entry in &published {
+            apply_metadata_record(&mut self.timeline, entry.lsn, &entry.record)?;
+        }
+        Ok(first_lsn)
+    }
+
+    /// Publishes a standalone metadata record (ViewSpawn, ViewDrop, CommitFrame,
+    /// Annotation, etc.) and updates the live timeline/records cache. Returns its
+    /// assigned Lsn.
+    pub fn publish_metadata(&mut self, record: Record) -> Result<Lsn, StoreError> {
+        self.publish_metadata_batch(&[record])
     }
 
     /// Runs retention (re-genesis) and garbage collection (§3.8.3, §3.8.4).
@@ -1322,10 +1412,10 @@ impl ReadOnlyStore {
         let records = replay_base(&fs, &wal_dir, &wal_records, generation.suffix_start_lsn)?;
 
         let mut timeline = Timeline::new();
-        let mut observations = ObservationLog::default();
-        replay(&mut timeline, &records, &blobs, &mut observations)?;
         let actor_records = actors::load(&*fs, &sheaf)?;
         actors::restore(&mut timeline, &actor_records)?;
+        let mut observations = ObservationLog::default();
+        replay(&mut timeline, &records, &blobs, &mut observations)?;
 
         Ok(ReadOnlyStore {
             fs,
@@ -1836,12 +1926,27 @@ fn replay(
     observations: &mut ObservationLog,
 ) -> Result<(), StoreError> {
     let mut pending: BTreeMap<TxnId, TxnPlan> = BTreeMap::new();
+    let mut txn_sheets: BTreeMap<TxnId, Vec<(FileId, ActorId)>> = BTreeMap::new();
+    let mut txn_dirops: BTreeMap<TxnId, Vec<(DirOpId, FileId)>> = BTreeMap::new();
     let mut current_txn: Option<TxnId> = None;
     for entry in records {
         match &entry.record {
-            Record::Sheet(sheet) => timeline.apply_sheet(sheet.clone(), blobs)?,
-            Record::DirOp(op) => timeline.apply_dir_op(op.clone())?,
-            Record::Chapter(chapter) => timeline.apply_chapter(chapter.clone())?,
+            Record::Sheet(sheet) => {
+                timeline.apply_sheet(sheet.clone(), blobs)?;
+                if let Some(txn) = current_txn {
+                    if let Some(sheets) = txn_sheets.get_mut(&txn) {
+                        sheets.push((sheet.file_id, sheet.actor));
+                    }
+                }
+            }
+            Record::DirOp(op) => {
+                timeline.apply_dir_op(op.clone())?;
+                if let Some(txn) = current_txn {
+                    if let Some(dirops) = txn_dirops.get_mut(&txn) {
+                        dirops.push((op.id, op.file_id));
+                    }
+                }
+            }
             Record::Compact {
                 file,
                 members,
@@ -1856,6 +1961,8 @@ fn replay(
             } => timeline.apply_regenesis(*file, horizon, base, dropped, *base_mode, blobs)?,
             Record::TxnBegin(plan) => {
                 pending.insert(plan.id, plan.clone());
+                txn_sheets.insert(plan.id, Vec::new());
+                txn_dirops.insert(plan.id, Vec::new());
                 current_txn = Some(plan.id);
             }
             Record::TxnCommit { txn, .. } => {
@@ -1875,31 +1982,17 @@ fn replay(
                         &plan.dir.off,
                         plan.id,
                     )?;
+                    let sheets = txn_sheets.remove(txn).unwrap_or_default();
+                    let dirops = txn_dirops.remove(txn).unwrap_or_default();
+                    attribute_dir_op_actors(timeline, &sheets, &dirops);
+                } else {
+                    txn_sheets.remove(txn);
+                    txn_dirops.remove(txn);
                 }
                 observations.commit(*txn);
-                current_txn = None;
-            }
-            Record::MaskTransition {
-                view,
-                file,
-                on,
-                off,
-                txn,
-            } => {
-                let on: Vec<SheetId> = on.iter().collect();
-                let off: Vec<SheetId> = off.iter().collect();
-                timeline.apply_mask_transition(
-                    *view,
-                    *file,
-                    &on,
-                    &off,
-                    txn.unwrap_or(entry.lsn),
-                )?;
-            }
-            Record::DirMaskTransition { view, on, off, txn } => {
-                let on: Vec<Lsn> = on.iter().collect();
-                let off: Vec<Lsn> = off.iter().collect();
-                timeline.apply_dir_mask_transition(*view, &on, &off, txn.unwrap_or(entry.lsn))?;
+                if current_txn == Some(*txn) {
+                    current_txn = None;
+                }
             }
             Record::Drift { .. } => {
                 if let Some(observation) = Observation::from_record(entry.lsn, &entry.record) {
@@ -1910,32 +2003,87 @@ fn replay(
                 Some(txn) => observations.pending_consume(txn, *obs, by.clone()),
                 None => observations.consume_standalone(*obs),
             },
-            Record::Branch { branch } => timeline.apply_branch(branch.clone())?,
-            Record::BranchDelete { name } => {
-                timeline.apply_branch_delete(name);
+            Record::Repair { .. } => {
+                current_txn = None;
             }
-            Record::OpGroup { group, sheets } => {
-                timeline.apply_op_group(*group, sheets.clone())?
+            Record::Import { .. } => {}
+            other => {
+                apply_metadata_record(timeline, entry.lsn, other)?;
             }
-            Record::ViewSpawn {
-                view,
-                parent,
-                at_lsn,
-                ..
-            } => {
-                timeline.apply_view_spawn(*view, *parent, *at_lsn)?;
-            }
-            Record::ViewDrop { view, .. } => {
-                timeline.apply_view_drop(*view)?;
-            }
-            Record::Repair { .. }
-            | Record::Import { .. }
-            | Record::CommitFrame { .. }
-            | Record::Purge { .. }
-            | Record::ViewMeta(_) => {}
         }
     }
     Ok(())
+}
+
+/// Applies one metadata/mask record to `timeline`, using `lsn` when an
+/// unbatched transition omits `txn`.
+fn apply_metadata_record(
+    timeline: &mut Timeline,
+    lsn: Lsn,
+    record: &Record,
+) -> Result<(), StoreError> {
+    match record {
+        Record::ViewSpawn {
+            view,
+            parent,
+            at_lsn,
+            ..
+        } => timeline.apply_view_spawn(*view, *parent, *at_lsn)?,
+        Record::ViewDrop { view, .. } => timeline.apply_view_drop(*view)?,
+        Record::Branch { branch } => timeline.apply_branch(branch.clone())?,
+        Record::BranchDelete { name } => {
+            timeline.apply_branch_delete(name);
+        }
+        Record::Chapter(chapter) => timeline.apply_chapter(chapter.clone())?,
+        Record::OpGroup { group, sheets } => timeline.apply_op_group(*group, sheets.clone())?,
+        Record::MaskTransition {
+            view,
+            file,
+            on,
+            off,
+            txn,
+        } => {
+            let on: Vec<SheetId> = on.iter().collect();
+            let off: Vec<SheetId> = off.iter().collect();
+            timeline.apply_mask_transition(*view, *file, &on, &off, txn.unwrap_or(lsn))?;
+        }
+        Record::DirMaskTransition { view, on, off, txn } => {
+            let on: Vec<Lsn> = on.iter().collect();
+            let off: Vec<Lsn> = off.iter().collect();
+            timeline.apply_dir_mask_transition(*view, &on, &off, txn.unwrap_or(lsn))?;
+        }
+        Record::Annotation(ann) => timeline.apply_annotation(ann.clone()),
+        Record::CommitFrame { .. } | Record::Purge { .. } | Record::ViewMeta(_) => {}
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Matches `Timeline::commit_planned` DirOp actor attribution when replaying a
+/// committed transaction's Sheets and DirOps.
+fn attribute_dir_op_actors(
+    timeline: &mut Timeline,
+    sheets: &[(FileId, ActorId)],
+    dirops: &[(DirOpId, FileId)],
+) {
+    if sheets.is_empty() || dirops.is_empty() {
+        return;
+    }
+    let first = sheets[0].1;
+    let unique_actor = sheets
+        .iter()
+        .all(|&(_, actor)| actor == first)
+        .then_some(first);
+    for &(op_id, file_id) in dirops {
+        if let Some(actor) = sheets
+            .iter()
+            .find(|&&(sheet_file, _)| sheet_file == file_id)
+            .map(|&(_, actor)| actor)
+            .or(unique_actor)
+        {
+            timeline.set_dir_op_actor(op_id, actor);
+        }
+    }
 }
 
 pub(crate) fn record_of(record: PlannedRecord<'_>) -> Record {

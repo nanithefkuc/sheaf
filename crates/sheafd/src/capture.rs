@@ -107,6 +107,7 @@ use sheaf_core::timeline::{
 use sheaf_core::txn::{DirPlan, FilePlan, TxnKind, TxnPlan};
 use sheaf_store::exec::ExecError;
 use sheaf_store::fs::PERMISSION_MASK;
+use sheaf_store::record::{AnnotationRecord, AnnotationTarget, Record};
 use sheaf_store::store::{Store, StoreError};
 
 /// Hard bound on image reads during event processing: content sizes are
@@ -594,8 +595,8 @@ fn try_process(
         CaptureEvent::Rename { from, to, meta } => {
             handle_rename(store, stats, from, to, meta, frozen, opgroups, reuse)
         }
-        CaptureEvent::Mkdir { path, mode, .. } => {
-            handle_mkdir(store, stats, path, *mode & PERMISSION_MASK, reuse)
+        CaptureEvent::Mkdir { path, mode, meta } => {
+            handle_mkdir(store, stats, path, *mode & PERMISSION_MASK, meta, reuse)
         }
     }
 }
@@ -683,7 +684,7 @@ fn handle_remove(
                     .timeline()
                     .plan_unlink(0, &rel, &ctx)
                     .map_err(plan_err)?;
-                commit_planned(store, stats, planned)?;
+                commit_planned_with_actor(store, stats, planned, meta.actor.as_deref())?;
                 // §3.7 identity rule 3: remember the unlinked FileId for
                 // the reuse window (the runtime's bounded table).
                 if let Some(drive) = reuse.as_deref_mut() {
@@ -733,7 +734,7 @@ fn handle_remove(
                     compact: None,
                     regenesis: None,
                 };
-                commit_planned(store, stats, planned)
+                commit_planned_with_actor(store, stats, planned, meta.actor.as_deref())
             }
         },
     }
@@ -744,6 +745,7 @@ fn handle_mkdir(
     stats: &mut RuntimeStats,
     path: &Path,
     mode: u32,
+    meta: &CaptureMeta,
     mut reuse: Option<&mut ReuseDrive>,
 ) -> Result<(), CaptureFailure> {
     let rel = rel_path(path)?;
@@ -759,10 +761,10 @@ fn handle_mkdir(
         return Ok(());
     }
     match path_state(store)?.owner(&rel) {
-        None => link_dir(store, stats, &rel, mode),
+        None => link_dir(store, stats, &rel, mode, meta),
         Some(file) => match entry_kind(store, file)? {
             EntryKind::Dir => Ok(()), // already tracked: idempotent re-observation
-            EntryKind::File => unlink_and_link_dir(store, stats, file, &rel, mode),
+            EntryKind::File => unlink_and_link_dir(store, stats, file, &rel, mode, meta),
         },
     }
 }
@@ -823,7 +825,7 @@ fn handle_rename(
         // ask the executor to preflight-verify or rmdir/mkdir on the worktree
         // (avoids preflight drift if `from` was immediately recreated).
         planned.plan.dirs.clear();
-        return commit_planned(store, stats, planned);
+        return commit_planned_with_actor(store, stats, planned, meta.actor.as_deref());
     }
 
     // File renames whose content is captured at the destination freeze the
@@ -852,7 +854,7 @@ fn handle_rename(
                 .timeline()
                 .plan_move(0, &from_rel, &to_rel, &ctx)
                 .map_err(plan_err)?;
-            commit_planned(store, stats, planned)
+            commit_planned_with_actor(store, stats, planned, meta.actor.as_deref())
         }
         (None, Some(_dst_file)) => {
             // Untracked source renamed over a tracked destination: capture the
@@ -1064,7 +1066,7 @@ fn rename_overwrite(
         .map_err(plan_err)?;
     let merged = merge_planned(planned1, planned2);
     let sheet_ids: Vec<u64> = merged.sheets.iter().map(|sheet| sheet.id).collect();
-    commit_planned(store, stats, merged)?;
+    commit_planned_with_actor(store, stats, merged, meta.actor.as_deref())?;
     record_opgroup_capture(opgroups, meta, Path::new(to_rel.as_str()), &sheet_ids);
     Ok(())
 }
@@ -1076,6 +1078,7 @@ fn link_dir(
     stats: &mut RuntimeStats,
     rel: &RelPath,
     _mode: u32,
+    meta: &CaptureMeta,
 ) -> Result<(), CaptureFailure> {
     let txn = store.next_lsn();
     let dir_mask = store.timeline().dir_mask(0)?;
@@ -1105,7 +1108,7 @@ fn link_dir(
         compact: None,
         regenesis: None,
     };
-    commit_planned(store, stats, planned)
+    commit_planned_with_actor(store, stats, planned, meta.actor.as_deref())
 }
 
 /// Kind change file -> dir (Mkdir on a tracked file path): unlink the file's
@@ -1117,6 +1120,7 @@ fn unlink_and_link_dir(
     file: u64,
     rel: &RelPath,
     _mode: u32,
+    meta: &CaptureMeta,
 ) -> Result<(), CaptureFailure> {
     let txn = store.next_lsn();
     let dir_mask = store.timeline().dir_mask(0)?;
@@ -1147,7 +1151,7 @@ fn unlink_and_link_dir(
         compact: None,
         regenesis: None,
     };
-    commit_planned(store, stats, planned)
+    commit_planned_with_actor(store, stats, planned, meta.actor.as_deref())
 }
 
 /// Kind change dir -> file (Upsert on a tracked directory path): unlink the
@@ -1361,8 +1365,34 @@ fn commit_planned(
     stats: &mut RuntimeStats,
     planned: Planned,
 ) -> Result<(), CaptureFailure> {
+    commit_planned_with_actor(store, stats, planned, None)
+}
+
+fn commit_planned_with_actor(
+    store: &mut Store,
+    stats: &mut RuntimeStats,
+    planned: Planned,
+    actor_name: Option<&str>,
+) -> Result<(), CaptureFailure> {
     if planned.is_empty() {
         return Ok(());
+    }
+    let dir_mask: Mask = if !planned.dirops.is_empty() && planned.sheets.is_empty() {
+        planned.dirops.iter().map(|op| op.id).collect()
+    } else {
+        Mask::new()
+    };
+    let attr_actor = (!dir_mask.is_empty())
+        .then(|| actor_name.filter(|n| !n.is_empty() && *n != "unknown"))
+        .flatten()
+        .map(str::to_owned);
+    if let Some(ref name) = attr_actor {
+        store.intern_actor(name).map_err(|err| {
+            CaptureFailure::new(
+                "actor_intern_failed",
+                format!("actor registration failed: {err}"),
+            )
+        })?;
     }
     match store.commit(planned) {
         Ok(report) => {
@@ -1374,7 +1404,6 @@ fn commit_planned(
                     "capture commit met a concurrent writer; the path was left untouched"
                 );
             }
-            Ok(())
         }
         Err(err) => {
             if classify_commit_uncertain(&err) {
@@ -1384,9 +1413,32 @@ fn commit_planned(
                     "commit left the store in an uncertain state; mutations halted under the lock"
                 );
             }
-            Err(CaptureFailure::new("commit_failed", err.to_string()))
+            return Err(CaptureFailure::new("commit_failed", err.to_string()));
         }
     }
+    if let Some(name) = attr_actor {
+        let mut metadata = BTreeMap::new();
+        metadata.insert("actor".to_owned(), name);
+        let ann = AnnotationRecord {
+            target: AnnotationTarget::DirOps(dir_mask),
+            external_ref: None,
+            metadata,
+        };
+        if let Err(err) = store.publish_metadata(Record::Annotation(ann)) {
+            if classify_commit_uncertain(&err) {
+                stats.commit_uncertain = true;
+                tracing::error!(
+                    error = %err,
+                    "dirop annotation left the store in an uncertain state; mutations halted under the lock"
+                );
+            }
+            return Err(CaptureFailure::new(
+                "dirop_annotation_failed",
+                err.to_string(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// `true` when a commit failure may have left a durable WAL write without a

@@ -204,7 +204,7 @@ fn format_log(value: &Value) -> String {
     }
     for entry in entries {
         let lsn = entry.get("lsn").cloned().unwrap_or(Value::Null);
-        match entry.get("kind").and_then(Value::as_str) {
+        let mut line = match entry.get("kind").and_then(Value::as_str) {
             Some("sheet") => {
                 let path = get_str(entry, "path").unwrap_or("-");
                 let actor = get_str(entry, "actor").unwrap_or("-");
@@ -225,9 +225,7 @@ fn format_log(value: &Value) -> String {
                     }
                     _ => String::new(),
                 };
-                lines.push(format!(
-                    "lsn {lsn}: {badge} sheet {path} (actor {actor}{stats})"
-                ));
+                format!("lsn {lsn}: {badge} sheet {path} (actor {actor}{stats})")
             }
             Some("dirop") => {
                 let path = get_str(entry, "path").unwrap_or("-");
@@ -237,31 +235,40 @@ fn format_log(value: &Value) -> String {
                     Some(false) => "[OFF]",
                     None => "",
                 };
-                lines.push(format!("lsn {lsn}: {badge} dirop {path} ({op})"));
+                format!("lsn {lsn}: {badge} dirop {path} ({op})")
             }
             Some("chapter") => {
                 let label = get_str(entry, "label").unwrap_or("?");
                 let id = entry.get("id").cloned().unwrap_or(Value::Null);
                 let pinned = entry.get("pinned").and_then(Value::as_bool).unwrap_or(false);
                 let pinned_suffix = if pinned { " (pinned)" } else { "" };
-                lines.push(format!(
-                    "lsn {lsn}: chapter {id} {label:?}{pinned_suffix}"
-                ));
+                format!("lsn {lsn}: chapter {id} {label:?}{pinned_suffix}")
             }
             Some("branch") => {
                 let name = get_str(entry, "name").unwrap_or("?");
                 let view = entry.get("view").cloned().unwrap_or(Value::Null);
-                lines.push(format!("lsn {lsn}: branch {name} (view {view})"));
+                format!("lsn {lsn}: branch {name} (view {view})")
             }
             Some("commit_frame") => {
                 let sha = get_str(entry, "sha").unwrap_or("?");
                 let short: String = sha.chars().take(10).collect();
                 let msg = get_str(entry, "message").unwrap_or("");
                 let branch = get_str(entry, "git_branch").unwrap_or("detached");
-                lines.push(format!("lsn {lsn}: commit {short} ({branch}) {msg}"));
+                format!("lsn {lsn}: commit {short} ({branch}) {msg}")
             }
-            _ => lines.push(entry.to_string()),
+            _ => {
+                lines.push(entry.to_string());
+                continue;
+            }
+        };
+        if let Some(ext) = entry
+            .get("external_ref")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            line.push_str(&format!(" [ref={ext}]"));
         }
+        lines.push(line);
     }
     if let Some(total) = value.get("total") {
         let truncated = value.get("truncated").and_then(Value::as_bool).unwrap_or(false);
@@ -455,7 +462,13 @@ fn format_chapter(value: &Value) -> String {
             let scope = get_str(chapter, "scope").unwrap_or("?");
             let pinned = chapter.get("pinned").and_then(Value::as_bool).unwrap_or(false);
             let pinned_suffix = if pinned { ", pinned" } else { "" };
-            format!("chapter {label:?} stamped: id {id}, lsn {lsn}, scope {scope}{pinned_suffix}")
+            let ref_suffix = match get_str(chapter, "external_ref").filter(|s| !s.is_empty()) {
+                Some(ext) => format!(" [ref={ext}]"),
+                None => String::new(),
+            };
+            format!(
+                "chapter {label:?} stamped: id {id}, lsn {lsn}, scope {scope}{pinned_suffix}{ref_suffix}"
+            )
         }
         None => fallback(value),
     }
@@ -479,6 +492,9 @@ fn format_mutation(value: &Value) -> String {
                 let action = get_str(w, "action").unwrap_or("?");
                 lines.push(format!("  {action}: {path}"));
             }
+        }
+        if let Some(tok) = get_str(value, "plan_token") {
+            lines.push(format!("plan_token: {tok}"));
         }
         return lines.join("\n");
     }
@@ -512,8 +528,10 @@ fn format_mutation(value: &Value) -> String {
 
 fn format_view_apply(value: &Value) -> String {
     let mut lines = vec![format_mutation(value)];
-    if let Some(tok) = get_str(value, "plan_token") {
-        lines.push(format!("plan_token: {tok}"));
+    if value.get("dry_run").and_then(Value::as_bool) != Some(true) {
+        if let Some(tok) = get_str(value, "plan_token") {
+            lines.push(format!("plan_token: {tok}"));
+        }
     }
     if let Some(diffs) = value.get("resulting_diff").and_then(Value::as_array) {
         if !diffs.is_empty() {
@@ -668,6 +686,27 @@ fn format_grep(value: &Value) -> String {
     lines.join("\n")
 }
 
+fn describe_lease(lease: &Value) -> String {
+    let lid = get_str(lease, "lease_id").unwrap_or("?");
+    let mut parts = vec![format!("id={lid}")];
+    if let Some(ttl) = lease.get("ttl_s").and_then(Value::as_u64) {
+        parts.push(format!("ttl={ttl}s"));
+    }
+    if let Some(rem) = lease.get("expires_in_ms").and_then(Value::as_u64) {
+        parts.push(format!("expires_in={rem}ms"));
+    }
+    if lease.get("expired").and_then(Value::as_bool) == Some(true) {
+        parts.push("expired".to_owned());
+    }
+    if lease.get("disconnected").and_then(Value::as_bool) == Some(true) {
+        parts.push("disconnected".to_owned());
+    }
+    if lease.get("bound_connection").and_then(Value::as_bool) == Some(true) {
+        parts.push("bound".to_owned());
+    }
+    parts.join(", ")
+}
+
 fn format_view(value: &Value) -> String {
     match get_str(value, "action") {
         Some("list") => {
@@ -684,21 +723,47 @@ fn format_view(value: &Value) -> String {
                     let name = get_str(v, "name").unwrap_or("?");
                     let root = get_str(v, "root").unwrap_or("?");
                     let git_mode = get_str(v, "git_mode").unwrap_or("stub_boundary");
-                    format!("view {id} {name}  ({root}, git: {git_mode})")
+                    let mut line = format!("view {id} {name}  ({root}, git: {git_mode})");
+                    if let Some(ext) = get_str(v, "external_ref").filter(|s| !s.is_empty()) {
+                        line.push_str(&format!(" [ref={ext}]"));
+                    }
+                    if let Some(lease) = v.get("lease").filter(|l| l.is_object()) {
+                        line.push_str(&format!(" [lease: {}]", describe_lease(lease)));
+                    }
+                    line
                 })
                 .collect::<Vec<_>>()
                 .join("\n")
         }
         Some("spawn") => {
-            let name = value.get("view").and_then(|v| get_str(v, "name")).unwrap_or("?");
-            let root = value.get("view").and_then(|v| get_str(v, "root")).unwrap_or("?");
-            let git_mode = value.get("view").and_then(|v| get_str(v, "git_mode")).unwrap_or("stub_boundary");
-            let policy = value.get("view").and_then(|v| get_str(v, "policy")).unwrap_or("persistent");
+            let view = value.get("view");
+            let name = view.and_then(|v| get_str(v, "name")).unwrap_or("?");
+            let root = view.and_then(|v| get_str(v, "root")).unwrap_or("?");
+            let git_mode = view.and_then(|v| get_str(v, "git_mode")).unwrap_or("stub_boundary");
+            let policy = view.and_then(|v| get_str(v, "policy")).unwrap_or("persistent");
             let mut out = format!("view {name:?} spawned at {root} (policy: {policy}, git: {git_mode})");
-            if let Some(reason) = value.get("view").and_then(|v| get_str(v, "git_fallback_reason")) {
+            if let Some(ext) = view.and_then(|v| get_str(v, "external_ref")).filter(|s| !s.is_empty()) {
+                out.push_str(&format!(" [ref={ext}]"));
+            }
+            if let Some(lease) = view.and_then(|v| v.get("lease")).filter(|l| l.is_object()) {
+                out.push_str(&format!("\n  lease: {}", describe_lease(lease)));
+            } else if let Some(lid) = get_str(value, "lease_id").filter(|s| !s.is_empty()) {
+                out.push_str(&format!("\n  lease: id={lid}"));
+            }
+            if let Some(reason) = view.and_then(|v| get_str(v, "git_fallback_reason")) {
                 out.push_str(&format!("\n  git fallback: {reason}"));
             }
             out
+        }
+        Some("renew_lease") => {
+            let name = get_str(value, "name").unwrap_or("?");
+            if let Some(lease) = value.get("lease").filter(|l| l.is_object()) {
+                format!("view {name:?} lease renewed ({})", describe_lease(lease))
+            } else if let Some(lid) = get_str(value, "lease_id").filter(|s| !s.is_empty()) {
+                format!("view {name:?} lease renewed (id={lid})")
+            } else {
+                format!("view {name:?} lease renewed")
+            }
         }
         Some("drop") => {
             let name = get_str(value, "name").unwrap_or("?");
@@ -1123,4 +1188,169 @@ fn format_report_issue(value: &Value) -> String {
         lines.push(md.to_owned());
     }
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn format_mutation_emits_plan_token_once_on_dry_run_and_view_apply_does_not_duplicate() {
+        let dry_undo = json!({
+            "dry_run": true,
+            "kind": "undo",
+            "empty": false,
+            "actors_involved": ["alice"],
+            "writes": [{ "action": "write", "path": "a.txt" }],
+            "plan_token": "tplan-0123456789abcdef-fedcba9876543210"
+        });
+        let rendered = format_mutation(&dry_undo);
+        assert!(
+            rendered.contains("plan_token: tplan-0123456789abcdef-fedcba9876543210"),
+            "missing plan_token in format_mutation:\n{rendered}"
+        );
+
+        let dry_apply = json!({
+            "dry_run": true,
+            "kind": "view_apply",
+            "empty": false,
+            "writes": [{ "action": "write", "path": "a.txt" }],
+            "plan_token": "vplan-0123456789abcdef-fedcba9876543210"
+        });
+        let rendered_dry_apply = format_view_apply(&dry_apply);
+        assert_eq!(
+            rendered_dry_apply
+                .matches("plan_token: vplan-0123456789abcdef-fedcba9876543210")
+                .count(),
+            1,
+            "expected exactly one plan_token line in dry-run view_apply:\n{rendered_dry_apply}"
+        );
+
+        let applied = json!({
+            "txn": 12,
+            "applied": ["a.txt"],
+            "plan_token": "vplan-0123456789abcdef-fedcba9876543210"
+        });
+        let rendered_applied = format_view_apply(&applied);
+        assert_eq!(
+            rendered_applied
+                .matches("plan_token: vplan-0123456789abcdef-fedcba9876543210")
+                .count(),
+            1,
+            "expected plan_token on applied view_apply:\n{rendered_applied}"
+        );
+    }
+
+    #[test]
+    fn format_chapter_and_log_and_view_render_external_ref_and_leases() {
+        let ch = json!({
+            "chapter": {
+                "id": 7,
+                "lsn": 5,
+                "label": "before-fix",
+                "scope": "all",
+                "pinned": true,
+                "external_ref": "gh:org/repo#42"
+            }
+        });
+        let ch_out = format_chapter(&ch);
+        assert!(ch_out.contains("[ref=gh:org/repo#42]"), "{ch_out}");
+
+        let ch_empty = json!({
+            "chapter": {
+                "id": 8,
+                "lsn": 8,
+                "label": "plain",
+                "scope": "all",
+                "pinned": false,
+                "external_ref": ""
+            }
+        });
+        assert!(!format_chapter(&ch_empty).contains("[ref="));
+
+        let log_val = json!({
+            "entries": [
+                {
+                    "lsn": 10,
+                    "kind": "sheet",
+                    "path": "a.txt",
+                    "actor": "agent",
+                    "on": true,
+                    "external_ref": "turn-1"
+                },
+                {
+                    "lsn": 9,
+                    "kind": "chapter",
+                    "id": 9,
+                    "label": "cp",
+                    "pinned": false,
+                    "external_ref": "gh:org/repo#1"
+                }
+            ],
+            "total": 2,
+            "truncated": false
+        });
+        let log_out = format_log(&log_val);
+        assert!(log_out.contains(") [ref=turn-1]"), "{log_out}");
+        assert!(log_out.contains("\"cp\" [ref=gh:org/repo#1]"), "{log_out}");
+
+        let spawn_out = format_view(&json!({
+            "action": "spawn",
+            "lease_id": "lease-77",
+            "view": {
+                "name": "v1",
+                "root": "/tmp/v1",
+                "policy": "temporary",
+                "git_mode": "stub_boundary",
+                "external_ref": "task-77",
+                "lease": {
+                    "lease_id": "lease-77",
+                    "ttl_s": 120,
+                    "expires_in_ms": 119500,
+                    "expired": false,
+                    "disconnected": false,
+                    "bound_connection": true
+                }
+            }
+        }));
+        assert!(spawn_out.contains("[ref=task-77]"), "{spawn_out}");
+        assert!(spawn_out.contains("lease: id=lease-77, ttl=120s"), "{spawn_out}");
+
+        let list_out = format_view(&json!({
+            "action": "list",
+            "views": [{
+                "id": 1,
+                "name": "v1",
+                "root": "/tmp/v1",
+                "git_mode": "stub_boundary",
+                "external_ref": "task-77",
+                "lease": {
+                    "lease_id": "lease-77",
+                    "ttl_s": 120,
+                    "expires_in_ms": 5000,
+                    "expired": false,
+                    "disconnected": true,
+                    "bound_connection": false
+                }
+            }]
+        }));
+        assert!(list_out.contains("[ref=task-77]"), "{list_out}");
+        assert!(list_out.contains("[lease: id=lease-77, ttl=120s, expires_in=5000ms, disconnected]"), "{list_out}");
+
+        let renew_out = format_view(&json!({
+            "action": "renew_lease",
+            "name": "v1",
+            "lease_id": "lease-77",
+            "lease": {
+                "lease_id": "lease-77",
+                "ttl_s": 60,
+                "expires_in_ms": 60000,
+                "expired": false,
+                "disconnected": false,
+                "bound_connection": false
+            }
+        }));
+        assert!(renew_out.contains("view \"v1\" lease renewed (id=lease-77, ttl=60s"), "{renew_out}");
+    }
 }

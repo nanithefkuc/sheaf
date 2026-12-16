@@ -78,6 +78,7 @@ enum ArgType {
     Boolean,
     IntegerArray,
     StringArray,
+    StringMap,
     RefOrInteger,
     Enum(&'static [&'static str]),
 }
@@ -102,6 +103,10 @@ impl ArgSpec {
             ArgType::StringArray => json!({
                 "type": "array",
                 "items": { "type": "string" },
+            }),
+            ArgType::StringMap => json!({
+                "type": "object",
+                "additionalProperties": { "type": "string" },
             }),
             ArgType::RefOrInteger => json!({
                 "oneOf": [
@@ -222,6 +227,12 @@ fn read_only_tools() -> Vec<Tool> {
                     kind: ArgType::String,
                     required: false,
                     description: "Filter entries to spans covered by Git commit frames on this branch.",
+                },
+                ArgSpec {
+                    name: "external_ref",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Filter entries by annotation `external_ref` prefix.",
                 },
             ],
             enforce_policy: false,
@@ -599,6 +610,24 @@ fn write_tools() -> Vec<Tool> {
                     required: false,
                     description: "When true, protects history at this boundary from retention GC.",
                 },
+                ArgSpec {
+                    name: "at_lsn",
+                    kind: ArgType::Integer,
+                    required: false,
+                    description: "Optional historical LSN at which to retroactively stamp this Chapter boundary.",
+                },
+                ArgSpec {
+                    name: "external_ref",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Optional external correlation reference string indexed for `sheaf_v2_log` filtering.",
+                },
+                ArgSpec {
+                    name: "metadata",
+                    kind: ArgType::StringMap,
+                    required: false,
+                    description: "Optional flat string key-value metadata attached to this Chapter.",
+                },
             ],
             enforce_policy: false,
             annotations: ToolAnnotations::WRITE_SAFE,
@@ -649,6 +678,12 @@ fn write_tools() -> Vec<Tool> {
                     kind: ArgType::Boolean,
                     required: false,
                     description: "Preview affected files, actors involved, and hazards without modifying disk.",
+                },
+                ArgSpec {
+                    name: "plan_token",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Optional `plan_token` (`tplan-...`) from a prior `dry_run: true` preview; fails with `drift` if timeline or target disk state changed.",
                 },
             ],
             enforce_policy: true,
@@ -701,6 +736,12 @@ fn write_tools() -> Vec<Tool> {
                     required: false,
                     description: "Preview affected files and hazards without modifying disk.",
                 },
+                ArgSpec {
+                    name: "plan_token",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Optional `plan_token` (`tplan-...`) from a prior `dry_run: true` preview; fails with `drift` if timeline or target disk state changed.",
+                },
             ],
             enforce_policy: true,
             annotations: ToolAnnotations::WRITE_SAFE,
@@ -745,6 +786,12 @@ fn write_tools() -> Vec<Tool> {
                     kind: ArgType::Boolean,
                     required: false,
                     description: "Preview affected files, actors, and hazards without modifying disk.",
+                },
+                ArgSpec {
+                    name: "plan_token",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Optional `plan_token` (`tplan-...`) from a prior `dry_run: true` preview; fails with `drift` if timeline or target disk state changed.",
                 },
             ],
             enforce_policy: true,
@@ -878,6 +925,7 @@ fn write_tools() -> Vec<Tool> {
                         "abandon",
                         "orphans",
                         "cleanup",
+                        "renew_lease",
                     ]),
                     required: true,
                     description: "View lifecycle action.",
@@ -886,7 +934,7 @@ fn write_tools() -> Vec<Tool> {
                     name: "name",
                     kind: ArgType::String,
                     required: false,
-                    description: "View name (required for spawn, diff, exec, apply, drop, attach_worker, detach_worker, finish, abandon).",
+                    description: "View name (required for spawn, diff, exec, apply, drop, attach_worker, detach_worker, finish, abandon, renew_lease).",
                 },
                 ArgSpec {
                     name: "no_git_worktree",
@@ -1049,6 +1097,36 @@ fn write_tools() -> Vec<Tool> {
                     kind: ArgType::String,
                     required: false,
                     description: "For `session_summary`: optional session key filter.",
+                },
+                ArgSpec {
+                    name: "lease_id",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "For `spawn` / `renew_lease`: explicit owner lease identifier.",
+                },
+                ArgSpec {
+                    name: "lease_ttl_s",
+                    kind: ArgType::Integer,
+                    required: false,
+                    description: "For `spawn` / `renew_lease`: in-memory owner lease TTL in seconds (>= 1).",
+                },
+                ArgSpec {
+                    name: "disconnect_grace_s",
+                    kind: ArgType::Integer,
+                    required: false,
+                    description: "For `spawn` / `renew_lease`: grace seconds before a bound connection disconnect expires the lease (default 10; 0 expires immediately on disconnect).",
+                },
+                ArgSpec {
+                    name: "bind_connection",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "For `spawn` / `renew_lease`: bind/unbind the lease to the active control connection (effective over persistent clients).",
+                },
+                ArgSpec {
+                    name: "external_ref",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "For `spawn`: optional external correlation reference stored as a View annotation.",
                 },
             ],
             enforce_policy: true,
@@ -1901,6 +1979,25 @@ fn validate_arguments(tool: &Tool, arguments: &Value) -> Result<Value, String> {
                     ));
                 }
             },
+            ArgType::StringMap => match value.as_object() {
+                Some(entries) => {
+                    let mut out = serde_json::Map::new();
+                    for (entry_key, entry_val) in entries {
+                        let Some(s) = entry_val.as_str() else {
+                            return Err(format!(
+                                "invalid params: `{key}` must be a JSON object with string values (non-string value for `{entry_key}`)"
+                            ));
+                        };
+                        out.insert(entry_key.clone(), json!(s));
+                    }
+                    validated.insert(key.clone(), Value::Object(out));
+                }
+                None => {
+                    return Err(format!(
+                        "invalid params: `{key}` must be a JSON object with string values"
+                    ));
+                }
+            },
             ArgType::RefOrInteger => {
                 if let Some(number) = value.as_u64() {
                     validated.insert(key.clone(), json!(number));
@@ -2289,6 +2386,278 @@ fn write_message(stdout: &mut impl Write, message: &Value) -> io::Result<()> {
     serde_json::to_writer(&mut *stdout, message)?;
     stdout.write_all(b"\n")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_config(allow_write: bool) -> ServerConfig {
+        ServerConfig {
+            allow_write,
+            actor: "agent/test".to_owned(),
+            session: "agent/test-1".to_owned(),
+            dynamic_root: false,
+        }
+    }
+
+    fn find_tool<'a>(tools: &'a [Tool], name: &str) -> &'a Tool {
+        tools
+            .iter()
+            .find(|t| t.name == name)
+            .unwrap_or_else(|| panic!("missing tool {name}"))
+    }
+
+    #[test]
+    fn string_map_arg_spec_generates_expected_schema() {
+        let spec = ArgSpec {
+            name: "metadata",
+            kind: ArgType::StringMap,
+            required: false,
+            description: "Key-value metadata.",
+        };
+        assert_eq!(
+            spec.schema(),
+            json!({
+                "type": "object",
+                "additionalProperties": { "type": "string" },
+                "description": "Key-value metadata.",
+            })
+        );
+    }
+
+    #[test]
+    fn tools_list_exposes_wave3_generic_schemas() {
+        let ro_list = tools_list_result(&test_config(false));
+        let ro_tools = ro_list["tools"].as_array().expect("ro tools array");
+        let ro_log = ro_tools
+            .iter()
+            .find(|t| t["name"] == "sheaf_v2_log")
+            .expect("sheaf_v2_log in read-only tools");
+        assert_eq!(
+            ro_log["inputSchema"]["properties"]["external_ref"]["type"],
+            json!("string")
+        );
+
+        let rw_list = tools_list_result(&test_config(true));
+        let rw_tools = rw_list["tools"].as_array().expect("rw tools array");
+
+        let chapter = rw_tools
+            .iter()
+            .find(|t| t["name"] == "sheaf_v2_chapter")
+            .expect("sheaf_v2_chapter");
+        let ch_props = &chapter["inputSchema"]["properties"];
+        assert_eq!(
+            ch_props["at_lsn"],
+            json!({
+                "type": "integer",
+                "minimum": 0,
+                "description": "Optional historical LSN at which to retroactively stamp this Chapter boundary.",
+            })
+        );
+        assert_eq!(
+            ch_props["external_ref"],
+            json!({
+                "type": "string",
+                "description": "Optional external correlation reference string indexed for `sheaf_v2_log` filtering.",
+            })
+        );
+        assert_eq!(
+            ch_props["metadata"],
+            json!({
+                "type": "object",
+                "additionalProperties": { "type": "string" },
+                "description": "Optional flat string key-value metadata attached to this Chapter.",
+            })
+        );
+
+        for tool_name in ["sheaf_v2_undo", "sheaf_v2_redo", "sheaf_v2_rewind"] {
+            let tool = rw_tools
+                .iter()
+                .find(|t| t["name"] == tool_name)
+                .unwrap_or_else(|| panic!("missing {tool_name}"));
+            assert_eq!(
+                tool["inputSchema"]["properties"]["plan_token"]["type"],
+                json!("string"),
+                "{tool_name} should expose string plan_token"
+            );
+        }
+
+        let view = rw_tools
+            .iter()
+            .find(|t| t["name"] == "sheaf_v2_view")
+            .expect("sheaf_v2_view");
+        let view_props = &view["inputSchema"]["properties"];
+        let actions = view_props["action"]["enum"]
+            .as_array()
+            .expect("action enum array");
+        assert!(actions.contains(&json!("renew_lease")));
+        assert!(
+            view_props["name"]["description"]
+                .as_str()
+                .is_some_and(|d| d.contains("renew_lease"))
+        );
+        assert_eq!(view_props["lease_id"]["type"], json!("string"));
+        assert_eq!(view_props["lease_ttl_s"]["type"], json!("integer"));
+        assert_eq!(view_props["lease_ttl_s"]["minimum"], json!(0));
+        assert_eq!(view_props["disconnect_grace_s"]["type"], json!("integer"));
+        assert_eq!(view_props["disconnect_grace_s"]["minimum"], json!(0));
+        assert_eq!(view_props["bind_connection"]["type"], json!("boolean"));
+        assert_eq!(view_props["external_ref"]["type"], json!("string"));
+    }
+
+    #[test]
+    fn validate_arguments_accepts_and_rejects_chapter_wave3_fields() {
+        let tools = tool_definitions(&test_config(true));
+        let chapter = find_tool(&tools, "sheaf_v2_chapter");
+
+        let valid = validate_arguments(
+            chapter,
+            &json!({
+                "label": "wave3-ch",
+                "at_lsn": 42,
+                "external_ref": "ext-123",
+                "metadata": { "k1": "v1", "k2": "" }
+            }),
+        )
+        .expect("valid chapter args");
+        assert_eq!(valid["at_lsn"], json!(42));
+        assert_eq!(valid["external_ref"], json!("ext-123"));
+        assert_eq!(valid["metadata"], json!({ "k1": "v1", "k2": "" }));
+
+        let empty_meta = validate_arguments(
+            chapter,
+            &json!({ "label": "empty-meta", "metadata": {} }),
+        )
+        .expect("empty StringMap object allowed");
+        assert_eq!(empty_meta["metadata"], json!({}));
+
+        for bad_metadata in [
+            json!("not-an-object"),
+            json!(["a", "b"]),
+            json!(42),
+            json!(null),
+            json!(true),
+            json!({ "k": 123 }),
+            json!({ "k": true }),
+            json!({ "k": null }),
+            json!({ "k": ["nested"] }),
+            json!({ "k": { "nested": "v" } }),
+        ] {
+            let err = validate_arguments(
+                chapter,
+                &json!({ "label": "bad", "metadata": bad_metadata }),
+            )
+            .expect_err("non-string-map metadata must be rejected");
+            assert!(err.contains("metadata"), "unexpected error: {err}");
+        }
+
+        for bad_at_lsn in [json!(-1), json!(1.5), json!("42"), json!(true)] {
+            let err = validate_arguments(
+                chapter,
+                &json!({ "label": "bad-lsn", "at_lsn": bad_at_lsn }),
+            )
+            .expect_err("invalid at_lsn must be rejected");
+            assert!(err.contains("at_lsn"), "unexpected error: {err}");
+        }
+
+        for bad_ext_ref in [json!(42), json!(false), json!({})] {
+            let err = validate_arguments(
+                chapter,
+                &json!({ "label": "bad-ref", "external_ref": bad_ext_ref }),
+            )
+            .expect_err("non-string external_ref must be rejected");
+            assert!(err.contains("external_ref"), "unexpected error: {err}");
+        }
+    }
+
+    #[test]
+    fn validate_arguments_accepts_and_rejects_log_and_plan_token_fields() {
+        let tools = tool_definitions(&test_config(true));
+
+        let log = find_tool(&tools, "sheaf_v2_log");
+        let valid_log = validate_arguments(log, &json!({ "external_ref": "task/" }))
+            .expect("valid log external_ref");
+        assert_eq!(valid_log["external_ref"], json!("task/"));
+        let bad_log = validate_arguments(log, &json!({ "external_ref": 7 }))
+            .expect_err("non-string log external_ref must be rejected");
+        assert!(bad_log.contains("external_ref"));
+
+        for tool_name in ["sheaf_v2_undo", "sheaf_v2_redo", "sheaf_v2_rewind"] {
+            let tool = find_tool(&tools, tool_name);
+            let valid = validate_arguments(tool, &json!({ "plan_token": "tplan-abc123" }))
+                .expect("valid plan_token");
+            assert_eq!(valid["plan_token"], json!("tplan-abc123"));
+
+            for bad_tok in [json!(123), json!(true), json!({})] {
+                let err = validate_arguments(tool, &json!({ "plan_token": bad_tok }))
+                    .expect_err("non-string plan_token must be rejected");
+                assert!(err.contains("plan_token"), "unexpected error: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn validate_arguments_accepts_and_rejects_view_lease_and_external_ref_fields() {
+        let tools = tool_definitions(&test_config(true));
+        let view = find_tool(&tools, "sheaf_v2_view");
+
+        let renew = validate_arguments(
+            view,
+            &json!({
+                "action": "renew_lease",
+                "name": "exp-1",
+                "lease_id": "lease-77",
+                "lease_ttl_s": 120,
+                "disconnect_grace_s": 0,
+                "bind_connection": true,
+            }),
+        )
+        .expect("valid renew_lease args");
+        assert_eq!(renew["action"], json!("renew_lease"));
+        assert_eq!(renew["name"], json!("exp-1"));
+        assert_eq!(renew["lease_id"], json!("lease-77"));
+        assert_eq!(renew["lease_ttl_s"], json!(120));
+        assert_eq!(renew["disconnect_grace_s"], json!(0));
+        assert_eq!(renew["bind_connection"], json!(true));
+
+        let spawn = validate_arguments(
+            view,
+            &json!({
+                "action": "spawn",
+                "name": "exp-2",
+                "external_ref": "view-ref-9",
+                "lease_id": "lease-88",
+                "lease_ttl_s": 300,
+                "disconnect_grace_s": 10,
+                "bind_connection": false,
+            }),
+        )
+        .expect("valid spawn args");
+        assert_eq!(spawn["external_ref"], json!("view-ref-9"));
+        assert_eq!(spawn["bind_connection"], json!(false));
+
+        let bad_action = validate_arguments(view, &json!({ "action": "unknown_lease_op" }))
+            .expect_err("unknown action must be rejected");
+        assert!(bad_action.contains("action"));
+
+        for (bad_args, expected_field) in [
+            (json!({ "action": "renew_lease", "lease_id": 123 }), "lease_id"),
+            (json!({ "action": "renew_lease", "lease_ttl_s": -1 }), "lease_ttl_s"),
+            (json!({ "action": "renew_lease", "lease_ttl_s": "60" }), "lease_ttl_s"),
+            (json!({ "action": "renew_lease", "disconnect_grace_s": -5 }), "disconnect_grace_s"),
+            (json!({ "action": "renew_lease", "disconnect_grace_s": 1.5 }), "disconnect_grace_s"),
+            (json!({ "action": "renew_lease", "bind_connection": "true" }), "bind_connection"),
+            (json!({ "action": "spawn", "external_ref": ["a"] }), "external_ref"),
+        ] {
+            let err = validate_arguments(view, &bad_args)
+                .expect_err("invalid view lease/external_ref arg must be rejected");
+            assert!(
+                err.contains(expected_field),
+                "expected `{expected_field}` in error: {err}"
+            );
+        }
+    }
 }
 
 #[cfg(all(test, windows))]

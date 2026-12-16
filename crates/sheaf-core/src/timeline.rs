@@ -69,7 +69,7 @@ use crate::retention::{
     RegenesisError, apply_regenesis, horizon as retention_horizon,
     plan_regenesis as retention_plan_regenesis,
 };
-use crate::metadata::Branch;
+use crate::metadata::{AnnotationInfo, AnnotationRecord, AnnotationTarget, Branch};
 use crate::sheet::{ContentKind, PosOp, Sheet, SheetFlags, SheetPayload};
 use crate::tree::{FugueTree, NodeKey, RunId, Span, TreeError};
 use crate::txn::{DirPlan, DirStep, FileImage, FilePlan, MaterializeStep, TxnKind, TxnPlan};
@@ -401,6 +401,20 @@ pub struct Timeline {
     /// Monotonic counter used to stamp `FileState::last_touch` for LRU tree
     /// eviction.
     access_clock: AtomicU64,
+    /// Actor attribution for DirOps (populated on `commit_planned` when Sheets
+    /// accompany DirOps, or via `AnnotationTarget::DirOps` / `set_dir_op_actor`).
+    dir_op_actors: HashMap<DirOpId, ActorId>,
+    /// Chronological log of applied annotation records.
+    annotations: Vec<AnnotationRecord>,
+    /// Index from `external_ref` to annotated targets.
+    external_ref_index: BTreeMap<String, Vec<AnnotationTarget>>,
+    chapter_annotations: BTreeMap<ChapterId, AnnotationInfo>,
+    op_group_annotations: BTreeMap<OpGroupId, AnnotationInfo>,
+    sheet_annotations: BTreeMap<SheetId, AnnotationInfo>,
+    dirop_annotations: BTreeMap<DirOpId, AnnotationInfo>,
+    view_annotations: BTreeMap<ViewId, AnnotationInfo>,
+    branch_annotations: BTreeMap<String, AnnotationInfo>,
+    commit_frame_annotations: BTreeMap<Lsn, AnnotationInfo>,
 }
 
 impl Clone for Timeline {
@@ -421,6 +435,16 @@ impl Clone for Timeline {
             op_group_index: self.op_group_index.clone(),
             expired_op_groups: self.expired_op_groups.clone(),
             access_clock: AtomicU64::new(self.access_clock.load(Ordering::Relaxed)),
+            dir_op_actors: self.dir_op_actors.clone(),
+            annotations: self.annotations.clone(),
+            external_ref_index: self.external_ref_index.clone(),
+            chapter_annotations: self.chapter_annotations.clone(),
+            op_group_annotations: self.op_group_annotations.clone(),
+            sheet_annotations: self.sheet_annotations.clone(),
+            dirop_annotations: self.dirop_annotations.clone(),
+            view_annotations: self.view_annotations.clone(),
+            branch_annotations: self.branch_annotations.clone(),
+            commit_frame_annotations: self.commit_frame_annotations.clone(),
         }
     }
 }
@@ -452,6 +476,16 @@ impl Timeline {
             op_group_index: BTreeMap::new(),
             expired_op_groups: BTreeMap::new(),
             access_clock: AtomicU64::new(0),
+            dir_op_actors: HashMap::new(),
+            annotations: Vec::new(),
+            external_ref_index: BTreeMap::new(),
+            chapter_annotations: BTreeMap::new(),
+            op_group_annotations: BTreeMap::new(),
+            sheet_annotations: BTreeMap::new(),
+            dirop_annotations: BTreeMap::new(),
+            view_annotations: BTreeMap::new(),
+            branch_annotations: BTreeMap::new(),
+            commit_frame_annotations: BTreeMap::new(),
         }
     }
 
@@ -483,6 +517,14 @@ impl Timeline {
 
     pub fn dir_log(&self) -> &DirLog {
         &self.dir_log
+    }
+
+    pub fn dir_op_actor(&self, id: DirOpId) -> Option<ActorId> {
+        self.dir_op_actors.get(&id).copied()
+    }
+
+    pub fn set_dir_op_actor(&mut self, id: DirOpId, actor: ActorId) {
+        self.dir_op_actors.insert(id, actor);
     }
 
     pub fn last_file_id(&self) -> FileId {
@@ -564,6 +606,121 @@ impl Timeline {
     /// Every registered branch, by name.
     pub fn branches(&self) -> &BTreeMap<String, Branch> {
         &self.branches
+    }
+
+    // -- annotations (Phase 2 metadata) -----------------------------------
+
+    /// Replay one [`AnnotationRecord`]: store it in chronological order,
+    /// index any `external_ref`, merge metadata per target, and attribute
+    /// `DirOp` actors when `"actor"` or `"actor_id"` metadata is present.
+    pub fn apply_annotation(&mut self, ann: AnnotationRecord) {
+        if let Some(ext_ref) = &ann.external_ref {
+            let list = self
+                .external_ref_index
+                .entry(ext_ref.clone())
+                .or_default();
+            if !list.contains(&ann.target) {
+                list.push(ann.target.clone());
+            }
+        }
+        match &ann.target {
+            AnnotationTarget::Chapter(id) => {
+                merge_annotation_info(self.chapter_annotations.entry(*id).or_default(), &ann);
+            }
+            AnnotationTarget::OpGroup(id) => {
+                merge_annotation_info(self.op_group_annotations.entry(*id).or_default(), &ann);
+            }
+            AnnotationTarget::Sheets(mask) => {
+                for sid in mask.iter() {
+                    merge_annotation_info(self.sheet_annotations.entry(sid).or_default(), &ann);
+                }
+            }
+            AnnotationTarget::DirOps(mask) => {
+                let resolved_actor = ann
+                    .metadata
+                    .get("actor")
+                    .filter(|name| !name.is_empty())
+                    .map(|name| self.intern_actor(name))
+                    .or_else(|| {
+                        ann.metadata
+                            .get("actor_id")
+                            .filter(|raw| !raw.is_empty())
+                            .map(|raw| {
+                                raw.parse::<ActorId>()
+                                    .unwrap_or_else(|_| self.intern_actor(raw))
+                            })
+                    });
+                for did in mask.iter() {
+                    merge_annotation_info(self.dirop_annotations.entry(did).or_default(), &ann);
+                    if let Some(actor_id) = resolved_actor {
+                        self.dir_op_actors.insert(did, actor_id);
+                    }
+                }
+            }
+            AnnotationTarget::View(id) => {
+                merge_annotation_info(self.view_annotations.entry(*id).or_default(), &ann);
+            }
+            AnnotationTarget::Branch(name) => {
+                merge_annotation_info(
+                    self.branch_annotations.entry(name.clone()).or_default(),
+                    &ann,
+                );
+            }
+            AnnotationTarget::CommitFrame(lsn) => {
+                merge_annotation_info(
+                    self.commit_frame_annotations.entry(*lsn).or_default(),
+                    &ann,
+                );
+            }
+        }
+        self.annotations.push(ann);
+    }
+
+    pub fn annotations(&self) -> &[AnnotationRecord] {
+        &self.annotations
+    }
+
+    pub fn chapter_annotation(&self, id: ChapterId) -> Option<&AnnotationInfo> {
+        self.chapter_annotations.get(&id)
+    }
+
+    pub fn op_group_annotation(&self, id: OpGroupId) -> Option<&AnnotationInfo> {
+        self.op_group_annotations.get(&id)
+    }
+
+    pub fn sheet_annotation(&self, id: SheetId) -> Option<&AnnotationInfo> {
+        self.sheet_annotations.get(&id)
+    }
+
+    pub fn dirop_annotation(&self, id: DirOpId) -> Option<&AnnotationInfo> {
+        self.dirop_annotations.get(&id)
+    }
+
+    pub fn view_annotation(&self, id: ViewId) -> Option<&AnnotationInfo> {
+        self.view_annotations.get(&id)
+    }
+
+    pub fn branch_annotation(&self, name: &str) -> Option<&AnnotationInfo> {
+        self.branch_annotations.get(name)
+    }
+
+    pub fn commit_frame_annotation(&self, lsn: Lsn) -> Option<&AnnotationInfo> {
+        self.commit_frame_annotations.get(&lsn)
+    }
+
+    pub fn targets_for_external_ref_prefix(&self, prefix: &str) -> Vec<&AnnotationTarget> {
+        let mut out = Vec::new();
+        for (key, targets) in self.external_ref_index.range(prefix.to_owned()..) {
+            if !key.starts_with(prefix) {
+                break;
+            }
+            for target in targets {
+                if !out.contains(&target) {
+                    out.push(target);
+                }
+            }
+        }
+        out
     }
 
     // -- confirmed OpGroups (Phase2 bulk writes) ---------------------------
@@ -948,7 +1105,7 @@ impl Timeline {
         let index = self
             .chapters
             .partition_point(|existing| existing.lsn <= chapter.lsn);
-        self.last_lsn = self.last_lsn.max(chapter.lsn);
+        self.last_lsn = self.last_lsn.max(chapter.lsn).max(chapter.id);
         self.chapters.insert(index, chapter);
         Ok(())
     }
@@ -1317,6 +1474,27 @@ impl Timeline {
             &planned.plan.dir.off,
             txn,
         )?;
+        if !planned.dirops.is_empty() && !planned.sheets.is_empty() {
+            let unique_actor = {
+                let first = planned.sheets[0].actor;
+                planned
+                    .sheets
+                    .iter()
+                    .all(|sheet| sheet.actor == first)
+                    .then_some(first)
+            };
+            for op in &planned.dirops {
+                if let Some(sheet) = planned
+                    .sheets
+                    .iter()
+                    .find(|sheet| sheet.file_id == op.file_id)
+                {
+                    self.dir_op_actors.insert(op.id, sheet.actor);
+                } else if let Some(actor) = unique_actor {
+                    self.dir_op_actors.insert(op.id, actor);
+                }
+            }
+        }
         if let Some((session, actor)) = planned.session {
             self.register_session(session, actor);
         }
@@ -1716,7 +1894,9 @@ impl Timeline {
             .get(&file)
             .ok_or(TimelineError::UnknownFile(file))?;
         let min = members.min().unwrap_or(0);
-        let retained = self.retained_masks(file, Some(min), true)?;
+        let max = members.max().unwrap_or(0);
+        let merge_span = merge_chapters.then_some((min, max));
+        let retained = self.retained_masks(file, Some(min), true, merge_span)?;
         let mut chapter_lsns: Vec<Lsn> = self.chapters.iter().map(|chapter| chapter.lsn).collect();
         chapter_lsns.sort_unstable();
         chapter_lsns.dedup();
@@ -1754,7 +1934,7 @@ impl Timeline {
             .files
             .get(&file)
             .ok_or(TimelineError::UnknownFile(file))?;
-        let retained = self.retained_masks(file, Some(horizon_lsn), false)?;
+        let retained = self.retained_masks(file, Some(horizon_lsn), false, None)?;
         let horizon_set = retention_horizon(&state.dag, &retained, horizon_lsn);
         let plan = retention_plan_regenesis(&state.dag, ctx.blobs, &horizon_set, &retained)?;
         let SheetPayload::Whole { blob, .. } = plan.base.payload else {
@@ -1776,7 +1956,9 @@ impl Timeline {
     /// live masks of every View, the Chapter masks, and every Branch mask
     /// naming `file` (§5.1). `all_chapters` retains every Chapter; otherwise
     /// only pinned Chapters and Chapters newer than `history_after` are
-    /// retained.
+    /// retained. When `merge_chapter_span` is `Some((min, max))`, unpinned
+    /// Chapters inside `[min, max)` are omitted so `merge_chapters: true`
+    /// can compact across their boundaries.
     ///
     /// Mask-history entries are **not** retained: §3.8.1 (c) constrains only
     /// the protected state masks, and a historical mask the rewrite cannot
@@ -1787,6 +1969,7 @@ impl Timeline {
         file: FileId,
         history_after: Option<Lsn>,
         all_chapters: bool,
+        merge_chapter_span: Option<(Lsn, Lsn)>,
     ) -> Result<Vec<Mask>, TimelineError> {
         let mut masks: Vec<Mask> = Vec::new();
         for view in self.views.values() {
@@ -1804,7 +1987,17 @@ impl Timeline {
             {
                 continue;
             }
-            masks.push(self.mask_at(chapter.view_id, file, chapter.lsn)?);
+            if !chapter.pinned
+                && merge_chapter_span
+                    .is_some_and(|(min, max)| chapter.lsn >= min && chapter.lsn < max)
+            {
+                continue;
+            }
+            match self.mask_at(chapter.view_id, file, chapter.lsn) {
+                Ok(mask) => masks.push(mask),
+                Err(TimelineError::ExpiredReference { .. }) if !chapter.pinned => continue,
+                Err(err) => return Err(err),
+            }
         }
         for branch in self.branches.values() {
             if let Some(mask) = branch.masks.get(&file) {
@@ -1917,6 +2110,7 @@ impl Timeline {
             sequential: false,
             policy_applied: false,
             session: None,
+            extra_hazards: Vec::new(),
         })
     }
 
@@ -2953,24 +3147,41 @@ impl Timeline {
             let dst_mask = dst_state.masks.get(&file).cloned().unwrap_or_default();
             let on = src_mask.difference(&dst_mask);
             let dst_path = dst_paths.path_of(file).cloned();
-            if on.is_empty() && dst_path.as_ref() == Some(&src_path) {
+            let src_has_dirops = self
+                .dir_log
+                .ops_for(file)
+                .iter()
+                .any(|op| src_state.dir.contains(op.id) && !dst_state.dir.contains(op.id));
+            if on.is_empty() && !src_has_dirops {
                 continue;
             }
+            let dst_has_dirops = self
+                .dir_log
+                .ops_for(file)
+                .iter()
+                .any(|op| dst_state.dir.contains(op.id) && !src_state.dir.contains(op.id));
             if !on.is_empty() {
                 let entry = draft.touch(file, &dst_mask);
                 for id in on.iter() {
                     entry.new.insert(id);
                 }
             }
-            self.apply_path_catchup(
-                file,
-                &src_path,
-                src_state,
-                dst_path.as_ref(),
-                dst_state,
-                &mut draft,
-                &mut next_id,
-            )?;
+            if src_has_dirops && dst_has_dirops && dst_path.as_ref() != Some(&src_path) {
+                draft.extra_hazards.push(Hazard::PathCollision {
+                    path: src_path,
+                    files: vec![file],
+                });
+            } else {
+                self.apply_path_catchup(
+                    file,
+                    &src_path,
+                    src_state,
+                    dst_path.as_ref(),
+                    dst_state,
+                    &mut draft,
+                    &mut next_id,
+                )?;
+            }
         }
         let unlinked: Vec<FileId> = dst_paths
             .iter()
@@ -2989,10 +3200,25 @@ impl Timeline {
             .map(|(file, _)| file)
             .collect();
         for file in unlinked {
+            let dst_has_dirops = self
+                .dir_log
+                .ops_for(file)
+                .iter()
+                .any(|op| dst_state.dir.contains(op.id) && !src_state.dir.contains(op.id));
+            if dst_has_dirops {
+                if let Some(dst_path) = dst_paths.path_of(file) {
+                    draft.extra_hazards.push(Hazard::PathCollision {
+                        path: dst_path.clone(),
+                        files: vec![file],
+                    });
+                    continue;
+                }
+            }
             self.apply_unlink_catchup(file, src_state, dst_state, &mut draft, &mut next_id)?;
         }
         draft.files.retain(|_, entry| entry.old != entry.new);
-        if draft.files.is_empty() && draft.dir_old == draft.dir_new {
+        if draft.files.is_empty() && draft.dir_old == draft.dir_new && draft.extra_hazards.is_empty()
+        {
             return Ok(Planned::empty(ctx.next_lsn, TxnKind::Apply, dst));
         }
         Build::new(self, dst, draft, ctx.next_lsn, ctx.blobs)?.finish(ctx, None)
@@ -3439,7 +3665,7 @@ impl Timeline {
         let mut sheets = Vec::new();
         for state in self.files.values() {
             for sheet in state.dag.iter() {
-                if sheet.id < start || sheet.id >= end {
+                if sheet.id <= start || sheet.id > end {
                     continue;
                 }
                 if actor.is_some_and(|actor| sheet.actor != actor) {
@@ -3449,7 +3675,37 @@ impl Timeline {
             }
         }
         sheets.sort_unstable();
-        Ok((sheets, Vec::new()))
+
+        let view_state = self.view_state(view)?;
+        let sheets_mask: Mask = sheets.iter().copied().collect();
+        let mut dirops = Vec::new();
+        for op in self.dir_log.ops() {
+            if op.id <= start || op.id > end {
+                continue;
+            }
+            let actor_matches = match actor {
+                None => true,
+                Some(a) => self.dir_op_actor(op.id) == Some(a),
+            };
+            let creation_link_matches = !actor_matches
+                && matches!(op.kind, crate::dirop::DirOpKind::Link { .. })
+                && (view_state.masks.contains_key(&op.file_id)
+                    || view_state.mask_logs.contains_key(&op.file_id)
+                    || view_state.dir.contains(op.id))
+                && self
+                    .files
+                    .get(&op.file_id)
+                    .and_then(|fs| fs.dag.ids().min())
+                    .is_some_and(|creation_sheet| sheets_mask.contains(creation_sheet))
+                && view_state
+                    .masks
+                    .get(&op.file_id)
+                    .is_none_or(|mask| mask.difference(&sheets_mask).is_empty());
+            if actor_matches || creation_link_matches {
+                dirops.push(op.id);
+            }
+        }
+        Ok((sheets, dirops))
     }
 
     /// The image the mask's projection would have on disk.
@@ -4124,6 +4380,8 @@ struct Draft {
     /// final transition, so [`Build::finish`] must not run another one.
     policy_applied: bool,
     session: Option<(SessionKey, ActorId)>,
+    /// Planner-detected hazards (such as divergent dual-DirOp conflicts).
+    extra_hazards: Vec<Hazard>,
 }
 
 impl Draft {
@@ -4360,9 +4618,10 @@ impl<'a> Build<'a> {
         Ok(())
     }
 
-    /// Every text hazard of the draft's transitions (§3.6.1).
+    /// Every hazard of the draft's transitions (§3.6.1).
     fn hazards(&self, ctx: &PlanCtx<'_>) -> Result<Vec<Hazard>, TimelineError> {
         let mut hazards = self.hazards_text(ctx)?;
+        hazards.extend(self.draft.extra_hazards.iter().cloned());
         let empty = BTreeSet::new();
         let occupied = ctx.occupied.unwrap_or(&empty);
         hazards.extend(check_transition(
@@ -4376,7 +4635,7 @@ impl<'a> Build<'a> {
         Ok(hazards)
     }
 
-    /// Text hazards only: `OrphanedEdit`, `ResurrectionCollision`,
+    /// Text and `Whole`-sheet hazards: `OrphanedEdit`, `ResurrectionCollision`,
     /// `ConcurrentOverlap` (§3.6.1 #1–#3).
     fn hazards_text(&self, ctx: &PlanCtx<'_>) -> Result<Vec<Hazard>, TimelineError> {
         let mut hazards = Vec::new();
@@ -4392,20 +4651,47 @@ impl<'a> Build<'a> {
             if historical {
                 continue;
             }
-            if self.kind(file, &draft.old)? != Some(ContentKind::Text)
-                || self.kind(file, &draft.new)? != Some(ContentKind::Text)
-            {
-                continue;
+            let old_kind = self.kind(file, &draft.old)?;
+            let new_kind = self.kind(file, &draft.new)?;
+            if old_kind == Some(ContentKind::Text) && new_kind == Some(ContentKind::Text) {
+                let dag = self.dag(file, &draft.new)?;
+                let tree = self.tree(file, &draft.new)?;
+                hazards.extend(detect_text(
+                    &dag,
+                    &tree,
+                    &draft.old,
+                    &draft.new,
+                    ctx.hazard_opts,
+                )?);
+            } else {
+                let dag = self.dag(file, &draft.new)?;
+                let added = draft.new.difference(&draft.old);
+                let kept = draft.old.intersection(&draft.new);
+                for s in added.iter() {
+                    let Some(s_sheet) = dag.get(s) else {
+                        continue;
+                    };
+                    if matches!(s_sheet.payload, SheetPayload::Meta { .. }) {
+                        continue;
+                    }
+                    for m in kept.iter() {
+                        let Some(m_sheet) = dag.get(m) else {
+                            continue;
+                        };
+                        if matches!(m_sheet.payload, SheetPayload::Meta { .. }) {
+                            continue;
+                        }
+                        if !s_sheet.parents.contains(m) && !m_sheet.parents.contains(s) {
+                            hazards.push(Hazard::ConcurrentOverlap {
+                                file,
+                                a: s.min(m),
+                                b: s.max(m),
+                                lines: LineRange { start: 1, end: 1 },
+                            });
+                        }
+                    }
+                }
             }
-            let dag = self.dag(file, &draft.new)?;
-            let tree = self.tree(file, &draft.new)?;
-            hazards.extend(detect_text(
-                &dag,
-                &tree,
-                &draft.old,
-                &draft.new,
-                ctx.hazard_opts,
-            )?);
         }
         hazards.sort();
         hazards.dedup();
@@ -4612,18 +4898,39 @@ impl<'a> Build<'a> {
             }
             ConflictPolicy::ConflictMarkers => {
                 let hazards = self.hazards(ctx)?;
-                let path_hazards: Vec<Hazard> = hazards
-                    .iter()
-                    .filter(|hazard| {
-                        matches!(
-                            hazard,
-                            Hazard::PathCollision { .. } | Hazard::PathDependency { .. }
-                        )
-                    })
-                    .cloned()
-                    .collect();
-                if !path_hazards.is_empty() {
-                    // Path hazards fall back to Strict (§3.6.2).
+                let mut non_marker = false;
+                for hazard in &hazards {
+                    match hazard {
+                        Hazard::PathCollision { .. } | Hazard::PathDependency { .. } => {
+                            non_marker = true;
+                            break;
+                        }
+                        Hazard::OrphanedEdit { file, .. }
+                        | Hazard::ResurrectionCollision { file, .. }
+                        | Hazard::ConcurrentOverlap { file, .. } => {
+                            let old = self
+                                .draft
+                                .files
+                                .get(file)
+                                .map(|d| d.old.clone())
+                                .unwrap_or_default();
+                            let target = self
+                                .draft
+                                .files
+                                .get(file)
+                                .map(|d| d.new.clone())
+                                .unwrap_or_default();
+                            if self.kind(*file, &old)? != Some(ContentKind::Text)
+                                || self.kind(*file, &target)? != Some(ContentKind::Text)
+                            {
+                                non_marker = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if non_marker {
+                    // Path and non-text hazards fall back to Strict (§3.6.2).
                     return Err(PlanError::Refused(Box::new(Refusal {
                         policy: ConflictPolicy::ConflictMarkers,
                         hazards,
@@ -5193,6 +5500,15 @@ struct RunAcc {
 // ---------------------------------------------------------------------------
 // Drift composition and small helpers
 // ---------------------------------------------------------------------------
+
+fn merge_annotation_info(slot: &mut AnnotationInfo, ann: &AnnotationRecord) {
+    if let Some(ext_ref) = &ann.external_ref {
+        slot.external_ref = Some(ext_ref.clone());
+    }
+    for (k, v) in &ann.metadata {
+        slot.metadata.insert(k.clone(), v.clone());
+    }
+}
 
 fn mask_of(ids: impl IntoIterator<Item = SheetId>) -> Mask {
     ids.into_iter().collect()

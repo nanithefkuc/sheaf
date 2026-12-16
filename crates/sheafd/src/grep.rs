@@ -336,9 +336,9 @@ pub fn execute_grep(
             let end = timeline
                 .chapters()
                 .iter()
-                .skip(idx + 1)
-                .find(|next| next.view_id == ch.view_id)
-                .map(|next| next.lsn)
+                .filter(|other| other.view_id == ch.view_id && other.lsn > ch.lsn)
+                .map(|other| other.lsn)
+                .min()
                 .unwrap_or(u64::MAX);
             Some((ch.lsn, end, ch.label.clone()))
         }
@@ -473,7 +473,7 @@ pub fn execute_grep(
                 }
             }
             if let Some((ch_start, ch_end, _)) = &chapter_span {
-                if !newest_sheet.is_some_and(|sid| sid >= *ch_start && sid < *ch_end) {
+                if !newest_sheet.is_some_and(|sid| sid > *ch_start && sid <= *ch_end) {
                     continue;
                 }
             }
@@ -575,7 +575,7 @@ pub fn execute_grep(
                 }
             }
             if let Some((ch_start, ch_end, _)) = &chapter_span {
-                if sheet_id < *ch_start || sheet_id >= *ch_end {
+                if sheet_id <= *ch_start || sheet_id > *ch_end {
                     continue;
                 }
             }
@@ -707,8 +707,8 @@ fn enclosing_chapter(timeline: &Timeline, view: ViewId, lsn: Lsn) -> Option<Stri
     timeline
         .chapters()
         .iter()
-        .rev()
-        .find(|ch| ch.view_id == view && ch.lsn <= lsn)
+        .filter(|ch| ch.view_id == view && ch.lsn < lsn)
+        .max_by_key(|ch| ch.lsn)
         .map(|ch| ch.label.clone())
 }
 

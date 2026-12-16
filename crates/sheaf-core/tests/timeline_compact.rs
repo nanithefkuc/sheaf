@@ -15,6 +15,7 @@ fn p(text: &str) -> RelPath {
 
 const MODE: u32 = 0o644;
 
+#[derive(Clone)]
 struct World {
     tl: Timeline,
     next_lsn: Lsn,
@@ -491,4 +492,206 @@ fn partial_historical_mask_is_expired_by_compaction() {
     );
     // The projection is unchanged.
     assert_eq!(world.bytes(), before);
+}
+
+#[test]
+fn merge_chapters_compacts_across_unpinned_but_not_pinned_chapters() {
+    use sheaf_core::chapter::{ActorScope, Chapter};
+
+    let mut world = World::new();
+    world.capture(&text_with_line(usize::MAX, ""));
+    let s1 = world.capture(&text_with_line(2, "one"));
+    let s2 = world.capture(&text_with_line(6, "two"));
+    let s3 = world.capture(&text_with_line(10, "three"));
+    let file = world.file();
+    let before = world.bytes();
+    let s1_id = s1.sheets[0].id;
+    let s2_id = s2.sheets[0].id;
+    let s3_id = s3.sheets[0].id;
+
+    // Unpinned chapter right after s1 (`lsn == s1_id` or between `s1_id` and `s2_id`).
+    world
+        .tl
+        .apply_chapter(Chapter {
+            id: 1,
+            view_id: 0,
+            label: "mid-unpinned".to_owned(),
+            scope: ActorScope::All,
+            lsn: s2.plan.id,
+            pinned: false,
+        })
+        .unwrap();
+
+    let members: Mask = [s1_id, s2_id, s3_id].into_iter().collect();
+
+    // Without `merge_chapters`, the unpinned chapter blocks compaction.
+    let err = world
+        .tl
+        .plan_compact_opts(file, &members, false, &world.ctx())
+        .expect_err("unpinned chapter boundary blocks compaction when merge_chapters is false");
+    assert!(matches!(err, PlanError::Compact(_)), "{err:?}");
+
+    // With `merge_chapters: true`, unpinned chapter is bypassed cleanly.
+    let mut cloned = world.clone();
+    let planned = cloned
+        .tl
+        .plan_compact_opts(file, &members, true, &cloned.ctx())
+        .expect("merge_chapters compacts across unpinned chapter");
+    cloned.commit(planned);
+    assert_eq!(cloned.bytes(), before);
+
+    // A pinned chapter at the same spot still blocks `merge_chapters: true`.
+    world
+        .tl
+        .apply_chapter(Chapter {
+            id: 2,
+            view_id: 0,
+            label: "mid-pinned".to_owned(),
+            scope: ActorScope::All,
+            lsn: s2.plan.id,
+            pinned: true,
+        })
+        .unwrap();
+    let err = world
+        .tl
+        .plan_compact_opts(file, &members, true, &world.ctx())
+        .expect_err("pinned chapter must still block compaction even with merge_chapters: true");
+    assert!(matches!(err, PlanError::Compact(_)), "{err:?}");
+}
+
+#[test]
+fn subsequent_compact_skips_expired_unpinned_chapters_after_merge_and_regenesis() {
+    use sheaf_core::chapter::{ActorScope, Chapter};
+
+    // 1. After `merge_chapters: true` expires an unpinned chapter.
+    let mut world = World::new();
+    world.capture(&text_with_line(usize::MAX, ""));
+    let s1 = world.capture(&text_with_line(2, "one"));
+    let s2 = world.capture(&text_with_line(6, "two"));
+    let s3 = world.capture(&text_with_line(10, "three"));
+    let file = world.file();
+    let s1_id = s1.sheets[0].id;
+    let s2_id = s2.sheets[0].id;
+    let s3_id = s3.sheets[0].id;
+
+    world
+        .tl
+        .apply_chapter(Chapter {
+            id: 1,
+            view_id: 0,
+            label: "expired-by-merge".to_owned(),
+            scope: ActorScope::All,
+            lsn: s2.plan.id,
+            pinned: false,
+        })
+        .unwrap();
+
+    let first_members: Mask = [s1_id, s2_id, s3_id].into_iter().collect();
+    let compact1 = world
+        .tl
+        .plan_compact_opts(file, &first_members, true, &world.ctx())
+        .expect("merge_chapters succeeds");
+    world.commit(compact1);
+    assert!(matches!(
+        world.tl.mask_at(0, file, s2.plan.id),
+        Err(TimelineError::ExpiredReference { .. })
+    ));
+
+    // Add more edits and compact again with `merge_chapters: false`: must not fail
+    // with `ExpiredReference` from the earlier expired unpinned chapter.
+    let s4 = world.capture(&text_with_line(14, "four"));
+    let s5 = world.capture(&text_with_line(18, "five"));
+    let second_members: Mask = [s3_id, s4.sheets[0].id, s5.sheets[0].id]
+        .into_iter()
+        .collect();
+    let before = world.bytes();
+    let compact2 = world
+        .tl
+        .plan_compact_opts(file, &second_members, false, &world.ctx())
+        .expect("subsequent compact ignores expired unpinned chapter");
+    world.commit(compact2);
+    assert_eq!(world.bytes(), before);
+
+    // 2. After `plan_regenesis` expires an unpinned chapter older than horizon.
+    let mut reg_world = World::new();
+    reg_world.capture(&text_with_line(usize::MAX, ""));
+    let r1 = reg_world.capture(&text_with_line(2, "r1"));
+    let r2 = reg_world.capture(&text_with_line(4, "r2"));
+    let reg_file = reg_world.file();
+    // Place an unpinned chapter at r1 (within the horizon) so regenesis expires it.
+    reg_world
+        .tl
+        .apply_chapter(Chapter {
+            id: 10,
+            view_id: 0,
+            label: "old-unpinned".to_owned(),
+            scope: ActorScope::All,
+            lsn: r1.plan.id,
+            pinned: false,
+        })
+        .unwrap();
+    let horizon_lsn = r2.sheets[0].id + 1;
+    let reg_plan = reg_world
+        .tl
+        .plan_regenesis(reg_file, horizon_lsn, &reg_world.ctx())
+        .expect("regenesis plans");
+    reg_world.commit(reg_plan);
+    assert!(matches!(
+        reg_world.tl.mask_at(0, reg_file, r1.plan.id),
+        Err(TimelineError::ExpiredReference { .. })
+    ));
+
+    let r3 = reg_world.capture(&text_with_line(8, "r3"));
+    let r4 = reg_world.capture(&text_with_line(12, "r4"));
+    let compact_after_reg = reg_world
+        .tl
+        .plan_compact(
+            reg_file,
+            &[r3.sheets[0].id, r4.sheets[0].id].into_iter().collect(),
+            &reg_world.ctx(),
+        )
+        .expect("compact after regenesis skips expired unpinned chapter");
+    reg_world.commit(compact_after_reg);
+}
+
+#[test]
+fn compact_without_merge_chapters_protects_chapter_at_min_lsn() {
+    use sheaf_core::chapter::{ActorScope, Chapter};
+
+    let mut world = World::new();
+    world.capture(&text_with_line(usize::MAX, ""));
+    let s1 = world.capture(&text_with_line(2, "one"));
+    let s2 = world.capture(&text_with_line(6, "two"));
+    let s3 = world.capture(&text_with_line(10, "three"));
+    let file = world.file();
+    let s1_id = s1.sheets[0].id;
+    let s2_id = s2.sheets[0].id;
+    let s3_id = s3.sheets[0].id;
+
+    // Place a chapter at `lsn == min(members)` (via `--at-lsn s1_id`).
+    world
+        .tl
+        .apply_chapter(Chapter {
+            id: 1,
+            view_id: 0,
+            label: "at-min".to_owned(),
+            scope: ActorScope::All,
+            lsn: s1_id,
+            pinned: false,
+        })
+        .unwrap();
+
+    let members: Mask = [s1_id, s2_id, s3_id].into_iter().collect();
+    let err = world
+        .tl
+        .plan_compact_opts(file, &members, false, &world.ctx())
+        .expect_err("chapter at min(members) must be protected when merge_chapters is false");
+    assert!(matches!(err, PlanError::Compact(_)), "{err:?}");
+
+    // With `merge_chapters: true`, compacting across `lsn == min` succeeds.
+    let planned = world
+        .tl
+        .plan_compact_opts(file, &members, true, &world.ctx())
+        .expect("merge_chapters compacts across boundary at min(members)");
+    world.commit(planned);
 }

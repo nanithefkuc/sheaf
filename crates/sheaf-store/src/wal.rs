@@ -3504,6 +3504,57 @@ mod tests {
         assert!(raw_info.segments.is_empty());
         assert!(raw.read_all().records.is_empty());
     }
+
+    #[test]
+    fn annotation_frame_sets_skippable_flag_and_skips_unknown_skippable() {
+        use crate::record::{AnnotationRecord, AnnotationTarget, RecordKind};
+
+        let ann = AnnotationRecord {
+            target: AnnotationTarget::Chapter(1),
+            external_ref: Some("ext-1".to_owned()),
+            metadata: [("k".to_owned(), "v".to_owned())].into_iter().collect(),
+        };
+
+        // 1. Writer stores RecordKind::Annotation with FLAG_SKIPPABLE in the frame header.
+        let fs = FaultFs::new();
+        let (mut writer, _) = open_writer(
+            &fs,
+            WalOptions {
+                compression: Compression::Never,
+                ..WalOptions::default()
+            },
+        );
+        writer
+            .append_batch(&[Record::Annotation(ann.clone())])
+            .unwrap();
+        writer.sync().unwrap();
+        drop(writer);
+
+        let seg_bytes = fs.read(&segment_path(&p("/wal"), 0)).unwrap();
+        let raw_seg = split_segment(&seg_bytes, 0).unwrap();
+        assert_eq!(raw_seg.batches.len(), 1);
+        let frame = &raw_seg.batches[0].raw;
+        assert!(frame.len() >= RECORD_HEADER_LEN);
+        let kind = u16::from_le_bytes([frame[4], frame[5]]);
+        let flags = u16::from_le_bytes([frame[6], frame[7]]);
+        let lsn = u64::from_le_bytes(frame[8..16].try_into().unwrap());
+        assert_eq!(kind, RecordKind::Annotation.code());
+        assert_eq!(flags & FLAG_SKIPPABLE, FLAG_SKIPPABLE);
+        assert_eq!(lsn, 1);
+
+        // 2. An unknown skippable kind skips cleanly alongside a real Annotation frame.
+        let fs2 = FaultFs::new();
+        let mut codec = RecordCodec::new();
+        let encoded_ann = codec.encode(&Record::Annotation(ann.clone())).unwrap();
+        let ann_frame = encode_record_frame(2, &encoded_ann).unwrap();
+        let body = [raw_frame(1, 777, FLAG_SKIPPABLE, b"future-meta"), ann_frame].concat();
+        install(&fs2, &[(0, segment(0, 1, &[body], Compression::Never))]);
+        let (reader, _) = open_reader(&fs2);
+        let records = reader.read_all().into_result().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].lsn, 2);
+        assert_eq!(records[0].record, Record::Annotation(ann));
+    }
 }
 
 /// Test-only construction of raw WAL bytes, used by sibling-module tests that

@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use serde_json::{Value, json};
-use sheaf_core::ids::SheetId;
+use sheaf_core::ids::{DirOpId, SheetId};
 use sheaf_core::timeline::{Planned, Timeline};
 use sheaf_protocol::{RpcError, codes};
 
@@ -94,6 +94,34 @@ pub fn check_plan_authorization_with_extra_sheets(
         inspect_sheet(sid);
     }
 
+    let mut dirop_actors: Vec<(DirOpId, String)> = Vec::new();
+    let mut seen_dirops: BTreeSet<DirOpId> = BTreeSet::new();
+    let mut inspect_dirop = |did: DirOpId| {
+        if !seen_dirops.insert(did) {
+            return;
+        }
+        // Newly synthesized DirOps in `planned.dirops` are created by this
+        // transaction itself and are not in `timeline` yet (parallel to
+        // synthesized Sheets in `planned.sheets`).
+        if planned.dirops.iter().any(|op| op.id == did) {
+            return;
+        }
+        let actor_name = timeline
+            .dir_op_actor(did)
+            .and_then(|aid| actors.name(aid))
+            .unwrap_or("unknown")
+            .to_owned();
+        involved.insert(actor_name.clone());
+        dirop_actors.push((did, actor_name));
+    };
+
+    for &did in &planned.plan.dir.off {
+        inspect_dirop(did);
+    }
+    for &did in &planned.plan.dir.on {
+        inspect_dirop(did);
+    }
+
     let actors_involved: Vec<String> = involved.iter().cloned().collect();
     if !enforce {
         return Ok(AuthSummary { actors_involved });
@@ -108,11 +136,20 @@ pub fn check_plan_authorization_with_extra_sheets(
             }));
         }
     }
-    if !unauthorized.is_empty() {
+    let mut unauthorized_dir_ops: Vec<Value> = Vec::new();
+    for (did, actor_name) in &dirop_actors {
+        if !actor_allowed(actor_name, caller_actor, may_undo_actors) {
+            unauthorized_dir_ops.push(json!({
+                "dirop": did,
+                "actor": actor_name,
+            }));
+        }
+    }
+    if !unauthorized.is_empty() || !unauthorized_dir_ops.is_empty() {
         return Err(RpcError {
             code: codes::FORBIDDEN.to_owned(),
             message: format!(
-                "agent authorization refused: caller {} may not modify sheets belonging to actors {:?}",
+                "agent authorization refused: caller {} may not modify sheets/dir_ops belonging to actors {:?}",
                 caller_actor.unwrap_or("<anonymous>"),
                 actors_involved
             ),
@@ -121,6 +158,7 @@ pub fn check_plan_authorization_with_extra_sheets(
                 "allowed_actors": may_undo_actors,
                 "actors_involved": actors_involved,
                 "unauthorized_sheets": unauthorized,
+                "unauthorized_dir_ops": unauthorized_dir_ops,
             })),
         });
     }

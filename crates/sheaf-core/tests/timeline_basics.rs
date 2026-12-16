@@ -1803,3 +1803,132 @@ fn plan_apply_selective_refuses_missing_parent_sheet_dependency_and_supports_dir
     assert_eq!(world.bytes("del.txt"), None);
 }
 
+#[test]
+fn view_apply_preserves_dst_rename_for_untouched_src_files() {
+    let mut world = World::new();
+    world.capture("a.txt", b"alpha\n");
+    world.capture("b.txt", b"beta\n");
+    let lsn = world.next_lsn;
+    world.tl.apply_view_spawn(1, 0, lsn).unwrap();
+
+    // `dst` (main, view 0) renames `a.txt -> a_renamed.txt`.
+    let mv = world
+        .tl
+        .plan_move(0, &p("a.txt"), &p("a_renamed.txt"), &world.ctx())
+        .expect("dst rename plans");
+    world.commit(mv);
+
+    // `src` (view 1) edits ONLY `b.txt`, leaving `a.txt` untouched.
+    let edit_b = world
+        .tl
+        .plan_capture(
+            1,
+            &p("b.txt"),
+            b"beta v2\n",
+            false,
+            DEFAULT_FILE_MODE,
+            world.actor,
+            None,
+            None,
+            &world.ctx(),
+        )
+        .expect("src edit plans");
+    world.commit(edit_b);
+
+    let apply = world
+        .tl
+        .plan_apply(1, 0, &[], &world.ctx())
+        .expect("apply preserves dst rename");
+    assert_eq!(apply.dirops.len(), 0);
+    assert_eq!(apply.plan.writes.len(), 1);
+    assert_eq!(apply.plan.writes[0].path, p("b.txt"));
+    world.commit(apply);
+
+    let a_file = world.tl.path_state(0).unwrap().owner(&p("a_renamed.txt"));
+    assert!(a_file.is_some());
+    assert!(world.tl.path_state(0).unwrap().owner(&p("a.txt")).is_none());
+    assert_eq!(world.bytes("b.txt"), Some(b"beta v2\n".to_vec()));
+}
+
+#[test]
+fn view_apply_refuses_divergent_dual_moves_and_unlink_vs_move_with_path_collision() {
+    use sheaf_core::hazard::{ConflictPolicy, Hazard};
+
+    // 1. Both views rename the same file to different paths.
+    let mut world = World::new();
+    world.capture("f.txt", b"body\n");
+    let file = world.file_of("f.txt");
+    let lsn = world.next_lsn;
+    world.tl.apply_view_spawn(1, 0, lsn).unwrap();
+
+    let dst_mv = world
+        .tl
+        .plan_move(0, &p("f.txt"), &p("dst_name.txt"), &world.ctx())
+        .expect("dst move plans");
+    world.commit(dst_mv);
+
+    let src_mv = world
+        .tl
+        .plan_move(1, &p("f.txt"), &p("src_name.txt"), &world.ctx())
+        .expect("src move plans");
+    world.commit(src_mv);
+
+    for policy in [
+        ConflictPolicy::Strict,
+        ConflictPolicy::ConflictMarkers,
+        ConflictPolicy::Cascade,
+    ] {
+        let ctx = world.ctx().with_policy(policy);
+        let err = world
+            .tl
+            .plan_apply(1, 0, &[], &ctx)
+            .expect_err("divergent moves must refuse");
+        match err {
+            PlanError::Refused(refusal) => {
+                assert!(
+                    refusal.hazards.contains(&Hazard::PathCollision {
+                        path: p("src_name.txt"),
+                        files: vec![file],
+                    }),
+                    "expected PathCollision, got {:?}",
+                    refusal.hazards
+                );
+            }
+            other => panic!("expected Refused, got {other:?}"),
+        }
+    }
+
+    // 2. `src` unlinks while `dst` renamed the same file.
+    let mut world = World::new();
+    world.capture("g.txt", b"body\n");
+    let g_file = world.file_of("g.txt");
+    let lsn = world.next_lsn;
+    world.tl.apply_view_spawn(1, 0, lsn).unwrap();
+
+    let dst_mv = world
+        .tl
+        .plan_move(0, &p("g.txt"), &p("g_renamed.txt"), &world.ctx())
+        .expect("dst move plans");
+    world.commit(dst_mv);
+
+    let src_ul = world
+        .tl
+        .plan_unlink(1, &p("g.txt"), &world.ctx())
+        .expect("src unlink plans");
+    world.commit(src_ul);
+
+    let err = world
+        .tl
+        .plan_apply(1, 0, &[], &world.ctx())
+        .expect_err("unlink vs move must refuse");
+    match err {
+        PlanError::Refused(refusal) => {
+            assert!(refusal.hazards.contains(&Hazard::PathCollision {
+                path: p("g_renamed.txt"),
+                files: vec![g_file],
+            }));
+        }
+        other => panic!("expected Refused, got {other:?}"),
+    }
+}
+

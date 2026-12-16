@@ -676,3 +676,143 @@ fn cascade_turns_off_the_lower_concurrent_sheet_for_a_redo() {
         b"A2B\n"
     );
 }
+
+#[test]
+fn concurrent_whole_sheets_emit_concurrent_overlap_and_resolve_with_cascade() {
+    let cases = [
+        (
+            "blob.bin",
+            false,
+            [0x00u8, 0x01, 0x02].as_slice(),
+            [0x00u8, 0xaa, 0x02].as_slice(),
+            [0x00u8, 0xff, 0x02].as_slice(),
+        ),
+        (
+            "Cargo.lock",
+            false,
+            b"lock-v0\n".as_slice(),
+            b"lock-main\n".as_slice(),
+            b"lock-view\n".as_slice(),
+        ),
+        (
+            "link.sym",
+            true,
+            b"target-0".as_slice(),
+            b"target-main".as_slice(),
+            b"target-view".as_slice(),
+        ),
+    ];
+
+    for (path, is_symlink, base, main_bytes, view_bytes) in cases {
+        let mut world = World::new();
+        let base_plan = world
+            .tl
+            .plan_capture(
+                0,
+                &p(path),
+                base,
+                is_symlink,
+                MODE,
+                1,
+                None,
+                None,
+                &world.ctx(),
+            )
+            .unwrap();
+        world.commit(base_plan);
+        let file = world.file(0, path);
+        let lsn = world.next_lsn;
+        world.tl.apply_view_spawn(1, 0, lsn).unwrap();
+
+        let main_plan = world
+            .tl
+            .plan_capture(
+                0,
+                &p(path),
+                main_bytes,
+                is_symlink,
+                MODE,
+                1,
+                None,
+                None,
+                &world.ctx(),
+            )
+            .unwrap();
+        let main_sheet = main_plan.sheets[0].id;
+        world.commit(main_plan);
+
+        let view_plan = world
+            .tl
+            .plan_capture(
+                1,
+                &p(path),
+                view_bytes,
+                is_symlink,
+                MODE,
+                2,
+                None,
+                None,
+                &world.ctx(),
+            )
+            .unwrap();
+        let view_sheet = view_plan.sheets[0].id;
+        world.commit(view_plan);
+
+        // Strict emits ConcurrentOverlap.
+        let strict_err = world
+            .tl
+            .plan_apply(1, 0, &[], &world.ctx())
+            .expect_err("Strict refuses concurrent Whole sheets");
+        let refusal = expect_refusal(strict_err);
+        assert_eq!(refusal.policy, ConflictPolicy::Strict);
+        assert_eq!(
+            refusal.hazards,
+            vec![Hazard::ConcurrentOverlap {
+                file,
+                a: main_sheet.min(view_sheet),
+                b: main_sheet.max(view_sheet),
+                lines: sheaf_core::hazard::LineRange { start: 1, end: 1 },
+            }],
+            "failed for {path}"
+        );
+
+        // ConflictMarkers falls back to Refused (never injects text diff3 markers).
+        let markers_ctx = world.ctx().with_policy(ConflictPolicy::ConflictMarkers);
+        let markers_err = world
+            .tl
+            .plan_apply(1, 0, &[], &markers_ctx)
+            .expect_err("ConflictMarkers must refuse non-Text ConcurrentOverlap");
+        let refusal = expect_refusal(markers_err);
+        assert_eq!(refusal.policy, ConflictPolicy::ConflictMarkers);
+        assert!(
+            refusal
+                .hazards
+                .iter()
+                .any(|h| matches!(h, Hazard::ConcurrentOverlap { .. }))
+        );
+
+        // Cascade turns off main's concurrent Sheet and takes View 1's image.
+        let cascade_ctx = world.ctx().with_policy(ConflictPolicy::Cascade);
+        let planned = world
+            .tl
+            .plan_apply(1, 0, &[], &cascade_ctx)
+            .expect("Cascade resolves Whole ConcurrentOverlap");
+        assert_eq!(
+            planned.cascade,
+            Some(CascadeClosure {
+                sheets: vec![main_sheet],
+                dirops: Vec::new(),
+            })
+        );
+        world.commit(planned);
+        assert_eq!(
+            world
+                .tl
+                .project(0, file, &world.blobs)
+                .unwrap()
+                .unwrap()
+                .bytes,
+            view_bytes
+        );
+    }
+}

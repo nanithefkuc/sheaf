@@ -27,7 +27,7 @@ use sheaf_store::fs::{
 };
 use sheaf_store::fs::RealFs;
 use sheaf_store::generation;
-use sheaf_store::record::{ConsumeBy, DriftImage, Record};
+use sheaf_store::record::{AnnotationRecord, AnnotationTarget, ConsumeBy, DriftImage, Record};
 use sheaf_store::ImportEntry;
 use sheaf_store::store::{Store, StoreError};
 use sheaf_store::wal::{WalOptions, WalWriter};
@@ -1096,4 +1096,785 @@ fn matching_observation_consumes_as_existing() {
     assert_eq!(whole_count, 1, "the image is not archived twice");
     let (_, bytes, _) = projector(&store, "a.txt");
     assert_eq!(bytes, b"one\n");
+}
+
+// ---------------------------------------------------------------------------
+// Phase A: Annotation records, historical stamp_chapter_full, batch metadata,
+// and DirOp actor attribution replay parity
+// ---------------------------------------------------------------------------
+
+#[test]
+fn annotation_wal_frame_has_skippable_flag_and_survives_reopen() {
+    use sheaf_store::record::{FLAG_SKIPPABLE, RecordKind};
+    use sheaf_store::wal::{RECORD_HEADER_LEN, split_segment};
+
+    let fs = Arc::new(FaultFs::new());
+    let mut store = Store::init(fs.clone(), "/repo").expect("init");
+    let ann = AnnotationRecord {
+        target: AnnotationTarget::Chapter(1),
+        external_ref: Some("turn-42".to_owned()),
+        metadata: [("source".to_owned(), "agent".to_owned())]
+            .into_iter()
+            .collect(),
+    };
+    let lsn = store
+        .publish_metadata(Record::Annotation(ann.clone()))
+        .expect("publish annotation");
+    assert_eq!(lsn, 1);
+
+    let (gen_dir, _) =
+        generation::resolve_current(&(fs.clone() as Arc<dyn Fs>), Path::new("/repo/.sheaf"))
+            .expect("CURRENT");
+    let seg_bytes = fs
+        .read(&gen_dir.join("wal").join("0000000000000000.log"))
+        .expect("segment bytes");
+    let parsed = split_segment(&seg_bytes, 0).expect("split segment");
+    assert_eq!(parsed.batches.len(), 1);
+    let raw = &parsed.batches[0].raw;
+    assert!(raw.len() >= RECORD_HEADER_LEN);
+    let kind = u16::from_le_bytes([raw[4], raw[5]]);
+    let flags = u16::from_le_bytes([raw[6], raw[7]]);
+    assert_eq!(kind, RecordKind::Annotation.code());
+    assert_ne!(flags & FLAG_SKIPPABLE, 0, "FLAG_SKIPPABLE must be set");
+
+    let reopened = Store::open(fs.clone(), "/repo").expect("reopen");
+    assert_eq!(reopened.timeline().annotations(), &[ann]);
+    let ro = Store::open_read_only(fs, "/repo").expect("open_read_only");
+    assert_eq!(
+        ro.timeline().annotations(),
+        reopened.timeline().annotations()
+    );
+}
+
+#[test]
+fn annotation_durable_write_and_reopen_replay_parity() {
+    let fs = Arc::new(FaultFs::new());
+    let root = Path::new("/repo");
+    let mut store = Store::init(fs.clone(), "/repo").expect("init");
+
+    // Intern two actors: annotating with the SECOND actor by name must preserve
+    // ACTORS id order on reopen (actors::restore must precede replay).
+    let actor1 = store.intern_actor("agent/one").expect("intern actor1");
+    let actor2 = store.intern_actor("agent/two").expect("intern actor2");
+    assert_ne!(actor1, 0);
+    assert_ne!(actor2, actor1);
+
+    let planned = capture(&mut store, &*fs, root, "a.txt", b"hello\n");
+    let sheet_id = planned.sheets[0].id;
+    let dirop_id = planned.dirops[0].id;
+
+    // Unlink produces a standalone DirOp without a Sheet.
+    fs.remove_file(&root.join("a.txt")).expect("remove disk");
+    let unlink = store
+        .timeline()
+        .plan_unlink(0, &rel("a.txt"), &ctx(&store))
+        .expect("unlink plans");
+    let unlink_id = unlink.dirops[0].id;
+    store.commit(unlink).expect("unlink commits");
+
+    let ch = store
+        .stamp_chapter("cp-1", ActorScope::All)
+        .expect("stamp chapter");
+
+    let ch_ann1 = AnnotationRecord {
+        target: AnnotationTarget::Chapter(ch.id),
+        external_ref: Some("turn-1/step-1".to_owned()),
+        metadata: [
+            ("source".to_owned(), "initial".to_owned()),
+            ("k1".to_owned(), "v1".to_owned()),
+        ]
+        .into_iter()
+        .collect(),
+    };
+    let ch_ann2 = AnnotationRecord {
+        target: AnnotationTarget::Chapter(ch.id),
+        external_ref: Some("turn-1/step-2".to_owned()),
+        metadata: [("source".to_owned(), "final".to_owned())]
+            .into_iter()
+            .collect(),
+    };
+    let dirop_ann_by_name = AnnotationRecord {
+        target: AnnotationTarget::DirOps([unlink_id].into_iter().collect()),
+        external_ref: Some("turn-2/unlink".to_owned()),
+        metadata: [("actor".to_owned(), "agent/two".to_owned())]
+            .into_iter()
+            .collect(),
+    };
+    let dirop_ann_by_id = AnnotationRecord {
+        target: AnnotationTarget::DirOps([dirop_id].into_iter().collect()),
+        external_ref: None,
+        metadata: [("actor_id".to_owned(), actor1.to_string())]
+            .into_iter()
+            .collect(),
+    };
+    let sheet_ann = AnnotationRecord {
+        target: AnnotationTarget::Sheets([sheet_id].into_iter().collect()),
+        external_ref: Some("turn-1/sheet".to_owned()),
+        metadata: [("tag".to_owned(), "create".to_owned())]
+            .into_iter()
+            .collect(),
+    };
+
+    store
+        .publish_metadata_batch(&[
+            Record::Annotation(ch_ann1),
+            Record::Annotation(ch_ann2),
+            Record::Annotation(dirop_ann_by_name),
+            Record::Annotation(dirop_ann_by_id),
+            Record::Annotation(sheet_ann),
+        ])
+        .expect("publish annotations");
+
+    let check_state = |tl: &sheaf_core::timeline::Timeline| {
+        let info = tl.chapter_annotation(ch.id).expect("chapter annotation");
+        assert_eq!(info.external_ref.as_deref(), Some("turn-1/step-2"));
+        assert_eq!(info.metadata.get("source").map(String::as_str), Some("final"));
+        assert_eq!(info.metadata.get("k1").map(String::as_str), Some("v1"));
+
+        let mut prefix_targets = tl.targets_for_external_ref_prefix("turn-1/");
+        prefix_targets.sort_by_key(|t| format!("{t:?}"));
+        assert!(prefix_targets.contains(&&AnnotationTarget::Chapter(ch.id)));
+        assert!(prefix_targets.contains(&&AnnotationTarget::Sheets([sheet_id].into_iter().collect())));
+        assert_eq!(
+            tl.targets_for_external_ref_prefix("turn-2/"),
+            vec![&AnnotationTarget::DirOps([unlink_id].into_iter().collect())]
+        );
+        assert_eq!(tl.dir_op_actor(unlink_id), Some(actor2));
+        assert_eq!(tl.dir_op_actor(dirop_id), Some(actor1));
+        assert_eq!(tl.actors().name(actor1), Some("agent/one"));
+        assert_eq!(tl.actors().name(actor2), Some("agent/two"));
+    };
+
+    check_state(store.timeline());
+
+    drop(store);
+    let reopened = Store::open(fs.clone(), "/repo").expect("reopen");
+    check_state(reopened.timeline());
+
+    let ro = Store::open_read_only(fs, "/repo").expect("open_read_only");
+    check_state(ro.timeline());
+}
+
+#[test]
+fn stamp_chapter_full_historical_at_lsn_validation_and_reopen() {
+    use sheaf_core::timeline::TimelineError;
+
+    let fs = Arc::new(FaultFs::new());
+    let root = Path::new("/repo");
+    let mut store = Store::init(fs.clone(), "/repo").expect("init");
+    let actor1 = store.intern_actor("agent/one").expect("intern actor1");
+
+    // Txn 1 creates a.txt with non-default mode 0o755 so it emits:
+    // TxnBegin(p1.id), Sheet(Whole, +1), Sheet(Meta, +2), DirOp(Link, +3), TxnCommit(+4).
+    write_disk(&*fs, root, "a.txt", b"v1\n", false, 0o755);
+    let p1 = store
+        .timeline()
+        .plan_capture(
+            0,
+            &rel("a.txt"),
+            b"v1\n",
+            false,
+            0o755,
+            actor1,
+            None,
+            None,
+            &store.plan_ctx().with_actor(actor1),
+        )
+        .expect("plan 1");
+    assert_eq!(p1.sheets.len(), 2);
+    assert_eq!(p1.dirops.len(), 1);
+    let p1_hi = p1.dirops[0].id;
+    assert_eq!(p1_hi, p1.plan.id + 3);
+    store.commit(p1.clone()).expect("commit 1");
+
+    // Txn 2 edits a.txt after Txn 1.
+    write_disk(&*fs, root, "a.txt", b"v2\n", false, 0o755);
+    let p2 = store
+        .timeline()
+        .plan_capture(
+            0,
+            &rel("a.txt"),
+            b"v2\n",
+            false,
+            0o755,
+            actor1,
+            None,
+            None,
+            &store.plan_ctx().with_actor(actor1),
+        )
+        .expect("plan 2");
+    let p2_sheet = p2.sheets[0].id;
+    store.commit(p2).expect("commit 2");
+
+    let lsn_before = store.next_lsn();
+    let count_before = store.records().len();
+
+    // 1. Future LSN rejected without touching WAL.
+    let future = store.timeline().last_lsn() + 1;
+    let err = store
+        .stamp_chapter_full(
+            0,
+            "future",
+            ActorScope::All,
+            false,
+            Some(future),
+            Some("turn-bad".into()),
+            BTreeMap::new(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, StoreError::InvalidChapterLsn { at_lsn, .. } if at_lsn == future),
+        "{err:?}"
+    );
+    assert_eq!(store.next_lsn(), lsn_before);
+    assert_eq!(store.records().len(), count_before);
+
+    // 2. Mid-transaction LSNs inside Txn 1 (TxnBegin, Sheet1, Sheet2) rejected without touching WAL.
+    for mid in [p1.plan.id, p1.plan.id + 1, p1.plan.id + 2] {
+        let err = store
+            .stamp_chapter_full(
+                0,
+                "mid",
+                ActorScope::All,
+                false,
+                Some(mid),
+                None,
+                [("k".to_owned(), "v".to_owned())].into_iter().collect(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::InvalidChapterLsn { at_lsn, .. } if at_lsn == mid),
+            "mid={mid}: {err:?}"
+        );
+        assert_eq!(store.next_lsn(), lsn_before);
+        assert_eq!(store.records().len(), count_before);
+    }
+
+    // 3. UnknownView rejected BEFORE WAL publish (both historical and live).
+    for at in [Some(p1_hi), None] {
+        let err = store
+            .stamp_chapter_full(999, "bad-view", ActorScope::All, false, at, None, BTreeMap::new())
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::Timeline(TimelineError::UnknownView(999))),
+            "{err:?}"
+        );
+        assert_eq!(store.next_lsn(), lsn_before);
+        assert_eq!(store.records().len(), count_before);
+    }
+
+    // 4. Txn 1's final Sheet/DirOp LSN (`p1_hi`) is accepted as a valid boundary.
+    let wal_lsn = store.next_lsn();
+    let meta: BTreeMap<String, String> = [
+        ("source".to_owned(), "turn".to_owned()),
+        ("agent".to_owned(), "claude".to_owned()),
+    ]
+    .into_iter()
+    .collect();
+    let chapter = store
+        .stamp_chapter_full(
+            0,
+            "after-create",
+            ActorScope::Actor(actor1),
+            true,
+            Some(p1_hi),
+            Some("turn-1/after-create".to_owned()),
+            meta.clone(),
+        )
+        .expect("historical chapter stamps at p1_hi");
+    assert_eq!(chapter.id, wal_lsn);
+    assert_eq!(chapter.lsn, p1_hi);
+    assert!(chapter.pinned);
+    assert!(store.timeline().last_lsn() >= wal_lsn);
+    assert_eq!(store.next_lsn(), wal_lsn + 2); // Chapter + Annotation
+
+    let check_replayed = |tl: &sheaf_core::timeline::Timeline| {
+        assert!(tl.last_lsn() >= wal_lsn);
+        let found = tl
+            .chapters()
+            .iter()
+            .find(|c| c.id == wal_lsn)
+            .expect("chapter present");
+        assert_eq!(found, &chapter);
+        let ann = tl.chapter_annotation(chapter.id).expect("annotation present");
+        assert_eq!(ann.external_ref.as_deref(), Some("turn-1/after-create"));
+        assert_eq!(ann.metadata, meta);
+        assert_eq!(
+            tl.targets_for_external_ref_prefix("turn-1/"),
+            vec![&AnnotationTarget::Chapter(chapter.id)]
+        );
+        // Chapter starts at p1_hi, so undoing it targets only Txn 2 (`p2_sheet`), not Txn 1.
+        let undo = tl
+            .plan_undo(
+                0,
+                &Target::ChapterId {
+                    id: chapter.id,
+                    all_actors: false,
+                },
+                &PlanCtx::new(wal_lsn + 10).with_blobs(store.blobs()),
+            )
+            .expect("undo plans");
+        assert_eq!(undo.plan.files.len(), 1);
+        assert_eq!(undo.plan.files[0].off, vec![p2_sheet]);
+        assert!(undo.plan.dir.off.is_empty());
+    };
+
+    check_replayed(store.timeline());
+
+    let reopened = Store::open(fs.clone(), "/repo").expect("reopen");
+    check_replayed(reopened.timeline());
+
+    let ro = Store::open_read_only(fs, "/repo").expect("open_read_only");
+    check_replayed(ro.timeline());
+}
+
+#[test]
+fn stamp_chapter_full_rejects_expired_reference_before_wal_write() {
+    use sheaf_core::timeline::TimelineError;
+
+    let fs = Arc::new(FaultFs::new());
+    let root = Path::new("/repo");
+    let mut store = Store::init(fs.clone(), "/repo").expect("init");
+
+    let mut commit_at = |bytes: &[u8], ts: u64| {
+        write_disk(&*fs, root, "a.txt", bytes, false, 0o644);
+        let ctx = store.plan_ctx().with_actor(1).with_timestamp(ts);
+        let planned = store
+            .timeline()
+            .plan_capture(0, &rel("a.txt"), bytes, false, 0o644, 1, None, None, &ctx)
+            .expect("plan");
+        let end_lsn = planned
+            .sheets
+            .iter()
+            .map(|s| s.id)
+            .chain(planned.dirops.iter().map(|d| d.id))
+            .max()
+            .unwrap();
+        store.commit(planned).expect("commit");
+        end_lsn
+    };
+
+    let v1_end = commit_at(b"one\n", 10);
+    let _v2_end = commit_at(b"one two\n", 20);
+    let _v3_end = commit_at(b"one two three\n", 30);
+
+    // Run GC regenesis across all three sheets so historical masks at v1_end expire.
+    let report = store.gc(false, Some(0), 100).expect("gc runs");
+    assert_eq!(report.regeneses_applied, 1);
+
+    let lsn_before = store.next_lsn();
+    let count_before = store.records().len();
+
+    let err = store
+        .stamp_chapter_full(
+            0,
+            "expired",
+            ActorScope::All,
+            false,
+            Some(v1_end),
+            Some("turn-expired".to_owned()),
+            [("k".to_owned(), "v".to_owned())].into_iter().collect(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            StoreError::Timeline(TimelineError::ExpiredReference { lsn, .. }) if lsn == v1_end
+        ),
+        "expected ExpiredReference before WAL publish, got {err:?}"
+    );
+    assert_eq!(store.next_lsn(), lsn_before);
+    assert_eq!(store.records().len(), count_before);
+}
+
+#[test]
+fn publish_metadata_batch_atomic_multi_record_and_reopen_parity() {
+    let fs = Arc::new(FaultFs::new());
+    let root = Path::new("/repo");
+    let mut store = Store::init(fs.clone(), "/repo").expect("init");
+
+    // Empty batch is rejected cleanly without touching WAL.
+    let before = store.next_lsn();
+    assert!(store.publish_metadata_batch(&[]).is_err());
+    assert_eq!(store.next_lsn(), before);
+
+    // Commit a.txt, commit b.txt, then rewind view 0 to `at_a` so b_sheet/b_dirop
+    // exist in the timeline but are OFF in view 0 when view 1 spawns.
+    let _p_a = capture(&mut store, &*fs, root, "a.txt", b"alpha\n");
+    let at_a = store.timeline().last_lsn();
+    let p_b = capture(&mut store, &*fs, root, "b.txt", b"beta\n");
+    let b_file = p_b.sheets[0].file_id;
+    let b_sheet = p_b.sheets[0].id;
+    let b_dirop = p_b.dirops[0].id;
+    let rewind_b = store
+        .timeline()
+        .plan_rewind(0, at_a, &ctx(&store))
+        .expect("rewind b plans");
+    store.commit(rewind_b).expect("rewind b commits");
+    let at_state1 = store.timeline().last_lsn();
+
+    // Atomically spawn view 1 from view 0, turn b.txt's sheet + dirop back on
+    // in view 1 with txn: None, and attach a View annotation.
+    let first_lsn = store
+        .publish_metadata_batch(&[
+            Record::ViewSpawn {
+                view: 1,
+                name: "child".to_owned(),
+                parent: 0,
+                at_lsn: at_state1,
+                root: ".sheaf/views/child".to_owned(),
+            },
+            Record::MaskTransition {
+                view: 1,
+                file: b_file,
+                on: [b_sheet].into_iter().collect(),
+                off: Mask::new(),
+                txn: None,
+            },
+            Record::DirMaskTransition {
+                view: 1,
+                on: [b_dirop].into_iter().collect(),
+                off: Mask::new(),
+                txn: None,
+            },
+            Record::Annotation(AnnotationRecord {
+                target: AnnotationTarget::View(1),
+                external_ref: Some("view/child".to_owned()),
+                metadata: [("purpose".to_owned(), "promotion-test".to_owned())]
+                    .into_iter()
+                    .collect(),
+            }),
+        ])
+        .expect("batch publishes");
+
+    assert_eq!(store.next_lsn(), first_lsn + 4);
+
+    let check_view = |tl: &sheaf_core::timeline::Timeline| {
+        assert_eq!(
+            tl.mask(1, b_file).expect("mask"),
+            [b_sheet].into_iter().collect::<Mask>()
+        );
+        // txn: None in MaskTransition used the record's own published WAL LSN (`first_lsn + 1`),
+        // so before it (`first_lsn`) b_file is empty, and at `first_lsn + 1` it has `b_sheet`.
+        assert!(tl.mask_at(1, b_file, first_lsn).unwrap().is_empty());
+        assert_eq!(
+            tl.mask_at(1, b_file, first_lsn + 1).unwrap(),
+            [b_sheet].into_iter().collect::<Mask>()
+        );
+        // txn: None in DirMaskTransition used `first_lsn + 2`.
+        assert!(!tl.dir_mask_at(1, first_lsn + 1).unwrap().contains(b_dirop));
+        assert!(tl.dir_mask_at(1, first_lsn + 2).unwrap().contains(b_dirop));
+        assert!(tl.path_state(1).unwrap().owner(&rel("a.txt")).is_some());
+        assert!(tl.path_state(1).unwrap().owner(&rel("b.txt")).is_some());
+        let ann = tl.view_annotation(1).expect("view annotation");
+        assert_eq!(ann.external_ref.as_deref(), Some("view/child"));
+        assert_eq!(
+            ann.metadata.get("purpose").map(String::as_str),
+            Some("promotion-test")
+        );
+    };
+
+    check_view(store.timeline());
+
+    drop(store);
+    let reopened = Store::open(fs.clone(), "/repo").expect("reopen");
+    check_view(reopened.timeline());
+
+    let ro = Store::open_read_only(fs, "/repo").expect("open_read_only");
+    check_view(ro.timeline());
+}
+
+#[test]
+fn dir_op_actors_live_vs_reopen_parity() {
+    use sheaf_core::dirop::DirOp;
+
+    let fs = Arc::new(FaultFs::new());
+    let root = Path::new("/repo");
+    let mut store = Store::init(fs.clone(), "/repo").expect("init");
+    let actor1 = store.intern_actor("agent/one").expect("actor1");
+    let actor2 = store.intern_actor("agent/two").expect("actor2");
+
+    // 1. Committed multi-file transaction with mixed actors + sibling DirOps:
+    //    d1 matches file1 (actor1), d2 matches file2 (actor2), d_dir_mixed (file 3) has no unique actor -> None.
+    let txn1 = store.next_lsn();
+    let f1: FileId = 1;
+    let f2: FileId = 2;
+    let f_extra: FileId = 3;
+    let s1 = Sheet {
+        id: txn1 + 1,
+        file_id: f1,
+        parents: Mask::new(),
+        actor: actor1,
+        op_group: None,
+        flags: SheetFlags::NONE,
+        stale_base: None,
+        timestamp_ns: 1,
+        payload: SheetPayload::Whole {
+            blob: store.blobs().put(b"f1").unwrap(),
+            size: 2,
+            kind: ContentKind::Text,
+        },
+    };
+    let s2 = Sheet {
+        id: txn1 + 2,
+        file_id: f2,
+        parents: Mask::new(),
+        actor: actor2,
+        op_group: None,
+        flags: SheetFlags::NONE,
+        stale_base: None,
+        timestamp_ns: 1,
+        payload: SheetPayload::Whole {
+            blob: store.blobs().put(b"f2").unwrap(),
+            size: 2,
+            kind: ContentKind::Text,
+        },
+    };
+    let d1 = DirOp {
+        id: txn1 + 3,
+        file_id: f1,
+        parent: None,
+        kind: DirOpKind::Link {
+            path: rel("f1.txt"),
+            entry: EntryKind::File,
+        },
+    };
+    let d2 = DirOp {
+        id: txn1 + 4,
+        file_id: f2,
+        parent: None,
+        kind: DirOpKind::Link {
+            path: rel("f2.txt"),
+            entry: EntryKind::File,
+        },
+    };
+    let d_dir_mixed = DirOp {
+        id: txn1 + 5,
+        file_id: f_extra,
+        parent: None,
+        kind: DirOpKind::Link {
+            path: rel("empty_dir"),
+            entry: EntryKind::Dir,
+        },
+    };
+    let plan1 = TxnPlan {
+        id: txn1,
+        kind: TxnKind::Capture,
+        view: 0,
+        files: vec![
+            FilePlan {
+                file: f1,
+                off: Vec::new(),
+                on: vec![s1.id],
+            },
+            FilePlan {
+                file: f2,
+                off: Vec::new(),
+                on: vec![s2.id],
+            },
+        ],
+        dir: DirPlan {
+            off: Vec::new(),
+            on: vec![d1.id, d2.id, d_dir_mixed.id],
+        },
+        writes: Vec::new(),
+        dirs: Vec::new(),
+    };
+    let planned1 = Planned {
+        plan: plan1,
+        sheets: vec![s1, s2],
+        dirops: vec![d1.clone(), d2.clone(), d_dir_mixed.clone()],
+        blobs: Vec::new(),
+        cascade: None,
+        session: None,
+        compact: None,
+        regenesis: None,
+    };
+    store.commit(planned1).expect("commit mixed multi-file txn");
+    write_disk(&*fs, root, "f1.txt", b"f1", false, 0o644);
+    write_disk(&*fs, root, "f2.txt", b"f2", false, 0o644);
+    make_dir(&*fs, root, "empty_dir", 0o755);
+
+    // 2. Single-actor transaction with a sibling DirOp on a distinct file_id (dir Link):
+    //    unique_actor fallback assigns actor2 to the dir Link.
+    let txn2 = store.next_lsn();
+    let f3: FileId = 4;
+    let f_dir2: FileId = 5;
+    let s3 = Sheet {
+        id: txn2 + 1,
+        file_id: f3,
+        parents: Mask::new(),
+        actor: actor2,
+        op_group: None,
+        flags: SheetFlags::NONE,
+        stale_base: None,
+        timestamp_ns: 2,
+        payload: SheetPayload::Whole {
+            blob: store.blobs().put(b"f3").unwrap(),
+            size: 2,
+            kind: ContentKind::Text,
+        },
+    };
+    let d3 = DirOp {
+        id: txn2 + 2,
+        file_id: f3,
+        parent: None,
+        kind: DirOpKind::Link {
+            path: rel("sub/f3.txt"),
+            entry: EntryKind::File,
+        },
+    };
+    let d_dir_single = DirOp {
+        id: txn2 + 3,
+        file_id: f_dir2,
+        parent: None,
+        kind: DirOpKind::Link {
+            path: rel("sub_empty"),
+            entry: EntryKind::Dir,
+        },
+    };
+    let plan2 = TxnPlan {
+        id: txn2,
+        kind: TxnKind::Capture,
+        view: 0,
+        files: vec![FilePlan {
+            file: f3,
+            off: Vec::new(),
+            on: vec![s3.id],
+        }],
+        dir: DirPlan {
+            off: Vec::new(),
+            on: vec![d3.id, d_dir_single.id],
+        },
+        writes: Vec::new(),
+        dirs: Vec::new(),
+    };
+    let planned2 = Planned {
+        plan: plan2,
+        sheets: vec![s3],
+        dirops: vec![d3.clone(), d_dir_single.clone()],
+        blobs: Vec::new(),
+        cascade: None,
+        session: None,
+        compact: None,
+        regenesis: None,
+    };
+    store.commit(planned2).expect("commit single-actor txn");
+    write_disk(&*fs, root, "sub/f3.txt", b"f3", false, 0o644);
+    make_dir(&*fs, root, "sub_empty", 0o755);
+
+    // 3. Standalone DirOp (move) with AnnotationTarget::DirOps `"actor"` metadata.
+    let ch = store
+        .stamp_chapter("before-move", ActorScope::Actor(actor1))
+        .expect("stamp");
+    let mv = store
+        .timeline()
+        .plan_move(0, &rel("f1.txt"), &rel("f1_renamed.txt"), &ctx(&store))
+        .expect("plan move");
+    let mv_id = mv.dirops[0].id;
+    store.commit(mv).expect("commit move");
+    publish_file(
+        &*fs,
+        &Path::new("/repo/f1.txt"),
+        &Path::new("/repo/f1_renamed.txt"),
+        PublishMode::ReplaceOwned,
+    )
+    .expect("move on disk");
+    assert_eq!(store.timeline().dir_op_actor(mv_id), None);
+    store
+        .publish_metadata(Record::Annotation(AnnotationRecord {
+            target: AnnotationTarget::DirOps([mv_id].into_iter().collect()),
+            external_ref: Some("turn-move".to_owned()),
+            metadata: [("actor".to_owned(), "agent/one".to_owned())]
+                .into_iter()
+                .collect(),
+        }))
+        .expect("annotate move");
+
+    let assert_actors = |tl: &sheaf_core::timeline::Timeline, blobs: &BlobStore| {
+        assert_eq!(tl.dir_op_actor(d1.id), Some(actor1));
+        assert_eq!(tl.dir_op_actor(d2.id), Some(actor2));
+        assert_eq!(tl.dir_op_actor(d_dir_mixed.id), None);
+        assert_eq!(tl.dir_op_actor(d3.id), Some(actor2));
+        assert_eq!(tl.dir_op_actor(d_dir_single.id), Some(actor2));
+        assert_eq!(tl.dir_op_actor(mv_id), Some(actor1));
+
+        // Actor-scoped chapter undo includes the annotated standalone move.
+        let undo = tl
+            .plan_undo(
+                0,
+                &Target::ChapterId {
+                    id: ch.id,
+                    all_actors: false,
+                },
+                &PlanCtx::new(1000).with_blobs(blobs),
+            )
+            .expect("undo plans");
+        assert_eq!(undo.plan.dir.off, vec![mv_id]);
+    };
+
+    assert_actors(store.timeline(), store.blobs());
+
+    drop(store);
+    let reopened = Store::open(fs.clone(), "/repo").expect("reopen");
+    assert_actors(reopened.timeline(), reopened.blobs());
+    drop(reopened);
+
+    // 4. Append an UNCOMMITTED TxnBegin + Sheet + DirOp directly to WAL and verify
+    //    ReadOnlyStore does NOT attribute the uncommitted DirOp.
+    let (gen_dir, _) =
+        generation::resolve_current(&(fs.clone() as Arc<dyn Fs>), Path::new("/repo/.sheaf"))
+            .expect("CURRENT");
+    let (mut writer, _) =
+        WalWriter::open(fs.clone(), gen_dir.join("wal"), WalOptions::default()).expect("wal");
+    let uncomm_txn = writer.next_lsn();
+    let uncomm_sheet = Sheet {
+        id: uncomm_txn + 1,
+        file_id: 99,
+        parents: Mask::new(),
+        actor: actor1,
+        op_group: None,
+        flags: SheetFlags::NONE,
+        stale_base: None,
+        timestamp_ns: 3,
+        payload: SheetPayload::Meta { mode: 0o644 },
+    };
+    let uncomm_dirop = DirOp {
+        id: uncomm_txn + 2,
+        file_id: 99,
+        parent: None,
+        kind: DirOpKind::Link {
+            path: rel("uncommitted.txt"),
+            entry: EntryKind::File,
+        },
+    };
+    let uncomm_plan = TxnPlan {
+        id: uncomm_txn,
+        kind: TxnKind::Capture,
+        view: 0,
+        files: vec![FilePlan {
+            file: 99,
+            off: Vec::new(),
+            on: vec![uncomm_sheet.id],
+        }],
+        dir: DirPlan {
+            off: Vec::new(),
+            on: vec![uncomm_dirop.id],
+        },
+        writes: Vec::new(),
+        dirs: Vec::new(),
+    };
+    writer
+        .append_batch(&[
+            Record::TxnBegin(uncomm_plan),
+            Record::Sheet(uncomm_sheet),
+            Record::DirOp(uncomm_dirop.clone()),
+        ])
+        .expect("append uncommitted batch");
+    writer.sync().expect("sync uncommitted");
+    drop(writer);
+
+    let ro = Store::open_read_only(fs, "/repo").expect("open_read_only");
+    assert_actors(ro.timeline(), ro.blobs());
+    assert_eq!(ro.timeline().dir_op_actor(uncomm_dirop.id), None);
 }

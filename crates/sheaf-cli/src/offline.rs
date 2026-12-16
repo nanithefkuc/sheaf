@@ -23,6 +23,7 @@ use sheaf_capture::ring::RecoveryRing;
 use sheaf_core::content::Resolved;
 use sheaf_core::dirop::{DirOpKind, RelPath};
 use sheaf_core::ids::{FileId, Lsn};
+use sheaf_core::metadata::{AnnotationInfo, AnnotationTarget};
 use sheaf_core::sheet::SheetFlags;
 use sheaf_store::fs::RealFs;
 use sheaf_store::store::{ReadOnlyStore, Store};
@@ -260,6 +261,20 @@ fn status(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, C
 // log
 // ---------------------------------------------------------------------------
 
+fn attach_annotation(obj: &mut Value, info: Option<&AnnotationInfo>) {
+    let Some(info) = info else {
+        return;
+    };
+    if let Some(ref ext_ref) = info.external_ref {
+        if !ext_ref.is_empty() {
+            obj["external_ref"] = json!(ext_ref);
+        }
+    }
+    if !info.metadata.is_empty() {
+        obj["metadata"] = json!(info.metadata);
+    }
+}
+
 fn log(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, CliError> {
     let limit = match params.get("limit") {
         None => DEFAULT_LOG_LIMIT,
@@ -317,7 +332,7 @@ fn log(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, CliE
             continue;
         };
         for sheet in dag.iter() {
-            entries.push(json!({
+            let mut entry = json!({
                 "lsn": sheet.id,
                 "kind": "sheet",
                 "file_id": file,
@@ -333,21 +348,25 @@ fn log(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, CliE
                 "content_kind": views::content_kind_name(&sheet.payload),
                 "size": views::sheet_size(sheet),
                 "diff_stats": views::sheet_diff_stats(sheet),
-            }));
+            });
+            attach_annotation(&mut entry, timeline.sheet_annotation(sheet.id));
+            entries.push(entry);
         }
     }
     for op in timeline.dir_log().ops() {
-        entries.push(json!({
+        let mut entry = json!({
             "lsn": op.id,
             "kind": "dirop",
             "file_id": op.file_id,
             "path": views::dirop_path(op),
             "op": views::dirop_kind_name(op),
             "on": dir_mask.contains(op.id),
-        }));
+        });
+        attach_annotation(&mut entry, timeline.dirop_annotation(op.id));
+        entries.push(entry);
     }
     for chapter in timeline.chapters() {
-        entries.push(json!({
+        let mut entry = json!({
             "lsn": chapter.lsn,
             "kind": "chapter",
             "id": chapter.id,
@@ -355,20 +374,101 @@ fn log(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, CliE
             "label": chapter.label,
             "scope": views::scope_json(&chapter.scope, actors),
             "pinned": chapter.pinned,
-        }));
+        });
+        attach_annotation(&mut entry, timeline.chapter_annotation(chapter.id));
+        entries.push(entry);
     }
     for (name, branch) in timeline.branches() {
-        entries.push(json!({
+        let mut entry = json!({
             "lsn": branch.at,
             "kind": "branch",
             "name": name,
             "view": branch.view,
             "files": branch.masks.len(),
-        }));
+        });
+        attach_annotation(&mut entry, timeline.branch_annotation(name));
+        entries.push(entry);
+    }
+    for frame in sheafd::git_interop::commit_frames(store.records()) {
+        let mut entry = json!({
+            "lsn": frame.lsn,
+            "kind": "commit_frame",
+            "sha": frame.sha,
+            "start_lsn": frame.start_lsn,
+            "end_lsn": frame.end_lsn,
+            "git_branch": frame.branch,
+            "message": frame.message,
+            "amended": frame.amended,
+        });
+        attach_annotation(&mut entry, timeline.commit_frame_annotation(frame.lsn));
+        entries.push(entry);
     }
     // Newest first.
     entries.sort_by_key(|entry| entry["lsn"].as_u64().unwrap_or(0));
     entries.reverse();
+    if let Some(prefix) = params.get("external_ref").and_then(Value::as_str) {
+        let mut chapter_ids = std::collections::BTreeSet::new();
+        let mut sheet_ids = std::collections::BTreeSet::new();
+        let mut dirop_ids = std::collections::BTreeSet::new();
+        let mut branch_names = std::collections::BTreeSet::new();
+        let mut commit_frame_lsns = std::collections::BTreeSet::new();
+        for target in timeline.targets_for_external_ref_prefix(prefix) {
+            match target {
+                AnnotationTarget::Chapter(id) => {
+                    chapter_ids.insert(*id);
+                }
+                AnnotationTarget::Sheets(mask) => {
+                    sheet_ids.extend(mask.iter());
+                }
+                AnnotationTarget::DirOps(mask) => {
+                    dirop_ids.extend(mask.iter());
+                }
+                AnnotationTarget::OpGroup(gid) => {
+                    sheet_ids.extend(timeline.op_group_members(*gid));
+                }
+                AnnotationTarget::Branch(name) => {
+                    branch_names.insert(name.as_str());
+                }
+                AnnotationTarget::CommitFrame(lsn) => {
+                    commit_frame_lsns.insert(*lsn);
+                }
+                AnnotationTarget::View(_) => {}
+            }
+        }
+        entries.retain(|entry| match entry["kind"].as_str() {
+            Some("chapter") => entry["id"]
+                .as_u64()
+                .is_some_and(|id| chapter_ids.contains(&id)),
+            Some("sheet") => entry["lsn"]
+                .as_u64()
+                .is_some_and(|lsn| sheet_ids.contains(&lsn)),
+            Some("dirop") => entry["lsn"]
+                .as_u64()
+                .is_some_and(|lsn| dirop_ids.contains(&lsn)),
+            Some("branch") => entry["name"]
+                .as_str()
+                .is_some_and(|name| branch_names.contains(name)),
+            Some("commit_frame") => entry["lsn"]
+                .as_u64()
+                .is_some_and(|lsn| commit_frame_lsns.contains(&lsn)),
+            _ => false,
+        });
+    }
+    if let Some(req_branch) = params.get("git_branch").and_then(Value::as_str) {
+        let frames = sheafd::git_interop::commit_frames(store.records());
+        let spans: Vec<(Lsn, Lsn)> = frames
+            .iter()
+            .filter(|f| f.branch.as_deref() == Some(req_branch))
+            .map(|f| (f.start_lsn, f.end_lsn.max(f.lsn)))
+            .collect();
+        entries.retain(|entry| {
+            if entry["git_branch"].as_str() == Some(req_branch) {
+                return true;
+            }
+            let lsn = entry["lsn"].as_u64().unwrap_or(0);
+            spans.iter().any(|&(s, e)| lsn >= s && lsn <= e)
+        });
+    }
     if let Some(ref set) = followed_files {
         entries.retain(|entry| {
             entry["file_id"]
@@ -645,4 +745,205 @@ fn usage(store: &ReadOnlyStore, params: &Value) -> Result<Value, CliError> {
     };
     sheafd::usage::compute_usage_read_only(store, &opts)
         .map_err(|msg| CliError::new("usage", msg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    use sheaf_core::chapter::ActorScope;
+    use sheaf_core::metadata::AnnotationRecord;
+    use sheaf_store::record::Record;
+    use sheaf_store::store::ImportEntry;
+
+    #[test]
+    fn offline_log_attaches_annotations_and_filters_by_external_ref_prefix() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path();
+
+        let mut store = Store::init(Arc::new(RealFs), root.to_path_buf()).expect("init store");
+        store
+            .import_entries([
+                Ok(ImportEntry {
+                    path: RelPath::new("a.txt").expect("rel path a"),
+                    bytes: b"alpha\n".to_vec(),
+                    is_symlink: false,
+                    mode: 0o100644,
+                    is_dir: false,
+                }),
+                Ok(ImportEntry {
+                    path: RelPath::new("b.txt").expect("rel path b"),
+                    bytes: b"beta\n".to_vec(),
+                    is_symlink: false,
+                    mode: 0o100644,
+                    is_dir: false,
+                }),
+            ])
+            .expect("import");
+
+        let paths = store.timeline().path_state(0).expect("path state");
+        let file_a = paths
+            .iter()
+            .find(|(_, e)| e.path.as_str() == "a.txt")
+            .map(|(fid, _)| fid)
+            .expect("a.txt file id");
+        let file_b = paths
+            .iter()
+            .find(|(_, e)| e.path.as_str() == "b.txt")
+            .map(|(fid, _)| fid)
+            .expect("b.txt file id");
+        let sheet_a = store
+            .timeline()
+            .file_dag(file_a)
+            .expect("dag a")
+            .iter()
+            .next()
+            .expect("sheet a")
+            .id;
+        let sheet_b = store
+            .timeline()
+            .file_dag(file_b)
+            .expect("dag b")
+            .iter()
+            .next()
+            .expect("sheet b")
+            .id;
+        let dirop_a = store
+            .timeline()
+            .dir_log()
+            .ops()
+            .find(|op| op.file_id == file_a)
+            .expect("dirop a")
+            .id;
+
+        let ch_match = store
+            .stamp_chapter_full(
+                0,
+                "matched-cp",
+                ActorScope::All,
+                false,
+                None,
+                Some("gh:org/repo#10".to_owned()),
+                BTreeMap::from([("agent".to_owned(), "tester".to_owned())]),
+            )
+            .expect("stamp matched chapter");
+        let _ch_other = store
+            .stamp_chapter_full(
+                0,
+                "other-cp",
+                ActorScope::All,
+                false,
+                None,
+                Some("jira:PROJ-9".to_owned()),
+                BTreeMap::new(),
+            )
+            .expect("stamp other chapter");
+
+        let _branch = store
+            .create_branch(0, "snap-a", None)
+            .expect("create branch");
+        let gid = store
+            .confirm_op_group(vec![sheet_b])
+            .expect("confirm op group");
+        let cf_end = store.timeline().last_lsn();
+        let cf_lsn = store
+            .publish_metadata(Record::CommitFrame {
+                sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                start_lsn: 0,
+                end_lsn: cf_end,
+                branch: Some("main".to_owned()),
+                message: "seed commit".to_owned(),
+                amended: false,
+            })
+            .expect("publish commit frame");
+
+        store
+            .publish_metadata_batch(&[
+                Record::Annotation(AnnotationRecord {
+                    target: AnnotationTarget::Sheets([sheet_a].into_iter().collect()),
+                    external_ref: Some("gh:org/repo#10/sheet".to_owned()),
+                    metadata: BTreeMap::from([("turn".to_owned(), "1".to_owned())]),
+                }),
+                Record::Annotation(AnnotationRecord {
+                    target: AnnotationTarget::OpGroup(gid),
+                    external_ref: Some("gh:org/repo#10/group".to_owned()),
+                    metadata: BTreeMap::from([("turn".to_owned(), "2".to_owned())]),
+                }),
+                Record::Annotation(AnnotationRecord {
+                    target: AnnotationTarget::DirOps([dirop_a].into_iter().collect()),
+                    external_ref: Some("gh:org/repo#10/dir".to_owned()),
+                    metadata: BTreeMap::from([("dir".to_owned(), "link".to_owned())]),
+                }),
+                Record::Annotation(AnnotationRecord {
+                    target: AnnotationTarget::Branch("snap-a".to_owned()),
+                    external_ref: Some("gh:org/repo#10/branch".to_owned()),
+                    metadata: BTreeMap::new(),
+                }),
+                Record::Annotation(AnnotationRecord {
+                    target: AnnotationTarget::CommitFrame(cf_lsn),
+                    external_ref: Some("gh:org/repo#10/commit".to_owned()),
+                    metadata: BTreeMap::from([("pr".to_owned(), "10".to_owned())]),
+                }),
+            ])
+            .expect("publish annotations");
+        drop(store);
+
+        let ro = Store::open_read_only(Arc::new(RealFs), root.to_path_buf())
+            .expect("open read-only store");
+
+        let unwrap_log = |res: Result<Value, CliError>| -> Value {
+            match res {
+                Ok(v) => v,
+                Err(err) => panic!("offline log failed [{}]: {}", err.code, err.message),
+            }
+        };
+
+        let full = unwrap_log(log(&ro, root, &json!({})));
+        let full_entries = full["entries"].as_array().expect("entries array");
+        assert!(full_entries.iter().any(|e| {
+            e["kind"] == "commit_frame"
+                && e["lsn"] == cf_lsn
+                && e["external_ref"] == "gh:org/repo#10/commit"
+                && e["metadata"]["pr"] == "10"
+        }));
+
+        let filtered = unwrap_log(log(&ro, root, &json!({ "external_ref": "gh:org/repo#10" })));
+        assert_eq!(filtered["total"], json!(6), "{filtered}");
+        let entries = filtered["entries"].as_array().expect("filtered entries");
+        assert!(entries.iter().any(|e| {
+            e["kind"] == "chapter"
+                && e["id"] == ch_match.id
+                && e["external_ref"] == "gh:org/repo#10"
+                && e["metadata"]["agent"] == "tester"
+        }));
+        assert!(entries.iter().any(|e| {
+            e["kind"] == "sheet"
+                && e["lsn"] == sheet_a
+                && e["external_ref"] == "gh:org/repo#10/sheet"
+                && e["metadata"]["turn"] == "1"
+        }));
+        assert!(entries.iter().any(|e| e["kind"] == "sheet" && e["lsn"] == sheet_b));
+        assert!(entries.iter().any(|e| {
+            e["kind"] == "dirop"
+                && e["lsn"] == dirop_a
+                && e["external_ref"] == "gh:org/repo#10/dir"
+                && e["metadata"]["dir"] == "link"
+        }));
+        assert!(entries.iter().any(|e| {
+            e["kind"] == "branch"
+                && e["name"] == "snap-a"
+                && e["external_ref"] == "gh:org/repo#10/branch"
+        }));
+        assert!(entries.iter().any(|e| {
+            e["kind"] == "commit_frame"
+                && e["lsn"] == cf_lsn
+                && e["external_ref"] == "gh:org/repo#10/commit"
+        }));
+        assert!(!entries.iter().any(|e| e["label"] == "other-cp"));
+
+        let missing = unwrap_log(log(&ro, root, &json!({ "external_ref": "unknown:" })));
+        assert_eq!(missing["total"], json!(0));
+        assert!(missing["entries"].as_array().unwrap().is_empty());
+    }
 }
