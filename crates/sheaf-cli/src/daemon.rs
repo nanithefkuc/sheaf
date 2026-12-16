@@ -18,6 +18,10 @@ use crate::report;
 
 const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(15);
 const POLL_INTERVAL: Duration = Duration::from_millis(150);
+const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+const STOP_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const TRANSIENT_START_RETRY_TIMEOUT: Duration = Duration::from_secs(2);
+const TRANSIENT_START_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 pub fn start(
     root: &Path,
@@ -27,19 +31,28 @@ pub fn start(
 ) -> Result<(), CliError> {
     // Refuse to spawn a second daemon: an existing responder is authoritative.
     // A responder answering with a protocol error, or the wrong version,
-    // fails fast with its exact diagnosis.
-    match handshake(root) {
-        Ok(()) => {
-            return Err(CliError::new(
-                "already_running",
-                format!(
-                    "a sheafd daemon is already answering at {}",
-                    endpoint_display(root).display()
-                ),
-            ));
+    // fails fast with its exact diagnosis; transient connection resets from a
+    // daemon mid-shutdown settle within TRANSIENT_START_RETRY_TIMEOUT.
+    let transient_deadline = Instant::now() + TRANSIENT_START_RETRY_TIMEOUT;
+    loop {
+        match handshake(root) {
+            Ok(()) => {
+                return Err(CliError::new(
+                    "already_running",
+                    format!(
+                        "a sheafd daemon is already answering at {}",
+                        endpoint_display(root).display()
+                    ),
+                ));
+            }
+            Err(err) if crate::protocol::is_daemon_absent_code(&err.code) => break,
+            Err(err)
+                if err.code == "daemon_connection" && Instant::now() < transient_deadline =>
+            {
+                std::thread::sleep(TRANSIENT_START_POLL_INTERVAL);
+            }
+            Err(err) => return Err(err),
         }
-        Err(err) if crate::protocol::is_daemon_absent_code(&err.code) => {}
-        Err(err) => return Err(err),
     }
 
     let sheafd_path = match sheafd {
@@ -122,6 +135,10 @@ pub fn start(
 
 pub fn stop(root: &Path, json_mode: bool) -> Result<(), CliError> {
     let result = crate::protocol::Client::new(root.to_path_buf()).call("shutdown", json!({}))?;
+    let deadline = Instant::now() + STOP_WAIT_TIMEOUT;
+    while !sheaf_protocol::probe_endpoint_absent(root) && Instant::now() < deadline {
+        std::thread::sleep(STOP_POLL_INTERVAL);
+    }
     report::print_result("shutdown", &result, json_mode)
 }
 

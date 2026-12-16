@@ -526,15 +526,30 @@ impl Runtime {
             Err(err) => return Err(DaemonError::format(&root, err)),
         }
         let run_dir = root.join(".sheaf").join("run");
-        let lock = WriterLock::acquire(&run_dir).map_err(|err| {
-            if err.kind() == io::ErrorKind::WouldBlock {
-                DaemonError::AlreadyRunning {
-                    path: root.clone(),
+        let lock = {
+            let mut acquired = None;
+            for attempt in 0..20 {
+                match WriterLock::acquire(&run_dir) {
+                    Ok(lock) => {
+                        acquired = Some(lock);
+                        break;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        if attempt < 19 && sheaf_protocol::probe_endpoint_absent(&root) {
+                            std::thread::sleep(Duration::from_millis(25));
+                            continue;
+                        }
+                        return Err(DaemonError::AlreadyRunning {
+                            path: root.clone(),
+                        });
+                    }
+                    Err(err) => return Err(err.into()),
                 }
-            } else {
-                err.into()
             }
-        })?;
+            acquired.ok_or_else(|| DaemonError::AlreadyRunning {
+                path: root.clone(),
+            })?
+        };
         // The lock proves no daemon is running, so a fuse marker left behind
         // by a dead one is stale.
         #[cfg(target_os = "linux")]
@@ -1313,10 +1328,9 @@ impl Runtime {
         UNMOUNT_GRACE
     }
 
-    /// Full watcher reconcile for the protocol `reconcile` method: the
-    /// backend re-emits every observation it has not yet committed, and
-    /// each one is committed through the capture bridge before this
-    /// returns.
+    /// Full watcher reconcile for the protocol `reconcile` method: uses the
+    /// deterministic watcher mutation barrier so unsettled captures and rename
+    /// pairs inside `settle_ms` are flushed and committed before returning.
     pub(crate) fn reconcile_watcher_full(&mut self) -> Result<(), sheaf_protocol::RpcError> {
         let Backend::Watcher(backend) = &mut self.backend else {
             return Err(sheaf_protocol::RpcError {
@@ -1325,18 +1339,19 @@ impl Runtime {
                 data: None,
             });
         };
-        let mut bridge =
-            CaptureBridge::new_tracked(
-                self.store.as_mut().expect("store available"),
-                &mut self.stats,
-                &mut self.pending,
-                &mut self.opgroups,
-                Some(&mut self.reuse),
-                self.reuse_window_ms,
-            );
+        let mut bridge = CaptureBridge::new_tracked(
+            self.store.as_mut().expect("store available"),
+            &mut self.stats,
+            &mut self.pending,
+            &mut self.opgroups,
+            Some(&mut self.reuse),
+            self.reuse_window_ms,
+        );
         backend
-            .reconcile(&mut bridge)
-            .map_err(|err| crate::error::io_error_to_rpc("capture reconciliation failed", err))
+            .mutation_barrier(&mut bridge)
+            .map_err(|err| crate::error::io_error_to_rpc("capture reconciliation failed", err))?;
+        self.flush_opgroups(true);
+        Ok(())
     }
 
     /// §4.6 projection feedback (end read episodes): feed the FUSE mount's
@@ -1449,6 +1464,17 @@ impl Runtime {
             Backend::WinFsp(state) => Some(state.backing_watcher.watch_count()),
             #[cfg(windows)]
             Backend::Transitioning => None,
+        }
+    }
+
+    /// Number of unsettled events in the watcher backend.
+    pub(crate) fn watcher_pending_count(&self) -> usize {
+        match &self.backend {
+            Backend::Watcher(backend) => backend.pending_count(),
+            #[cfg(target_os = "linux")]
+            Backend::Fuse(_) => 0,
+            #[cfg(windows)]
+            Backend::WinFsp(_) | Backend::Transitioning => 0,
         }
     }
 }

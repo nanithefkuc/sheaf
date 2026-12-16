@@ -605,6 +605,13 @@ impl WatcherBackend {
         self.dirs.len() + 1
     }
 
+    /// Number of unsettled watcher items and in-flight rename pairs.
+    pub fn pending_count(&self) -> usize {
+        self.pending.values().map(Vec::len).sum::<usize>()
+            + self.pending_moves.len()
+            + usize::from(self.unpaired_old_rename.is_some())
+    }
+
     pub fn is_imported(&self) -> bool {
         self.imported
     }

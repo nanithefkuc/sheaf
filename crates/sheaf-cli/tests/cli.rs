@@ -113,19 +113,22 @@ fn spawn_daemon(root: &Path) -> DaemonGuard {
     DaemonGuard(child)
 }
 
-/// Poll `sheaf status --json` until the daemon answers; returns the result.
+/// Poll `sheaf status --json` until a live daemon answers (`backend != "offline"`).
 fn wait_for_daemon(root_arg: &str, deadline: Instant) -> Value {
     loop {
         let output = run_sheaf(&[root_arg, "--json", "status"]);
         if output.status.success() {
-            return serde_json::from_str(&stdout_str(&output)).expect("status JSON");
+            let v: Value = serde_json::from_str(&stdout_str(&output)).expect("status JSON");
+            if v.get("backend").and_then(Value::as_str) != Some("offline") {
+                return v;
+            }
         }
         assert!(
             Instant::now() < deadline,
             "daemon never became ready: {}",
             stderr_str(&output)
         );
-        std::thread::sleep(Duration::from_millis(250));
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -1585,6 +1588,47 @@ fn report_issue_blocks_draft_dir_inside_unenrolled_git_repo_and_agent_summary_wo
     );
     let sv: Value = serde_json::from_str(&stdout_str(&summary)).unwrap();
     assert_eq!(sv["session"], json!("agent/test-sess"));
+}
+
+#[test]
+fn daemon_stop_then_immediate_start_succeeds_across_cycles() {
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::write(repo.path().join("seed.txt"), "seed\n").unwrap();
+    let root_str = repo.path().to_str().unwrap();
+    let init = run_sheaf(&["-C", root_str, "--json", "init"]);
+    assert!(init.status.success(), "{}", stderr_str(&init));
+
+    let start = run_sheaf(&["-C", root_str, "--json", "daemon", "start"]);
+    assert!(start.status.success(), "initial start failed: {}", stderr_str(&start));
+
+    for cycle in 0..3 {
+        let stop = run_sheaf(&["-C", root_str, "--json", "daemon", "stop"]);
+        assert!(
+            stop.status.success(),
+            "cycle {cycle} stop failed: {}",
+            stderr_str(&stop)
+        );
+        // Immediately start again with zero sleep to exercise connection-reset / lock-release race.
+        let restart = run_sheaf(&["-C", root_str, "--json", "daemon", "start"]);
+        assert!(
+            restart.status.success(),
+            "cycle {cycle} immediate restart failed: {}",
+            stderr_str(&restart)
+        );
+        let st = run_sheaf(&["-C", root_str, "--json", "status"]);
+        assert!(
+            st.status.success(),
+            "cycle {cycle} status failed: {}",
+            stderr_str(&st)
+        );
+    }
+
+    let final_stop = run_sheaf(&["-C", root_str, "--json", "daemon", "stop"]);
+    assert!(
+        final_stop.status.success(),
+        "final stop failed: {}",
+        stderr_str(&final_stop)
+    );
 }
 
 
