@@ -648,6 +648,10 @@ pub enum DaemonCommand {
         /// child.
         #[arg(long, value_name = "SECONDS", default_value = "15")]
         timeout: u64,
+
+        /// Proceed even when running inside a Linux Seccomp: 2 + NoNewPrivs: 1 sandbox.
+        #[arg(long)]
+        force: bool,
     },
 
     /// Ask the running daemon to shut down (protocol `shutdown`).
@@ -686,6 +690,10 @@ pub enum HubCommand {
         /// Milliseconds to wait for readiness before giving up and killing the child.
         #[arg(long = "timeout-ms", value_name = "MS")]
         timeout_ms: Option<u64>,
+
+        /// Proceed even when running inside a Linux Seccomp: 2 + NoNewPrivs: 1 sandbox.
+        #[arg(long)]
+        force: bool,
     },
 
     /// Ask the running hub daemon to shut down (protocol `shutdown`).
@@ -1402,6 +1410,7 @@ mod tests {
                                 idle_unload_s,
                                 sheafd,
                                 timeout_ms,
+                                ..
                             },
                     },
             } => {

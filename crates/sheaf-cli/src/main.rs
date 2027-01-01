@@ -1202,12 +1202,17 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             since_lsn,
         } => run_subscribe(socket.as_deref(), roots, events, *since_lsn),
         Command::Daemon { command } => match command {
-            DaemonCommand::Start { sheafd, timeout } => {
+            DaemonCommand::Start {
+                sheafd,
+                timeout,
+                force,
+            } => {
                 let root = root::resolve_store_root(single_root)?;
                 daemon::start(
                     &root,
                     sheafd.as_deref(),
                     Some(Duration::from_secs(*timeout)),
+                    *force,
                     cli.json,
                 )
             }
@@ -1226,12 +1231,14 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                     idle_unload_s,
                     sheafd,
                     timeout_ms,
+                    force,
                 } => daemon::hub_start(
                     socket.as_deref(),
                     roots,
                     *idle_unload_s,
                     sheafd.as_deref(),
                     timeout_ms.map(Duration::from_millis),
+                    *force,
                     cli.json,
                 ),
                 HubCommand::Stop { socket } => daemon::hub_stop(socket.as_deref(), cli.json),

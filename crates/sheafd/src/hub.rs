@@ -103,6 +103,16 @@ impl HubRuntime {
     /// Starts the hub listener at `config.socket_path` and enrolls any `config.initial_roots`.
     pub fn startup(config: HubConfig) -> Result<Self, DaemonError> {
         install_signal_handlers();
+        if let Some(seccomp) = sheaf_protocol::current_seccomp_status() {
+            if seccomp.mode == 2 {
+                tracing::warn!(
+                    seccomp_mode = seccomp.mode,
+                    no_new_privs = seccomp.no_new_privs,
+                    seccomp_filters = ?seccomp.filters,
+                    "sheafd hub started inside a Linux seccomp filter sandbox; watching/mounting/detaching may be restricted"
+                );
+            }
+        }
         let hub_server = ControlServer::bind_path(&config.socket_path)?;
         let mut hub = Self {
             config: config.clone(),

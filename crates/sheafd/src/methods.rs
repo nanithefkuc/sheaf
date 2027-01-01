@@ -343,6 +343,7 @@ impl Runtime {
                 "pid": std::process::id(),
                 "uptime_s": self.started().elapsed().as_secs(),
                 "single_writer": true,
+                "seccomp_mode": sheaf_protocol::current_seccomp_status().map(|s| s.mode),
             },
             "storage_io": {
                 "store": self.store().io_stats(),

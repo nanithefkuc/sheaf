@@ -137,6 +137,14 @@ fn format_status(value: &Value) -> String {
     if let Some(daemon_running) = value.get("daemon_running") {
         lines.push(format!("daemon:    {}", if daemon_running == &Value::Bool(true) { "running" } else { "offline" }));
     }
+    if let Some(mode) = value
+        .get("daemon")
+        .and_then(|d| d.get("seccomp_mode"))
+        .and_then(Value::as_u64)
+        .filter(|&m| m > 0)
+    {
+        lines.push(format!("seccomp:   mode {mode}"));
+    }
     if let Some(dirty) = value.get("dirty_buffers_count") {
         lines.push(format!("dirty:     {dirty}"));
     }
@@ -1418,6 +1426,9 @@ fn format_daemon_start(value: &Value) -> String {
     if let Some(socket) = get_str(value, "socket") {
         lines.push(format!("socket: {socket}"));
     }
+    if let Some(warn) = get_str(value, "seccomp_warning") {
+        lines.push(format!("warning: {warn}"));
+    }
     if lines.is_empty() {
         return fallback(value);
     }
@@ -1446,6 +1457,9 @@ fn format_daemon_hub_start(value: &Value) -> String {
                 lines.push(format!("  {path} [{state}]"));
             }
         }
+    }
+    if let Some(warn) = get_str(value, "seccomp_warning") {
+        lines.push(format!("warning:     {warn}"));
     }
     if lines.is_empty() {
         return fallback(value);

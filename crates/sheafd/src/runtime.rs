@@ -681,6 +681,16 @@ impl Runtime {
             )));
         }
         install_signal_handlers();
+        if let Some(seccomp) = sheaf_protocol::current_seccomp_status() {
+            if seccomp.mode == 2 {
+                tracing::warn!(
+                    seccomp_mode = seccomp.mode,
+                    no_new_privs = seccomp.no_new_privs,
+                    seccomp_filters = ?seccomp.filters,
+                    "sheafd started inside a Linux seccomp filter sandbox; watching/mounting/detaching may be restricted"
+                );
+            }
+        }
         let root = root.canonicalize().map_err(|err| DaemonError::NotEnrolled {
             path: root.clone(),
             reason: format!("root is not accessible: {err}"),

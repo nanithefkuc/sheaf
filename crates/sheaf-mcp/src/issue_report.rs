@@ -474,6 +474,23 @@ pub fn scan_privacy_and_secrets(
     fields: &[(&str, &str)],
     repo_root: Option<&Path>,
 ) -> Vec<PrivacyFinding> {
+    let username = detect_local_username();
+    let hostname = detect_local_hostname();
+    scan_privacy_and_secrets_with_env(
+        fields,
+        repo_root,
+        username.as_deref(),
+        hostname.as_deref(),
+    )
+}
+
+/// Deterministic privacy scanner accepting explicit local `username` and `hostname`.
+pub fn scan_privacy_and_secrets_with_env(
+    fields: &[(&str, &str)],
+    repo_root: Option<&Path>,
+    username: Option<&str>,
+    hostname: Option<&str>,
+) -> Vec<PrivacyFinding> {
     let secret_res = [
         Regex::new(r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----").unwrap(),
         Regex::new(r"\b(?:ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|gho_[A-Za-z0-9]{10,}|sk-[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})").unwrap(),
@@ -482,6 +499,8 @@ pub fn scan_privacy_and_secrets(
         Regex::new(r#"(?i)(?:^|[^A-Za-z0-9_])['"]?(?:api_?key|secret_?key|access_?token|auth_?token|bearer_?token|refresh_?token|client_?secret|private_?key|password|passwd|secret|credential)['"]?\s*[:=]\s*['"]?[A-Za-z0-9/+=._-]{6,}"#).unwrap(),
     ];
     let url_re = Regex::new(r#"https?://[^\s"'`<>)]+"#).unwrap();
+    let sheaf_literal_re =
+        Regex::new(r"(?:agent/mcp|\.agent/skills/sheaf/SKILL\.md|sheaf_v2_[a-z0-9_]+)").unwrap();
     let path_res = [
         Regex::new(r#"(?:^|[\s("'`=:,\[{;])/(?:home|Users|root|tmp|var|etc|opt|mnt|media|srv)/[^\s"'`<>),;]+"#).unwrap(),
         Regex::new(r#"(?:^|[\s("'`=:,\[{;])/[A-Za-z0-9._~+-]+(?:/[A-Za-z0-9._~+-]+)+"#).unwrap(),
@@ -496,16 +515,16 @@ pub fn scan_privacy_and_secrets(
     .unwrap();
     let diff_re = Regex::new(r"(?m)^(?:---\s+a/|^\+\+\+\s+b/|@@\s+-\d+(?:,\d+)?\s+\+\d+|diff --git\s+)").unwrap();
 
-    let username_re = detect_local_username().and_then(|u| {
+    let username_re = username.and_then(|u| {
         if u.len() >= 3 && !matches!(u.to_ascii_lowercase().as_str(), "root" | "user" | "admin") {
-            Regex::new(&format!(r"(?i)\b{}\b", regex::escape(&u))).ok()
+            Regex::new(&format!(r"(?i)\b{}\b", regex::escape(u))).ok()
         } else {
             None
         }
     });
-    let hostname_re = detect_local_hostname().and_then(|h| {
+    let hostname_re = hostname.and_then(|h| {
         if h.len() >= 3 && !matches!(h.to_ascii_lowercase().as_str(), "localhost" | "host") {
-            Regex::new(&format!(r"(?i)\b{}\b", regex::escape(&h))).ok()
+            Regex::new(&format!(r"(?i)\b{}\b", regex::escape(h))).ok()
         } else {
             None
         }
@@ -551,7 +570,19 @@ pub fn scan_privacy_and_secrets(
             );
         }
         let scan_for_paths = url_re.replace_all(text, " URL ");
-        if path_res.iter().any(|re| re.is_match(&scan_for_paths))
+        let scan_for_ident = sheaf_literal_re.replace_all(&scan_for_paths, " SHEAF_LITERAL ");
+        let has_unsafe_path = path_res.iter().any(|re| {
+            re.find_iter(&scan_for_paths).any(|m| {
+                let trimmed = m
+                    .as_str()
+                    .trim_start_matches(|c: char| {
+                        c.is_whitespace()
+                            || matches!(c, '(' | '"' | '\'' | '`' | '=' | ':' | ',' | '[' | '{' | ';')
+                    });
+                !is_safe_os_system_path(trimmed)
+            })
+        });
+        if has_unsafe_path
             || repo_root.is_some_and(|r| {
                 let rs = r.display().to_string();
                 rs.len() >= 4 && text.contains(&rs)
@@ -564,17 +595,17 @@ pub fn scan_privacy_and_secrets(
             );
         }
         if let Some(ref re) = username_re {
-            if re.is_match(text) {
+            if re.is_match(&scan_for_ident) {
                 push(field, "username", "contains the local OS username");
             }
         }
         if let Some(ref re) = hostname_re {
-            if re.is_match(text) {
+            if re.is_match(&scan_for_ident) {
                 push(field, "hostname", "contains the local machine hostname");
             }
         }
         if let Some(ref re) = repo_basename_re {
-            if re.is_match(text) {
+            if re.is_match(&scan_for_ident) {
                 push(
                     field,
                     "repo_identifier",
@@ -601,6 +632,54 @@ pub fn scan_privacy_and_secrets(
         }
     }
     findings
+}
+
+fn is_safe_os_system_path(raw: &str) -> bool {
+    let p = raw.trim_matches(|c: char| {
+        matches!(
+            c,
+            '"' | '\'' | '`' | '(' | ')' | ',' | ';' | ':' | '[' | ']' | '{' | '}' | '=' | '.'
+        )
+    });
+    if p.is_empty() || p.contains("..") || p.contains('\\') || !p.starts_with('/') {
+        return false;
+    }
+    if matches!(
+        p,
+        "/dev/fuse"
+            | "/dev/null"
+            | "/dev/zero"
+            | "/dev/urandom"
+            | "/dev/random"
+            | "/dev/shm"
+            | "/dev/tty"
+            | "/etc/fuse.conf"
+            | "/proc/filesystems"
+            | "/proc/mounts"
+            | "/proc/version"
+            | "/proc/cpuinfo"
+            | "/proc/meminfo"
+    ) {
+        return true;
+    }
+    for prefix in ["/proc/self/", "/proc/sys/", "/sys/fs/", "/sys/kernel/"] {
+        if let Some(rest) = p.strip_prefix(prefix) {
+            return !rest.is_empty()
+                && rest
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'));
+        }
+    }
+    for prefix in ["/usr/bin/", "/usr/local/bin/", "/bin/"] {
+        if let Some(name) = p.strip_prefix(prefix) {
+            return !name.is_empty()
+                && !name.contains('/')
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'));
+        }
+    }
+    false
 }
 
 fn url_contains_sensitive_material(url: &str) -> bool {
@@ -731,6 +810,8 @@ fn contains_high_entropy_token(text: &str) -> bool {
         if cleaned.starts_with("sheaf-fp-")
             || cleaned.starts_with("sheaf-issue-")
             || cleaned.starts_with("vplan-")
+            || cleaned.starts_with("tplan-")
+            || cleaned.starts_with("sheaf_v2_")
         {
             continue;
         }
@@ -1758,6 +1839,53 @@ mod tests {
         )
         .unwrap_err();
         assert!(nul_err.contains("NUL"), "{nul_err}");
+    }
+
+    #[test]
+    fn privacy_gate_allows_os_system_paths_and_sheaf_identifiers_while_blocking_private_data() {
+        let allowed_cases = [
+            "Missing /dev/fuse device inside sandbox.",
+            "Checked /proc/self/status and /proc/mounts for seccomp mode.",
+            "Invoked /usr/bin/fuse-overlayfs and read /etc/fuse.conf.",
+            "Inspected /sys/fs/fuse/connections and /proc/sys/kernel/unprivileged_userns_clone.",
+            "Tool sheaf_v2_reconcile_and_attribute failed with tplan-0123456789abcdef-fedcba9876543210.",
+            "Caller actor agent/mcp read .agent/skills/sheaf/SKILL.md.",
+        ];
+        for text in allowed_cases {
+            let findings = scan_privacy_and_secrets_with_env(
+                &[("description", text)],
+                Some(Path::new("/tmp/acme-secret-client-proj")),
+                Some("agent"),
+                Some("skills"),
+            );
+            assert!(
+                findings.is_empty(),
+                "expected safe text {text:?} to pass, got {findings:?}"
+            );
+        }
+
+        let blocked_cases: &[(&str, &str)] = &[
+            ("local_path", "Failed reading /tmp/private.txt"),
+            ("local_path", "Loaded /workspace/customer/config.toml"),
+            ("local_path", "Edited /home/bob/work/main.rs"),
+            ("local_path", "Read /etc/passwd on host"),
+            ("local_path", "Executed /usr/bin/../../etc/shadow"),
+            ("secret_token", r#"{"password":"hunter22"}"#),
+            ("secret_token", "sk-LiveSecretKey999999999"),
+            ("repo_identifier", "Occurred inside acme-secret-client-proj"),
+        ];
+        for &(expected_cat, text) in blocked_cases {
+            let findings = scan_privacy_and_secrets_with_env(
+                &[("description", text)],
+                Some(Path::new("/tmp/acme-secret-client-proj")),
+                Some("agent"),
+                Some("skills"),
+            );
+            assert!(
+                findings.iter().any(|f| f.category == expected_cat),
+                "expected {expected_cat} for {text:?}, got {findings:?}"
+            );
+        }
 
         let repo = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(repo.path().join(".git")).unwrap();

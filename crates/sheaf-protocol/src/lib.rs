@@ -1921,4 +1921,148 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         server.join().unwrap();
     }
+
+    #[test]
+    fn parse_proc_status_seccomp_and_launch_policy() {
+        let s0 = parse_proc_status_seccomp("Name:\tsheaf\nNoNewPrivs:\t0\nSeccomp:\t0\nSeccomp_filters:\t0\n");
+        assert_eq!(
+            s0,
+            SeccompStatus {
+                mode: 0,
+                no_new_privs: false,
+                filters: Some(0),
+            }
+        );
+        assert_eq!(evaluate_seccomp_daemon_launch(Some(s0), false, false), SeccompLaunchPolicy::Allow);
+        assert_eq!(evaluate_seccomp_daemon_launch(None, false, false), SeccompLaunchPolicy::Allow);
+
+        let s1 = parse_proc_status_seccomp("Seccomp:\t1\nNoNewPrivs:\t1\n");
+        assert_eq!(
+            s1,
+            SeccompStatus {
+                mode: 1,
+                no_new_privs: true,
+                filters: None,
+            }
+        );
+        assert_eq!(evaluate_seccomp_daemon_launch(Some(s1), false, false), SeccompLaunchPolicy::Allow);
+
+        let s2_nnp = parse_proc_status_seccomp("Name:\tsandbox\nNoNewPrivs:\t1\nSeccomp:\t2\nSeccomp_filters:\t3\n");
+        assert_eq!(
+            s2_nnp,
+            SeccompStatus {
+                mode: 2,
+                no_new_privs: true,
+                filters: Some(3),
+            }
+        );
+        match evaluate_seccomp_daemon_launch(Some(s2_nnp), false, false) {
+            SeccompLaunchPolicy::Refuse(msg) => {
+                assert!(msg.contains("--force") && msg.contains("SHEAF_ALLOW_SECCOMP_DAEMON=1"), "{msg}");
+            }
+            other => panic!("expected Refuse, got {other:?}"),
+        }
+        assert!(matches!(
+            evaluate_seccomp_daemon_launch(Some(s2_nnp), true, false),
+            SeccompLaunchPolicy::Warn(_)
+        ));
+        assert!(matches!(
+            evaluate_seccomp_daemon_launch(Some(s2_nnp), false, true),
+            SeccompLaunchPolicy::Warn(_)
+        ));
+
+        let s2_priv = parse_proc_status_seccomp("NoNewPrivs:\t0\nSeccomp:\t2\n");
+        assert!(matches!(
+            evaluate_seccomp_daemon_launch(Some(s2_priv), false, false),
+            SeccompLaunchPolicy::Warn(_)
+        ));
+    }
+}
+
+/// Linux seccomp state parsed from `/proc/self/status`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeccompStatus {
+    pub mode: u8,
+    pub no_new_privs: bool,
+    pub filters: Option<u32>,
+}
+
+/// Policy outcome when deciding whether to launch a detached daemon under seccomp.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SeccompLaunchPolicy {
+    Allow,
+    Warn(String),
+    Refuse(String),
+}
+
+/// Parses `Seccomp:`, `NoNewPrivs:`, and `Seccomp_filters:` fields from `/proc/self/status`.
+pub fn parse_proc_status_seccomp(content: &str) -> SeccompStatus {
+    let mut status = SeccompStatus {
+        mode: 0,
+        no_new_privs: false,
+        filters: None,
+    };
+    for line in content.lines() {
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        let val = val.trim();
+        match key.trim() {
+            "Seccomp" => {
+                if let Ok(mode) = val.parse::<u8>() {
+                    status.mode = mode;
+                }
+            }
+            "NoNewPrivs" => {
+                status.no_new_privs = val == "1";
+            }
+            "Seccomp_filters" => {
+                if let Ok(n) = val.parse::<u32>() {
+                    status.filters = Some(n);
+                }
+            }
+            _ => {}
+        }
+    }
+    status
+}
+
+/// Returns the current process's seccomp status on Linux, or `None` on other platforms.
+pub fn current_seccomp_status() -> Option<SeccompStatus> {
+    #[cfg(target_os = "linux")]
+    {
+        let raw = std::fs::read_to_string("/proc/self/status").ok()?;
+        Some(parse_proc_status_seccomp(&raw))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Evaluates whether starting a detached `sheafd` / hub daemon is safe under `status`.
+pub fn evaluate_seccomp_daemon_launch(
+    status: Option<SeccompStatus>,
+    force: bool,
+    env_allow: bool,
+) -> SeccompLaunchPolicy {
+    let Some(s) = status else {
+        return SeccompLaunchPolicy::Allow;
+    };
+    if s.mode != 2 {
+        return SeccompLaunchPolicy::Allow;
+    }
+    let filters_note = s
+        .filters
+        .map(|n| format!(", Seccomp_filters: {n}"))
+        .unwrap_or_default();
+    if s.no_new_privs && !force && !env_allow {
+        return SeccompLaunchPolicy::Refuse(format!(
+            "refusing to launch detached sheafd inside a Linux seccomp sandbox (Seccomp: 2, NoNewPrivs: 1{filters_note}): detached daemon processes may fail to watch, mount, or survive sandbox teardown. Re-run with `--force` or set `SHEAF_ALLOW_SECCOMP_DAEMON=1` to proceed anyway."
+        ));
+    }
+    SeccompLaunchPolicy::Warn(format!(
+        "starting sheafd under Linux seccomp filter mode (Seccomp: 2, NoNewPrivs: {}{filters_note}); watching/mounting/detaching may be restricted by the host sandbox",
+        u8::from(s.no_new_privs)
+    ))
 }
