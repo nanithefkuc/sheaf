@@ -67,8 +67,9 @@ pub use materialize::{MaterializeError, Materializer, StepOutcome};
 pub use observations::{Observation, ObservationLog};
 pub use purge::{PurgeOptions, PurgeReport, RedactionRule, RedactionRuleSet, purge_store};
 pub use record::{
-    ConsumeBy, DriftImage, Record, RecordCodec, RecordKind, TreeManifest, ViewGitMode,
-    ViewLifecycleState, ViewMetaRecord, ViewPolicy, ViewVerificationRecord, ViewWorkerRecord,
+    AnnotationRecord, AnnotationTarget, ConsumeBy, DriftImage, Record, RecordCodec, RecordKind,
+    TreeManifest, ViewGitMode, ViewLifecycleState, ViewMetaRecord, ViewPolicy,
+    ViewVerificationRecord, ViewWorkerRecord,
 };
 pub use receipts::{IngressReceipt, ReceiptLog};
 pub use recover::{RecoveredTxn, RecoveryError, RecoveryReport, recover};

@@ -259,7 +259,9 @@ fn concurrency_exposure_refusal() {
 
 #[test]
 fn chapter_boundary_refusal() {
-    // R spans Lsn 2..=4, so a boundary at 3 is strictly inside.
+    // Under `(start, end]` chapter span semantics, R spanning [2, 4] has
+    // boundaries inside `[2, 4)` (e.g. 2 or 3) separating members of R,
+    // while `max(R)` (= 4) sits cleanly after both members.
     let dag = build(vec![
         text(1, &[], vec![insert(0, "a")]),
         text(2, &[1], vec![insert(1, "b")]),
@@ -268,10 +270,13 @@ fn chapter_boundary_refusal() {
     let refusals = check_compaction(&dag, &mask(&[2, 4]), &[], &[3], false).unwrap_err();
     assert_eq!(refusals, vec![CompactRefusal::ChapterBoundary { lsn: 3 }]);
 
-    // Boundaries at either end of the span are not inside it.
-    assert!(check_compaction(&dag, &mask(&[2, 4]), &[], &[2, 4], false).is_ok());
+    let refusals = check_compaction(&dag, &mask(&[2, 4]), &[], &[2], false).unwrap_err();
+    assert_eq!(refusals, vec![CompactRefusal::ChapterBoundary { lsn: 2 }]);
+
+    // A boundary at `max(R)` (4) is outside `[2, 4)`.
+    assert!(check_compaction(&dag, &mask(&[2, 4]), &[], &[4], false).is_ok());
     // `--merge-chapters` drops the boundary guard.
-    assert!(check_compaction(&dag, &mask(&[2, 4]), &[], &[3], true).is_ok());
+    assert!(check_compaction(&dag, &mask(&[2, 4]), &[], &[2, 3], true).is_ok());
 }
 
 #[test]

@@ -92,6 +92,10 @@ pub enum Command {
         /// Filter entries by Git branch recorded on commit frames.
         #[arg(long = "git-branch", value_name = "BRANCH")]
         git_branch: Option<String>,
+
+        /// Filter entries by external reference prefix.
+        #[arg(long = "external-ref", value_name = "PREFIX")]
+        external_ref: Option<String>,
     },
 
     /// Delta between two references, or a reference and the live state
@@ -131,6 +135,14 @@ pub enum Command {
         /// Pin this chapter so retention cannot expire it.
         #[arg(long)]
         pin: bool,
+
+        /// Stamp the chapter at a specific historical Lsn.
+        #[arg(long = "at-lsn", value_name = "LSN")]
+        at_lsn: Option<u64>,
+
+        /// Optional external reference tag attached to this chapter.
+        #[arg(long = "external-ref", value_name = "REF")]
+        external_ref: Option<String>,
     },
 
     /// Non-linear undo: turn the target Sheets OFF, preserving later edits.
@@ -168,6 +180,10 @@ pub enum Command {
         /// Preview the transaction plan and hazards without modifying disk.
         #[arg(long = "dry-run")]
         dry_run: bool,
+
+        /// Review-binding plan token from an `undo --dry-run` preview.
+        #[arg(long = "plan-token", value_name = "TOKEN")]
+        plan_token: Option<String>,
     },
 
     /// Non-linear redo: turn the target Sheets back ON.
@@ -205,6 +221,10 @@ pub enum Command {
         /// Preview the transaction plan and hazards without modifying disk.
         #[arg(long = "dry-run")]
         dry_run: bool,
+
+        /// Review-binding plan token from a `redo --dry-run` preview.
+        #[arg(long = "plan-token", value_name = "TOKEN")]
+        plan_token: Option<String>,
     },
 
     /// Linear rewind to an exact historical state (Lsn, `@~N`, `chapter:<label>`,
@@ -229,6 +249,10 @@ pub enum Command {
         /// Preview the rewind plan without modifying disk.
         #[arg(long = "dry-run")]
         dry_run: bool,
+
+        /// Review-binding plan token from a `rewind --dry-run` preview.
+        #[arg(long = "plan-token", value_name = "TOKEN")]
+        plan_token: Option<String>,
     },
 
     /// Export recoverable artifacts (read/export only). Never overwrites
@@ -591,6 +615,41 @@ pub enum ViewCommand {
         /// Optional owning process PID for crash/orphan detection.
         #[arg(long = "owner-pid", value_name = "PID")]
         owner_pid: Option<u32>,
+
+        /// Optional external reference tag attached to this View.
+        #[arg(long = "external-ref", value_name = "REF")]
+        external_ref: Option<String>,
+
+        /// Optional explicit lease ID attached to this View.
+        #[arg(long = "lease-id", value_name = "ID")]
+        lease_id: Option<String>,
+
+        /// Optional lease TTL in seconds.
+        #[arg(long = "lease-ttl-s", value_name = "SECONDS")]
+        lease_ttl_s: Option<u64>,
+
+        /// Optional disconnect grace period in seconds.
+        #[arg(long = "disconnect-grace-s", value_name = "SECONDS")]
+        disconnect_grace_s: Option<u64>,
+    },
+
+    /// Renew an active lease on a View.
+    #[command(name = "renew-lease")]
+    RenewLease {
+        /// View name.
+        name: String,
+
+        /// Expected lease id (optional verification).
+        #[arg(long = "lease-id", value_name = "ID")]
+        lease_id: Option<String>,
+
+        /// Override lease TTL in seconds.
+        #[arg(long = "lease-ttl-s", value_name = "SECONDS")]
+        lease_ttl_s: Option<u64>,
+
+        /// Override disconnect grace period in seconds.
+        #[arg(long = "disconnect-grace-s", value_name = "SECONDS")]
+        disconnect_grace_s: Option<u64>,
     },
 
     /// Diff a View against the main workspace.
@@ -781,4 +840,157 @@ pub enum ViewCommand {
         /// Optional specific View names to clean up.
         names: Vec<String>,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wave3_cli_flags_and_subcommands_parse() {
+        let ch = Cli::try_parse_from([
+            "sheaf",
+            "chapter",
+            "cp1",
+            "--at-lsn",
+            "42",
+            "--external-ref",
+            "gh:org/repo#1",
+        ])
+        .expect("parse chapter");
+        match ch.command {
+            Command::Chapter {
+                label,
+                at_lsn,
+                external_ref,
+                ..
+            } => {
+                assert_eq!(label, "cp1");
+                assert_eq!(at_lsn, Some(42));
+                assert_eq!(external_ref.as_deref(), Some("gh:org/repo#1"));
+            }
+            _ => panic!("expected Command::Chapter"),
+        }
+
+        let lg = Cli::try_parse_from(["sheaf", "log", "--external-ref", "gh:org/repo"])
+            .expect("parse log");
+        match lg.command {
+            Command::Log { external_ref, .. } => {
+                assert_eq!(external_ref.as_deref(), Some("gh:org/repo"));
+            }
+            _ => panic!("expected Command::Log"),
+        }
+
+        let un = Cli::try_parse_from(["sheaf", "undo", "10", "--plan-token", "tplan-aaa-bbb"])
+            .expect("parse undo");
+        match un.command {
+            Command::Undo {
+                sheet, plan_token, ..
+            } => {
+                assert_eq!(sheet, Some(10));
+                assert_eq!(plan_token.as_deref(), Some("tplan-aaa-bbb"));
+            }
+            _ => panic!("expected Command::Undo"),
+        }
+
+        let rd = Cli::try_parse_from([
+            "sheaf",
+            "redo",
+            "--chapter",
+            "cp1",
+            "--plan-token",
+            "tplan-ccc-ddd",
+        ])
+        .expect("parse redo");
+        match rd.command {
+            Command::Redo {
+                chapter,
+                plan_token,
+                ..
+            } => {
+                assert_eq!(chapter.as_deref(), Some("cp1"));
+                assert_eq!(plan_token.as_deref(), Some("tplan-ccc-ddd"));
+            }
+            _ => panic!("expected Command::Redo"),
+        }
+
+        let rw = Cli::try_parse_from(["sheaf", "rewind", "5", "--plan-token", "tplan-eee-fff"])
+            .expect("parse rewind");
+        match rw.command {
+            Command::Rewind {
+                target, plan_token, ..
+            } => {
+                assert_eq!(target.as_deref(), Some("5"));
+                assert_eq!(plan_token.as_deref(), Some("tplan-eee-fff"));
+            }
+            _ => panic!("expected Command::Rewind"),
+        }
+
+        let sp = Cli::try_parse_from([
+            "sheaf",
+            "view",
+            "spawn",
+            "v1",
+            "--external-ref",
+            "task-99",
+            "--lease-id",
+            "lease-99",
+            "--lease-ttl-s",
+            "300",
+            "--disconnect-grace-s",
+            "15",
+        ])
+        .expect("parse view spawn");
+        match sp.command {
+            Command::View {
+                command:
+                    ViewCommand::Spawn {
+                        name,
+                        external_ref,
+                        lease_id,
+                        lease_ttl_s,
+                        disconnect_grace_s,
+                        ..
+                    },
+            } => {
+                assert_eq!(name, "v1");
+                assert_eq!(external_ref.as_deref(), Some("task-99"));
+                assert_eq!(lease_id.as_deref(), Some("lease-99"));
+                assert_eq!(lease_ttl_s, Some(300));
+                assert_eq!(disconnect_grace_s, Some(15));
+            }
+            _ => panic!("expected ViewCommand::Spawn"),
+        }
+
+        let rl = Cli::try_parse_from([
+            "sheaf",
+            "view",
+            "renew-lease",
+            "v1",
+            "--lease-id",
+            "lease-99",
+            "--lease-ttl-s",
+            "60",
+            "--disconnect-grace-s",
+            "5",
+        ])
+        .expect("parse view renew-lease");
+        match rl.command {
+            Command::View {
+                command:
+                    ViewCommand::RenewLease {
+                        name,
+                        lease_id,
+                        lease_ttl_s,
+                        disconnect_grace_s,
+                    },
+            } => {
+                assert_eq!(name, "v1");
+                assert_eq!(lease_id.as_deref(), Some("lease-99"));
+                assert_eq!(lease_ttl_s, Some(60));
+                assert_eq!(disconnect_grace_s, Some(5));
+            }
+            _ => panic!("expected ViewCommand::RenewLease"),
+        }
+    }
 }

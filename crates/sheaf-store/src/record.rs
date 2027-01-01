@@ -25,6 +25,7 @@ use sheaf_core::chapter::Chapter;
 use sheaf_core::dirop::{DirOp, RelPath};
 use sheaf_core::ids::{ActorId, DirOpId, FileId, Lsn, OpGroupId, SheetId, TxnId, ViewId};
 use sheaf_core::mask::Mask;
+pub use sheaf_core::metadata::{AnnotationRecord, AnnotationTarget};
 use sheaf_core::metadata::Branch;
 use sheaf_core::sheet::{ParentsDelta, Sheet, SheetFlags, SheetPayload};
 use sheaf_core::txn::TxnPlan;
@@ -73,6 +74,8 @@ pub enum RecordKind {
     Purge = 20,
     /// Additive skippable metadata for View ownership, policy, workers, and verification.
     ViewMeta = 21,
+    /// Additive skippable annotation record attached to a timeline entity or frame.
+    Annotation = 22,
 }
 
 /// Whether a reader must understand a kind.
@@ -87,7 +90,7 @@ pub enum KindClass {
 pub const FLAG_SKIPPABLE: u16 = 0x0001;
 
 impl RecordKind {
-    pub const ALL: [RecordKind; 21] = [
+    pub const ALL: [RecordKind; 22] = [
         RecordKind::Sheet,
         RecordKind::MaskTransition,
         RecordKind::DirMaskTransition,
@@ -109,6 +112,7 @@ impl RecordKind {
         RecordKind::CommitFrame,
         RecordKind::Purge,
         RecordKind::ViewMeta,
+        RecordKind::Annotation,
     ];
 
     pub const fn code(self) -> u16 {
@@ -138,6 +142,7 @@ impl RecordKind {
             19 => Some(RecordKind::CommitFrame),
             20 => Some(RecordKind::Purge),
             21 => Some(RecordKind::ViewMeta),
+            22 => Some(RecordKind::Annotation),
             _ => None,
         }
     }
@@ -145,10 +150,10 @@ impl RecordKind {
     /// Required/skippable classification for each WAL record kind.
     ///
     /// Kinds 1..=20 are required; additive metadata kinds like `ViewMeta`
-    /// are skippable by older readers.
+    /// and `Annotation` are skippable by older readers.
     pub const fn class(self) -> KindClass {
         match self {
-            RecordKind::ViewMeta => KindClass::Skippable,
+            RecordKind::ViewMeta | RecordKind::Annotation => KindClass::Skippable,
             _ => KindClass::Required,
         }
     }
@@ -188,6 +193,7 @@ impl RecordKind {
             RecordKind::CommitFrame => "commit-frame",
             RecordKind::Purge => "purge",
             RecordKind::ViewMeta => "view-meta",
+            RecordKind::Annotation => "annotation",
         }
     }
 }
@@ -491,6 +497,8 @@ pub enum Record {
     },
     /// Additive skippable metadata for View ownership, policy, workers, and verification.
     ViewMeta(ViewMetaRecord),
+    /// Additive skippable annotation record attached to a timeline entity or frame.
+    Annotation(AnnotationRecord),
 }
 
 /// `Record`'s equality is structural, and every payload leaf is `Eq`:
@@ -524,6 +532,7 @@ impl Record {
             Record::CommitFrame { .. } => RecordKind::CommitFrame,
             Record::Purge { .. } => RecordKind::Purge,
             Record::ViewMeta(_) => RecordKind::ViewMeta,
+            Record::Annotation(_) => RecordKind::Annotation,
         }
     }
 
@@ -740,6 +749,7 @@ impl RecordCodec {
                 rule_count: *rule_count,
             })?,
             Record::ViewMeta(meta) => encode_value(meta)?,
+            Record::Annotation(ann) => encode_value(ann)?,
         };
         if payload.len() > u32::MAX as usize {
             return Err(RecordError::PayloadTooLarge { len: payload.len() });
@@ -905,6 +915,7 @@ impl RecordCodec {
                 }
             }
             RecordKind::ViewMeta => Record::ViewMeta(decode("view-meta", payload)?),
+            RecordKind::Annotation => Record::Annotation(decode("annotation", payload)?),
         };
         Ok(Some(record))
     }
@@ -1327,6 +1338,13 @@ mod tests {
                 }),
                 lifecycle_state: ViewLifecycleState::Active,
             }),
+            Record::Annotation(AnnotationRecord {
+                target: AnnotationTarget::Chapter(3),
+                external_ref: Some("turn-1".to_owned()),
+                metadata: [("source".to_owned(), "unit-test".to_owned())]
+                    .into_iter()
+                    .collect(),
+            }),
         ]
     }
 
@@ -1337,7 +1355,7 @@ mod tests {
             assert!(seen.insert(kind.code()), "duplicate code {}", kind.code());
             assert_eq!(RecordKind::from_code(kind.code()), Some(kind));
             match kind {
-                RecordKind::ViewMeta => {
+                RecordKind::ViewMeta | RecordKind::Annotation => {
                     assert_eq!(kind.flags(), FLAG_SKIPPABLE);
                     assert_eq!(kind.class(), KindClass::Skippable);
                     assert!(kind.is_skippable());
@@ -1357,6 +1375,7 @@ mod tests {
         assert_eq!(RecordKind::Branch.code(), 14);
         assert_eq!(RecordKind::OpGroup.code(), 15);
         assert_eq!(RecordKind::ViewMeta.code(), 21);
+        assert_eq!(RecordKind::Annotation.code(), 22);
     }
 
     #[test]

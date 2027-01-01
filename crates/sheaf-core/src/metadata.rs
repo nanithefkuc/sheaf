@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::ids::{FileId, Lsn, ViewId};
+use crate::ids::{ChapterId, FileId, Lsn, OpGroupId, ViewId};
 use crate::mask::Mask;
 
 /// A named branch: a snapshot of one View's state (§5.1).
@@ -24,4 +24,32 @@ pub struct Branch {
     pub masks: BTreeMap<FileId, Mask>,
     /// The View's dir mask at the snapshot.
     pub dir: Mask,
+}
+
+/// Target of an [`AnnotationRecord`].
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum AnnotationTarget {
+    Chapter(ChapterId),
+    OpGroup(OpGroupId),
+    Sheets(Mask),
+    DirOps(Mask),
+    View(ViewId),
+    Branch(String),
+    CommitFrame(Lsn),
+}
+
+/// Persistent annotation attached to a timeline entity or frame.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AnnotationRecord {
+    pub target: AnnotationTarget,
+    pub external_ref: Option<String>,
+    pub metadata: BTreeMap<String, String>,
+}
+
+/// Merged annotation view for one target (`last non-None external_ref wins`,
+/// metadata keys merged in replay order).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AnnotationInfo {
+    pub external_ref: Option<String>,
+    pub metadata: BTreeMap<String, String>,
 }

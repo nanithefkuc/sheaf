@@ -12,17 +12,14 @@
 
 #[cfg(target_os = "linux")]
 use std::io;
-#[cfg(not(any(target_os = "linux", windows)))]
 use std::path::Path;
 #[cfg(any(target_os = "linux", windows))]
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 #[cfg(target_os = "linux")]
 use std::sync::atomic::Ordering;
-#[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
 use serde_json::{json, Value};
 
 #[cfg(target_os = "linux")]
@@ -32,8 +29,10 @@ use sheaf_core::content::Resolved;
 use sheaf_core::dirop::{DirOpKind, RelPath};
 use sheaf_core::ids::{FileId, Lsn};
 use sheaf_core::mask::Mask;
-use sheaf_core::sheet::SheetFlags;
+use sheaf_core::metadata::{AnnotationInfo, AnnotationTarget};
+use sheaf_core::sheet::{ContentKind, SheetFlags};
 use sheaf_core::timeline::Target;
+use sheaf_protocol::dto::*;
 use sheaf_protocol::{Request, Response, codes};
 use sheaf_store::exec::ExecReport;
 use sheaf_store::store::StoreError;
@@ -60,256 +59,6 @@ const MAX_DIFF_FILES: usize = 2_000;
 /// Total inline projection text across one `diff` response.
 const MAX_DIFF_TEXT_BYTES: usize = 4 * 1024 * 1024;
 
-// ---------------------------------------------------------------------------
-// Param schemas (strict: unknown fields are refused).
-// ---------------------------------------------------------------------------
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LogParams {
-    limit: Option<usize>,
-    path: Option<String>,
-    follow: Option<bool>,
-    git_branch: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DiffParams {
-    path: Option<String>,
-    from: Option<Value>,
-    to: Option<Value>,
-    sheet: Option<u64>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RecoverParams {
-    path: Option<String>,
-    txn: Option<u64>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ChapterParams {
-    label: String,
-    pinned: Option<bool>,
-    scope: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ToggleParams {
-    sheets: Option<Vec<u64>>,
-    chapter: Option<String>,
-    op_group: Option<u64>,
-    path: Option<String>,
-    all_actors: Option<bool>,
-    force: Option<bool>,
-    dry_run: Option<bool>,
-    caller_actor: Option<String>,
-    session: Option<String>,
-    enforce_agent_policy: Option<bool>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RewindParams {
-    lsn: Option<Lsn>,
-    target: Option<Value>,
-    path: Option<String>,
-    replace_untracked: Option<bool>,
-    force: Option<bool>,
-    dry_run: Option<bool>,
-    caller_actor: Option<String>,
-    session: Option<String>,
-    enforce_agent_policy: Option<bool>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RegisterSessionParams {
-    session: String,
-    actor: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DirtyBuffersParams {
-    session: String,
-    paths: Vec<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DraftParams {
-    action: String,
-    session: Option<String>,
-    path: Option<String>,
-    text: Option<String>,
-    version: Option<u64>,
-    index: Option<usize>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CompactParams {
-    range: Option<String>,
-    from: Option<Value>,
-    to: Option<Value>,
-    path: Option<String>,
-    merge_chapters: Option<bool>,
-    dry_run: Option<bool>,
-    caller_actor: Option<String>,
-    session: Option<String>,
-    enforce_agent_policy: Option<bool>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GcParams {
-    dry_run: Option<bool>,
-    horizon_days: Option<u64>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BranchParams {
-    action: String,
-    name: Option<String>,
-    new_name: Option<String>,
-    at: Option<Value>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GrepParams {
-    pattern: String,
-    fixed_strings: Option<bool>,
-    ignore_case: Option<bool>,
-    undone: Option<bool>,
-    history: Option<bool>,
-    chapter: Option<String>,
-    actor: Option<String>,
-    all_views: Option<bool>,
-    include_conflicts: Option<bool>,
-    since: Option<Value>,
-    path: Option<String>,
-    limit: Option<usize>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SessionSummaryParams {
-    session: Option<String>,
-    caller_actor: Option<String>,
-    enforce_agent_policy: Option<bool>,
-    include_all_views: Option<bool>,
-    stale_after_s: Option<u64>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ViewParams {
-    action: String,
-    name: Option<String>,
-    no_git_worktree: Option<bool>,
-    path: Option<String>,
-    paths: Option<Vec<String>>,
-    command: Option<Vec<String>>,
-    timeout_s: Option<u64>,
-    dry_run: Option<bool>,
-    force: Option<bool>,
-    verify: Option<bool>,
-    caller_actor: Option<String>,
-    session: Option<String>,
-    enforce_agent_policy: Option<bool>,
-    policy: Option<String>,
-    purpose: Option<String>,
-    owner_pid: Option<u32>,
-    worker_id: Option<String>,
-    worker_session: Option<String>,
-    worker_actor: Option<String>,
-    worker_pid: Option<u32>,
-    role: Option<String>,
-    allow_foreign_owner: Option<bool>,
-    reason: Option<String>,
-    stale_after_s: Option<u64>,
-    names: Option<Vec<String>>,
-    skip_unintegrated: Option<bool>,
-    include_all_views: Option<bool>,
-    sheets: Option<Vec<u64>>,
-    op_groups: Option<Vec<u64>>,
-    hunks: Option<Vec<String>>,
-    plan_token: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct VerifyParams {
-    command: Option<String>,
-    timeout_s: Option<u64>,
-    scratch: Option<bool>,
-    view: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CommitParams {
-    range: Option<String>,
-    from: Option<Value>,
-    to: Option<Value>,
-    git_args: Option<Vec<String>>,
-    dry_run: Option<bool>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PurgeParams {
-    pattern: Option<String>,
-    sheet: Option<u64>,
-    regex: Option<bool>,
-    live: Option<bool>,
-    dry_run: Option<bool>,
-    delete_undecodable_quarantine: Option<bool>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DiscardParams {
-    count: Option<usize>,
-}
-
-#[cfg(any(target_os = "linux", windows))]
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UpParams {
-    force: Option<bool>,
-    mount: Option<String>,
-    in_place: Option<bool>,
-}
-
-#[cfg(any(target_os = "linux", windows))]
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DownParams {
-    lazy: Option<bool>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UsageParams {
-    include_views: Option<bool>,
-    include_history: Option<bool>,
-    view: Option<String>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-struct StatusParams {
-    compact: Option<bool>,
-}
-
 fn parse_params<'de, T: serde::Deserialize<'de>>(params: &'de Value) -> Result<T, sheaf_protocol::RpcError> {
     T::deserialize(params)
         .map_err(|err| invalid_params(format!("invalid params: {err}"), None))
@@ -320,14 +69,24 @@ fn parse_params<'de, T: serde::Deserialize<'de>>(params: &'de Value) -> Result<T
 // ---------------------------------------------------------------------------
 
 impl Runtime {
-    /// Routes one decoded request to its method.
+    /// Routes one decoded request to its method without a connection ID.
+    #[allow(dead_code)]
     pub(crate) fn dispatch(&mut self, request: &Request) -> Response {
+        self.dispatch_with_conn(request, None)
+    }
+
+    /// Routes one decoded request to its method with optional persistent connection context.
+    pub(crate) fn dispatch_with_conn(
+        &mut self,
+        request: &Request,
+        conn_id: Option<u64>,
+    ) -> Response {
         let params = if request.params.is_null() {
             json!({})
         } else {
             request.params.clone()
         };
-        match self.dispatch_method(&request.method, &params) {
+        match self.dispatch_method(&request.method, &params, conn_id) {
             Ok(result) => Response::ok(request.id, result),
             Err(error) => Response {
                 version: sheaf_protocol::PROTOCOL_VERSION,
@@ -342,6 +101,7 @@ impl Runtime {
         &mut self,
         method: &str,
         params: &Value,
+        conn_id: Option<u64>,
     ) -> Result<Value, sheaf_protocol::RpcError> {
         match method {
             "status" => self.method_status(params),
@@ -365,7 +125,7 @@ impl Runtime {
             "gc" => self.method_gc(params),
             "branch" => self.method_branch(params),
             "grep" => self.method_grep(params),
-            "view" => self.method_view(params),
+            "view" => self.method_view(params, conn_id),
             "usage" => self.method_usage(params),
             "session_summary" => self.method_session_summary(params),
             "verify" => self.method_verify(params),
@@ -581,7 +341,7 @@ impl Runtime {
                 continue;
             };
             for sheet in dag.iter() {
-                entries.push(json!({
+                let mut entry = json!({
                     "lsn": sheet.id,
                     "kind": "sheet",
                     "file_id": file,
@@ -597,21 +357,25 @@ impl Runtime {
                     "content_kind": views::content_kind_name(&sheet.payload),
                     "size": views::sheet_size(sheet),
                     "diff_stats": views::sheet_diff_stats(sheet),
-                }));
+                });
+                attach_annotation(&mut entry, timeline.sheet_annotation(sheet.id));
+                entries.push(entry);
             }
         }
         for op in timeline.dir_log().ops() {
-            entries.push(json!({
+            let mut entry = json!({
                 "lsn": op.id,
                 "kind": "dirop",
                 "file_id": op.file_id,
                 "path": views::dirop_path(op),
                 "op": views::dirop_kind_name(op),
                 "on": dir_mask.contains(op.id),
-            }));
+            });
+            attach_annotation(&mut entry, timeline.dirop_annotation(op.id));
+            entries.push(entry);
         }
         for chapter in timeline.chapters() {
-            entries.push(json!({
+            let mut entry = json!({
                 "lsn": chapter.lsn,
                 "kind": "chapter",
                 "id": chapter.id,
@@ -619,19 +383,23 @@ impl Runtime {
                 "label": chapter.label,
                 "scope": views::scope_json(&chapter.scope, actors),
                 "pinned": chapter.pinned,
-            }));
+            });
+            attach_annotation(&mut entry, timeline.chapter_annotation(chapter.id));
+            entries.push(entry);
         }
         for (name, branch) in timeline.branches() {
-            entries.push(json!({
+            let mut entry = json!({
                 "lsn": branch.at,
                 "kind": "branch",
                 "name": name,
                 "view": branch.view,
                 "files": branch.masks.len(),
-            }));
+            });
+            attach_annotation(&mut entry, timeline.branch_annotation(name));
+            entries.push(entry);
         }
         for frame in crate::git_interop::commit_frames(self.store().records()) {
-            entries.push(json!({
+            let mut entry = json!({
                 "lsn": frame.lsn,
                 "kind": "commit_frame",
                 "sha": frame.sha,
@@ -640,11 +408,61 @@ impl Runtime {
                 "git_branch": frame.branch,
                 "message": frame.message,
                 "amended": frame.amended,
-            }));
+            });
+            attach_annotation(&mut entry, timeline.commit_frame_annotation(frame.lsn));
+            entries.push(entry);
         }
         // Newest first.
         entries.sort_by_key(|entry| entry["lsn"].as_u64().unwrap_or(0));
         entries.reverse();
+        if let Some(ref ext_prefix) = params.external_ref {
+            let mut chapter_ids = std::collections::BTreeSet::new();
+            let mut sheet_ids = std::collections::BTreeSet::new();
+            let mut dirop_ids = std::collections::BTreeSet::new();
+            let mut branch_names = std::collections::BTreeSet::new();
+            let mut commit_frame_lsns = std::collections::BTreeSet::new();
+            for target in timeline.targets_for_external_ref_prefix(ext_prefix) {
+                match target {
+                    AnnotationTarget::Chapter(id) => {
+                        chapter_ids.insert(*id);
+                    }
+                    AnnotationTarget::Sheets(mask) => {
+                        sheet_ids.extend(mask.iter());
+                    }
+                    AnnotationTarget::DirOps(mask) => {
+                        dirop_ids.extend(mask.iter());
+                    }
+                    AnnotationTarget::OpGroup(gid) => {
+                        sheet_ids.extend(timeline.op_group_members(*gid));
+                    }
+                    AnnotationTarget::Branch(name) => {
+                        branch_names.insert(name.as_str());
+                    }
+                    AnnotationTarget::CommitFrame(lsn) => {
+                        commit_frame_lsns.insert(*lsn);
+                    }
+                    AnnotationTarget::View(_) => {}
+                }
+            }
+            entries.retain(|entry| match entry["kind"].as_str() {
+                Some("chapter") => entry["id"]
+                    .as_u64()
+                    .is_some_and(|id| chapter_ids.contains(&id)),
+                Some("sheet") => entry["lsn"]
+                    .as_u64()
+                    .is_some_and(|lsn| sheet_ids.contains(&lsn)),
+                Some("dirop") => entry["lsn"]
+                    .as_u64()
+                    .is_some_and(|lsn| dirop_ids.contains(&lsn)),
+                Some("branch") => entry["name"]
+                    .as_str()
+                    .is_some_and(|name| branch_names.contains(name)),
+                Some("commit_frame") => entry["lsn"]
+                    .as_u64()
+                    .is_some_and(|lsn| commit_frame_lsns.contains(&lsn)),
+                _ => false,
+            });
+        }
         if let Some(ref req_branch) = params.git_branch {
             let frames = crate::git_interop::commit_frames(self.store().records());
             let spans: Vec<(Lsn, Lsn)> = frames
@@ -1034,6 +852,11 @@ impl Runtime {
         if params.label.trim().is_empty() {
             return Err(invalid_params("chapter label must not be empty", None));
         }
+        if let Some(ref ext) = params.external_ref {
+            if ext.trim().is_empty() {
+                return Err(invalid_params("external_ref must not be empty", None));
+            }
+        }
         self.mutation_barrier()?;
         let scope = match params.scope.as_deref() {
             None | Some("all") => ActorScope::All,
@@ -1060,20 +883,34 @@ impl Runtime {
             }
         };
         let pinned = params.pinned.unwrap_or(false);
+        let metadata = params.metadata.unwrap_or_default();
         let chapter = self
             .store_mut()
-            .stamp_chapter_opts(0, &params.label, scope, pinned)
+            .stamp_chapter_full(
+                0,
+                &params.label,
+                scope,
+                pinned,
+                params.at_lsn,
+                params.external_ref,
+                metadata,
+            )
             .map_err(store_error_to_rpc)?;
         let scope_val = views::scope_json(&chapter.scope, self.store().timeline().actors());
+        let mut chapter_json = json!({
+            "id": chapter.id,
+            "lsn": chapter.lsn,
+            "label": chapter.label,
+            "scope": scope_val,
+            "pinned": chapter.pinned,
+        });
+        attach_annotation(
+            &mut chapter_json,
+            self.store().timeline().chapter_annotation(chapter.id),
+        );
         Ok(json!({
             "root": root_json(self.root()),
-            "chapter": {
-                "id": chapter.id,
-                "lsn": chapter.lsn,
-                "label": chapter.label,
-                "scope": scope_val,
-                "pinned": chapter.pinned,
-            },
+            "chapter": chapter_json,
         }))
     }
 
@@ -1277,7 +1114,7 @@ impl Runtime {
             None => None,
         };
         let dry_run = params.dry_run.unwrap_or(false);
-        if !dry_run {
+        if !dry_run || !self.stats().commit_uncertain {
             self.mutation_barrier()?;
         }
         let caller_actor = self.resolve_caller_actor(
@@ -1291,6 +1128,11 @@ impl Runtime {
             .with_timestamp(crate::capture::now_ns())
             .with_force(params.force.unwrap_or(false));
         let timeline = self.store().timeline();
+        if !dry_run {
+            if let Some(ref provided) = params.plan_token {
+                check_tplan_timeline_fresh(timeline, provided)?;
+            }
+        }
         let planned = match (undo, path_prefix.as_ref()) {
             (true, None) => timeline.plan_undo(0, &target, &ctx),
             (true, Some(prefix)) => timeline.plan_undo_path(0, &target, prefix, &ctx),
@@ -1306,6 +1148,16 @@ impl Runtime {
             &self.store().config().agents.may_undo_actors,
             enforce,
         )?;
+        let affected: Vec<&RelPath> = planned.plan.writes.iter().map(|w| &w.path).collect();
+        let dirty_hazards = self.dirty_buffers.conflicts_for(affected);
+        let kind_tag = if undo { "undo" } else { "redo" };
+        let expected_token = compute_toggle_plan_token(
+            self.root(),
+            timeline,
+            kind_tag,
+            &planned,
+            &dirty_hazards,
+        );
         if dry_run {
             let mut val = auth::dry_run_plan_json(
                 self.root(),
@@ -1313,9 +1165,19 @@ impl Runtime {
                 &planned,
                 &auth_summary.actors_involved,
             );
-            let affected: Vec<&RelPath> = planned.plan.writes.iter().map(|w| &w.path).collect();
-            val["dirty_buffer_hazards"] = json!(self.dirty_buffers.conflicts_for(affected));
+            val["dirty_buffer_hazards"] = json!(dirty_hazards);
+            val["plan_token"] = json!(expected_token);
             return Ok(val);
+        }
+        if let Some(ref provided) = params.plan_token {
+            if provided != &expected_token {
+                return Err(plan_drift_error(
+                    "plan drifted since preview (`plan_token` mismatch); nothing was written",
+                    "plan",
+                    Some(expected_token),
+                    provided,
+                ));
+            }
         }
         self.check_dirty_buffer_hazards(&planned, params.force.unwrap_or(false))?;
         let mut resp = self.commit_mutation(
@@ -1332,7 +1194,7 @@ impl Runtime {
     fn method_rewind(&mut self, params: &Value) -> Result<Value, sheaf_protocol::RpcError> {
         let params: RewindParams = parse_params(params)?;
         let dry_run = params.dry_run.unwrap_or(false);
-        if !dry_run {
+        if !dry_run || !self.stats().commit_uncertain {
             self.mutation_barrier()?;
         }
         let target_lsn = match (&params.target, params.lsn) {
@@ -1363,6 +1225,11 @@ impl Runtime {
             .with_timestamp(crate::capture::now_ns())
             .with_force(params.replace_untracked.unwrap_or(false));
         let timeline = self.store().timeline();
+        if !dry_run {
+            if let Some(ref provided) = params.plan_token {
+                check_tplan_timeline_fresh(timeline, provided)?;
+            }
+        }
         let planned = match params.path.as_deref() {
             None => timeline
                 .plan_rewind(0, target_lsn, &ctx)
@@ -1403,6 +1270,15 @@ impl Runtime {
             &self.store().config().agents.may_undo_actors,
             enforce,
         )?;
+        let affected: Vec<&RelPath> = planned.plan.writes.iter().map(|w| &w.path).collect();
+        let dirty_hazards = self.dirty_buffers.conflicts_for(affected);
+        let expected_token = compute_toggle_plan_token(
+            self.root(),
+            timeline,
+            "rewind",
+            &planned,
+            &dirty_hazards,
+        );
         if dry_run {
             let mut val = auth::dry_run_plan_json(
                 self.root(),
@@ -1410,9 +1286,20 @@ impl Runtime {
                 &planned,
                 &auth_summary.actors_involved,
             );
-            let affected: Vec<&RelPath> = planned.plan.writes.iter().map(|w| &w.path).collect();
-            val["dirty_buffer_hazards"] = json!(self.dirty_buffers.conflicts_for(affected));
+            val["target_lsn"] = json!(target_lsn);
+            val["dirty_buffer_hazards"] = json!(dirty_hazards);
+            val["plan_token"] = json!(expected_token);
             return Ok(val);
+        }
+        if let Some(ref provided) = params.plan_token {
+            if provided != &expected_token {
+                return Err(plan_drift_error(
+                    "plan drifted since preview (`plan_token` mismatch); nothing was written",
+                    "plan",
+                    Some(expected_token),
+                    provided,
+                ));
+            }
         }
         self.check_dirty_buffer_hazards(
             &planned,
@@ -1785,6 +1672,7 @@ impl Runtime {
     ) -> Result<Value, sheaf_protocol::RpcError> {
         let active = crate::view_mgr::active_views(self.store().records());
         let now = crate::capture::now_ns();
+        let now_mono = Instant::now();
         let mut owned_views = Vec::new();
         let mut other_views = Vec::new();
         let mut orphan_candidates_count = 0usize;
@@ -1794,6 +1682,8 @@ impl Runtime {
                 self.store(),
                 meta,
                 &self.dirty_buffers,
+                &self.view_leases,
+                now_mono,
                 stale_after_s,
                 now,
             );
@@ -1833,7 +1723,11 @@ impl Runtime {
 
     // -- view ----------------------------------------------------------------------
 
-    fn method_view(&mut self, params: &Value) -> Result<Value, sheaf_protocol::RpcError> {
+    fn method_view(
+        &mut self,
+        params: &Value,
+        conn_id: Option<u64>,
+    ) -> Result<Value, sheaf_protocol::RpcError> {
         let params: ViewParams = parse_params(params)?;
         let resolved_actor =
             self.resolve_caller_actor(params.caller_actor.as_deref(), params.session.as_deref());
@@ -1843,8 +1737,17 @@ impl Runtime {
 
         match params.action.as_str() {
             "list" => {
+                let now_mono = Instant::now();
+                let tl = self.store().timeline();
                 let views = crate::view_mgr::active_views(self.store().records());
-                let list: Vec<Value> = views.values().map(|v| v.to_json()).collect();
+                let list: Vec<Value> = views
+                    .values()
+                    .map(|v| {
+                        let mut item = v.to_json();
+                        enrich_view_json(tl, &self.view_leases, v, &mut item, now_mono);
+                        item
+                    })
+                    .collect();
                 Ok(json!({
                     "root": root_json(self.root()),
                     "action": "list",
@@ -1864,6 +1767,19 @@ impl Runtime {
                     .name
                     .as_deref()
                     .ok_or_else(|| invalid_params("view spawn requires `name`", None))?;
+                if params.lease_ttl_s == Some(0) {
+                    return Err(invalid_params("lease_ttl_s must be at least 1 second", None));
+                }
+                if let Some(ref ext) = params.external_ref {
+                    if ext.trim().is_empty() {
+                        return Err(invalid_params("external_ref must not be empty", None));
+                    }
+                }
+                if let Some(ref lid) = params.lease_id {
+                    if lid.trim().is_empty() {
+                        return Err(invalid_params("lease_id must not be empty", None));
+                    }
+                }
                 let policy = match params.policy.as_deref() {
                     None => None,
                     Some("temporary") => Some(crate::view_mgr::ViewPolicy::Temporary),
@@ -1883,13 +1799,166 @@ impl Runtime {
                     owner_session: params.session.clone(),
                     owner_actor: resolved_actor,
                     owner_pid: params.owner_pid,
+                    external_ref: params.external_ref.clone(),
+                    lease_id: params.lease_id.clone(),
+                    lease_ttl_s: params.lease_ttl_s,
+                    disconnect_grace_s: params.disconnect_grace_s,
                 };
                 let meta = crate::view_mgr::spawn_view(self.store_mut(), name, opts)
                     .map_err(|msg| invalid_params(msg, None))?;
-                Ok(json!({
+                let now_mono = Instant::now();
+                let mut registered_lease_id = None;
+                if params.lease_id.is_some()
+                    || params.lease_ttl_s.is_some()
+                    || params.bind_connection == Some(true)
+                {
+                    let ttl_s = params.lease_ttl_s.unwrap_or(300);
+                    let ttl = Duration::from_secs(ttl_s);
+                    let lease_id = params
+                        .lease_id
+                        .clone()
+                        .unwrap_or_else(|| meta.view_uid.clone());
+                    let bound_conn = if params.bind_connection == Some(true) {
+                        conn_id
+                    } else {
+                        None
+                    };
+                    let grace = Duration::from_secs(params.disconnect_grace_s.unwrap_or(10));
+                    let expires_at = now_mono
+                        .checked_add(ttl)
+                        .unwrap_or_else(|| now_mono + Duration::from_secs(10 * 365 * 86_400));
+                    self.view_leases.register(crate::view_mgr::LeaseEntry {
+                        lease_id: lease_id.clone(),
+                        view_name: meta.name.clone(),
+                        worker_id: None,
+                        ttl,
+                        expires_at,
+                        conn_id: bound_conn,
+                        disconnect_grace: grace,
+                        disconnected_at: None,
+                    });
+                    registered_lease_id = Some(lease_id);
+                }
+                let mut view_json = meta.to_json();
+                enrich_view_json(
+                    self.store().timeline(),
+                    &self.view_leases,
+                    &meta,
+                    &mut view_json,
+                    now_mono,
+                );
+                let mut resp = json!({
                     "root": root_json(self.root()),
                     "action": "spawn",
-                    "view": meta.to_json(),
+                    "view": view_json,
+                });
+                if let Some(lid) = registered_lease_id {
+                    resp["lease_id"] = json!(lid);
+                }
+                Ok(resp)
+            }
+            "renew_lease" => {
+                let name = params
+                    .name
+                    .as_deref()
+                    .ok_or_else(|| invalid_params("view renew_lease requires `name`", None))?;
+                let views = crate::view_mgr::active_views(self.store().records());
+                let meta = views
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| invalid_params(format!("unknown view {name:?}"), None))?;
+                if params.lease_ttl_s == Some(0) {
+                    return Err(invalid_params("lease_ttl_s must be at least 1 second", None));
+                }
+                let now = Instant::now();
+                let mut ttl_override = params.lease_ttl_s.map(Duration::from_secs);
+                let mut grace_override = params.disconnect_grace_s.map(Duration::from_secs);
+                let mut effective_lease_id = params.lease_id.clone();
+
+                if self.view_leases.get(name).is_none() {
+                    let ann = self.store().timeline().view_annotation(meta.id);
+                    let persisted_ttl = ann.and_then(|a| {
+                        a.metadata
+                            .get("lease_ttl_s")
+                            .and_then(|s| s.parse::<u64>().ok())
+                    });
+                    let persisted_lease_id = ann.and_then(|a| {
+                        a.metadata
+                            .get("lease_id")
+                            .filter(|s| !s.trim().is_empty())
+                            .cloned()
+                    });
+                    let persisted_grace = ann.and_then(|a| {
+                        a.metadata
+                            .get("disconnect_grace_s")
+                            .and_then(|s| s.parse::<u64>().ok())
+                    });
+                    let has_lease_args = params.bind_connection.is_some()
+                        || params.lease_id.is_some()
+                        || params.lease_ttl_s.is_some();
+                    if persisted_ttl.is_none() && !has_lease_args {
+                        return Err(invalid_params(
+                            format!("view {name:?} has no active lease; pass `lease_ttl_s` to attach one"),
+                            None,
+                        ));
+                    }
+                    if let Some(pttl) = persisted_ttl {
+                        let p_lid = persisted_lease_id
+                            .unwrap_or_else(|| format!("lease-{}", meta.view_uid));
+                        let p_ttl = Duration::from_secs(pttl);
+                        let p_grace = Duration::from_secs(persisted_grace.unwrap_or(0));
+                        let expires_at = now
+                            .checked_add(p_ttl)
+                            .unwrap_or_else(|| now + Duration::from_secs(10 * 365 * 86_400));
+                        self.view_leases.register(crate::view_mgr::LeaseEntry {
+                            lease_id: p_lid,
+                            view_name: meta.name.clone(),
+                            worker_id: None,
+                            ttl: p_ttl,
+                            expires_at,
+                            conn_id: None,
+                            disconnect_grace: p_grace,
+                            disconnected_at: None,
+                        });
+                    } else {
+                        if ttl_override.is_none() {
+                            ttl_override = Some(Duration::from_secs(300));
+                        }
+                        if grace_override.is_none() {
+                            grace_override =
+                                Some(Duration::from_secs(persisted_grace.unwrap_or(10)));
+                        }
+                        if effective_lease_id.is_none() {
+                            effective_lease_id = Some(
+                                persisted_lease_id.unwrap_or_else(|| meta.view_uid.clone()),
+                            );
+                        }
+                    }
+                }
+                let renew_conn = if params.bind_connection == Some(true) {
+                    conn_id
+                } else {
+                    None
+                };
+                let entry = self.view_leases.renew(
+                    name,
+                    effective_lease_id.as_deref(),
+                    ttl_override,
+                    params.bind_connection,
+                    renew_conn,
+                    grace_override,
+                    now,
+                )?;
+                let insp = self
+                    .view_leases
+                    .inspect(name, now)
+                    .expect("renewed lease exists");
+                Ok(json!({
+                    "root": root_json(self.root()),
+                    "action": "renew_lease",
+                    "name": meta.name,
+                    "lease_id": entry.lease_id,
+                    "lease": insp.to_json(),
                 }))
             }
             "attach_worker" => {
@@ -1969,13 +2038,16 @@ impl Runtime {
                 let view_id_opt = crate::view_mgr::active_views(self.store().records())
                     .get(name)
                     .map(|m| m.id);
-                let dirty = self.dirty_buffers.clone();
+                let now_mono = Instant::now();
+                let (store, dirty, view_leases) = self.view_mut_ctx();
                 let res = crate::view_mgr::finish_view(
-                    self.store_mut(),
+                    store,
                     name,
                     params.session.as_deref(),
                     &caller_actor,
-                    &dirty,
+                    dirty,
+                    view_leases,
+                    now_mono,
                     dry_run,
                     params.force.unwrap_or(false),
                     params.allow_foreign_owner.unwrap_or(false),
@@ -1984,6 +2056,7 @@ impl Runtime {
                     if let Some(vid) = view_id_opt {
                         self.trigram_index.drop_view(vid);
                     }
+                    self.view_leases.remove(name);
                 }
                 Ok(res)
             }
@@ -2002,13 +2075,16 @@ impl Runtime {
                 let view_id_opt = crate::view_mgr::active_views(self.store().records())
                     .get(name)
                     .map(|m| m.id);
-                let dirty = self.dirty_buffers.clone();
+                let now_mono = Instant::now();
+                let (store, dirty, view_leases) = self.view_mut_ctx();
                 let res = crate::view_mgr::abandon_view(
-                    self.store_mut(),
+                    store,
                     name,
                     params.session.as_deref(),
                     &caller_actor,
-                    &dirty,
+                    dirty,
+                    view_leases,
+                    now_mono,
                     dry_run,
                     params.force.unwrap_or(false),
                     params.allow_foreign_owner.unwrap_or(false),
@@ -2018,12 +2094,15 @@ impl Runtime {
                     if let Some(vid) = view_id_opt {
                         self.trigram_index.drop_view(vid);
                     }
+                    self.view_leases.remove(name);
                 }
                 Ok(res)
             }
             "orphans" => Ok(crate::view_mgr::list_orphan_views(
                 self.store(),
                 &self.dirty_buffers,
+                &self.view_leases,
+                Instant::now(),
                 params.stale_after_s,
             )),
             "cleanup" => {
@@ -2035,10 +2114,13 @@ impl Runtime {
                     self.mutation_barrier()?;
                 }
                 let active_before = crate::view_mgr::active_views(self.store().records());
-                let dirty = self.dirty_buffers.clone();
+                let now_mono = Instant::now();
+                let (store, dirty, view_leases) = self.view_mut_ctx();
                 let res = crate::view_mgr::cleanup_orphan_views(
-                    self.store_mut(),
-                    &dirty,
+                    store,
+                    dirty,
+                    view_leases,
+                    now_mono,
                     &caller_actor,
                     dry_run,
                     params.stale_after_s,
@@ -2050,6 +2132,7 @@ impl Runtime {
                     for (vname, vmeta) in active_before {
                         if !active_after.contains_key(&vname) {
                             self.trigram_index.drop_view(vmeta.id);
+                            self.view_leases.remove(&vname);
                         }
                     }
                 }
@@ -2289,22 +2372,26 @@ impl Runtime {
                     .as_deref()
                     .ok_or_else(|| invalid_params("view drop requires `name`", None))?;
                 self.mutation_barrier()?;
-                let dirty = self.dirty_buffers.clone();
+                let now_mono = Instant::now();
+                let (store, dirty, view_leases) = self.view_mut_ctx();
                 let (vid, res) = crate::view_mgr::drop_view_checked(
-                    self.store_mut(),
+                    store,
                     name,
                     params.session.as_deref(),
                     &caller_actor,
-                    &dirty,
+                    dirty,
+                    view_leases,
+                    now_mono,
                     params.force.unwrap_or(false),
                     params.allow_foreign_owner.unwrap_or(false),
                 )?;
                 self.trigram_index.drop_view(vid);
+                self.view_leases.remove(name);
                 Ok(res)
             }
             other => Err(invalid_params(
                 format!(
-                    "unknown view action {other:?}; expected list, spawn, diff, exec, apply, drop, session_summary, attach_worker, detach_worker, finish, abandon, orphans, or cleanup"
+                    "unknown view action {other:?}; expected list, spawn, diff, exec, apply, drop, session_summary, attach_worker, detach_worker, finish, abandon, orphans, cleanup, or renew_lease"
                 ),
                 None,
             )),
@@ -2594,36 +2681,82 @@ impl Runtime {
     /// reconcile through the FUSE service (retained backing dirfd) — never a
     /// stub, never just a channel drain.
     fn method_reconcile(&mut self) -> Result<Value, sheaf_protocol::RpcError> {
-        #[cfg(target_os = "linux")]
-        if self.fuse_state().is_some() {
-            let events = self.reconcile_fuse_backing()?;
-            self.drain_fuse_sink();
-            return Ok(json!({
-                "root": root_json(self.root()),
-                "backend": "fuse",
-                "events": events,
-                "pending_events": self.pending.len(),
-            }));
-        }
-        #[cfg(windows)]
-        if self.winfsp_state().is_some() {
-            let events = self.reconcile_winfsp_full()?;
-            return Ok(json!({
-                "root": root_json(self.root()),
-                "backend": "winfsp",
-                "events": events,
-                "pending_events": self.pending.len(),
-            }));
-        }
+        let lsn_before = self.store().timeline().last_lsn();
+        let records_before = self.store().records().len();
         let before_events = self.stats().events_processed;
         let before_commits = self.stats().commits;
-        self.reconcile_watcher_full()?;
+
+        let (backend, events, pending_events) = {
+            #[cfg(target_os = "linux")]
+            {
+                if self.fuse_state().is_some() {
+                    let events = self.reconcile_fuse_backing()?;
+                    self.drain_fuse_sink();
+                    self.flush_opgroups(true);
+                    (
+                        "fuse",
+                        events.max(self.stats().events_processed - before_events),
+                        self.pending.len(),
+                    )
+                } else {
+                    self.reconcile_watcher_full()?;
+                    (
+                        "watcher",
+                        self.stats().events_processed - before_events,
+                        self.pending.len() + self.watcher_pending_count(),
+                    )
+                }
+            }
+            #[cfg(windows)]
+            {
+                if self.winfsp_state().is_some() {
+                    let events = self.reconcile_winfsp_full()?;
+                    self.flush_opgroups(true);
+                    ("winfsp", events, self.pending.len())
+                } else {
+                    self.reconcile_watcher_full()?;
+                    (
+                        "watcher",
+                        self.stats().events_processed - before_events,
+                        self.pending.len() + self.watcher_pending_count(),
+                    )
+                }
+            }
+            #[cfg(not(any(target_os = "linux", windows)))]
+            {
+                self.reconcile_watcher_full()?;
+                (
+                    "watcher",
+                    self.stats().events_processed - before_events,
+                    self.pending.len() + self.watcher_pending_count(),
+                )
+            }
+        };
+
+        let last_lsn = self.store().timeline().last_lsn();
+        let commits = self.stats().commits - before_commits;
+        let mut committed_sheets = Vec::new();
+        let mut committed_op_groups = Vec::new();
+        for entry in &self.store().records()[records_before..] {
+            match &entry.record {
+                sheaf_store::record::Record::Sheet(s) => committed_sheets.push(s.id),
+                sheaf_store::record::Record::OpGroup { group, .. } => {
+                    committed_op_groups.push(*group);
+                }
+                _ => {}
+            }
+        }
+
         Ok(json!({
             "root": root_json(self.root()),
-            "backend": "watcher",
-            "events": self.stats().events_processed - before_events,
-            "commits": self.stats().commits - before_commits,
-            "pending_events": self.pending.len() + self.watcher_pending_count(),
+            "backend": backend,
+            "lsn_before": lsn_before,
+            "last_lsn": last_lsn,
+            "events": events,
+            "commits": commits,
+            "pending_events": pending_events,
+            "committed_sheets": committed_sheets,
+            "committed_op_groups": committed_op_groups,
         }))
     }
 
@@ -3018,6 +3151,175 @@ fn holders_json(holders: &[(u32, String)]) -> Value {
         .collect::<Vec<_>>())
 }
 
+fn attach_annotation(entry: &mut Value, ann: Option<&AnnotationInfo>) {
+    let Some(ann) = ann else {
+        return;
+    };
+    if let Some(ref ext_ref) = ann.external_ref {
+        entry["external_ref"] = json!(ext_ref);
+    }
+    if !ann.metadata.is_empty() {
+        entry["metadata"] = json!(ann.metadata);
+    }
+}
+
+fn enrich_view_json(
+    timeline: &sheaf_core::timeline::Timeline,
+    leases: &crate::view_mgr::ViewLeaseRegistry,
+    meta: &crate::view_mgr::ViewMeta,
+    view_json: &mut Value,
+    now: Instant,
+) {
+    if let Some(ext_ref) = crate::view_mgr::view_external_ref(timeline, meta.id) {
+        view_json["external_ref"] = json!(ext_ref);
+    }
+    if let Some(lease) = leases.inspect(&meta.name, now) {
+        view_json["lease"] = lease.to_json();
+    }
+}
+
+fn parse_tplan_token(raw: &str) -> Option<(&str, &str)> {
+    let rest = raw.strip_prefix("tplan-")?;
+    let (state16, plan16) = rest.split_once('-')?;
+    if state16.len() != 16
+        || plan16.len() != 16
+        || !state16.bytes().all(|b| b.is_ascii_hexdigit())
+        || !plan16.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    Some((state16, plan16))
+}
+
+fn compute_toggle_plan_token(
+    root: &Path,
+    timeline: &sheaf_core::timeline::Timeline,
+    kind_tag: &str,
+    planned: &sheaf_core::timeline::Planned,
+    dirty_hazards: &[crate::editor::DirtyHazard],
+) -> String {
+    let state16 = crate::view_mgr::compute_source_state_digest16(timeline, 0);
+    let mut h = blake3::Hasher::new();
+    h.update(b"tplan16:");
+    h.update(kind_tag.as_bytes());
+    h.update(&[0]);
+
+    h.update(b"files:");
+    h.update(&(planned.plan.files.len() as u64).to_le_bytes());
+    for fp in &planned.plan.files {
+        h.update(&fp.file.to_le_bytes());
+        h.update(&(fp.off.len() as u64).to_le_bytes());
+        for &sid in &fp.off {
+            h.update(&sid.to_le_bytes());
+        }
+        h.update(&(fp.on.len() as u64).to_le_bytes());
+        for &sid in &fp.on {
+            h.update(&sid.to_le_bytes());
+        }
+    }
+
+    h.update(b"dir:");
+    h.update(&(planned.plan.dir.off.len() as u64).to_le_bytes());
+    for &did in &planned.plan.dir.off {
+        h.update(&did.to_le_bytes());
+    }
+    h.update(&(planned.plan.dir.on.len() as u64).to_le_bytes());
+    for &did in &planned.plan.dir.on {
+        h.update(&did.to_le_bytes());
+    }
+
+    let hash_img = |h: &mut blake3::Hasher, img: &Option<sheaf_core::txn::FileImage>| {
+        if let Some(img) = img {
+            let kind_byte = match img.kind {
+                ContentKind::Text => 1u8,
+                ContentKind::TextLww => 2u8,
+                ContentKind::Binary => 3u8,
+                ContentKind::Symlink => 4u8,
+            };
+            h.update(&[1, kind_byte]);
+            h.update(&img.blob);
+            h.update(&img.mode.to_le_bytes());
+        } else {
+            h.update(&[0]);
+        }
+    };
+
+    h.update(b"writes:");
+    h.update(&(planned.plan.writes.len() as u64).to_le_bytes());
+    for w in &planned.plan.writes {
+        h.update(w.path.as_str().as_bytes());
+        h.update(&[0]);
+        hash_img(&mut h, &w.expect);
+        hash_img(&mut h, &w.write);
+        crate::view_mgr::hash_live_disk_entry(root, Some(&w.path), &mut h);
+    }
+
+    h.update(b"dirs:");
+    h.update(&(planned.plan.dirs.len() as u64).to_le_bytes());
+    for d in &planned.plan.dirs {
+        h.update(d.path.as_str().as_bytes());
+        h.update(&[0, if d.create { 1 } else { 0 }]);
+        h.update(&d.mode.to_le_bytes());
+    }
+
+    h.update(b"dirty:");
+    h.update(&(dirty_hazards.len() as u64).to_le_bytes());
+    for hz in dirty_hazards {
+        h.update(hz.kind.as_bytes());
+        h.update(&[0]);
+        h.update(hz.path.as_bytes());
+        h.update(&[0]);
+        h.update(hz.session.as_bytes());
+        h.update(&[0]);
+    }
+
+    let plan16 = sheaf_core::blob::hash_hex(h.finalize().as_bytes())[..16].to_owned();
+    format!("tplan-{state16}-{plan16}")
+}
+
+fn plan_drift_error(
+    message: impl Into<String>,
+    drift_side: &str,
+    expected_plan_token: Option<String>,
+    provided_plan_token: &str,
+) -> sheaf_protocol::RpcError {
+    let data = PlanDriftData {
+        stale_plan: true,
+        drift_side: Some(drift_side.to_owned()),
+        expected_plan_token,
+        provided_plan_token: Some(provided_plan_token.to_owned()),
+    };
+    sheaf_protocol::RpcError {
+        code: codes::DRIFT.to_owned(),
+        message: message.into(),
+        data: serde_json::to_value(&data).ok(),
+    }
+}
+
+fn check_tplan_timeline_fresh(
+    timeline: &sheaf_core::timeline::Timeline,
+    provided: &str,
+) -> Result<(), sheaf_protocol::RpcError> {
+    let current_state16 = crate::view_mgr::compute_source_state_digest16(timeline, 0);
+    let Some((tok_state16, _)) = parse_tplan_token(provided) else {
+        return Err(plan_drift_error(
+            "invalid or stale `plan_token`; re-run `dry_run: true` preview",
+            "token_format",
+            Some(format!("tplan-{current_state16}-...")),
+            provided,
+        ));
+    };
+    if tok_state16 != current_state16 {
+        return Err(plan_drift_error(
+            "timeline state drifted since `dry_run: true` preview (`plan_token` is stale); nothing was written",
+            "timeline",
+            Some(format!("tplan-{current_state16}-...")),
+            provided,
+        ));
+    }
+    Ok(())
+}
+
 /// Builds the undo/redo target: exactly one of sheets, chapter, op_group.
 fn build_target(params: &ToggleParams) -> Result<Target, sheaf_protocol::RpcError> {
     let mut selectors = 0;
@@ -3051,3 +3353,375 @@ fn build_target(params: &ToggleParams) -> Result<Target, sheaf_protocol::RpcErro
         )),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::BackendChoice;
+    use sheaf_core::metadata::AnnotationRecord;
+    use sheaf_store::record::Record;
+    use std::collections::BTreeMap;
+    use tempfile::TempDir;
+
+    fn init_test_repo() -> TempDir {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("a.txt"), "v1\n").unwrap();
+        std::fs::write(root.join("b.txt"), "b1\n").unwrap();
+        let store = sheaf_store::store::Store::init(
+            Arc::new(sheaf_store::fs::RealFs),
+            root.to_path_buf(),
+        )
+        .unwrap();
+        drop(store);
+        dir
+    }
+
+    fn call_rt(rt: &mut Runtime, conn_id: Option<u64>, method: &str, params: Value) -> Response {
+        rt.dispatch_with_conn(&Request::new(1, method, params), conn_id)
+    }
+
+    #[test]
+    fn tplan_token_parser_validates_strict_format() {
+        assert_eq!(
+            parse_tplan_token("tplan-0123456789abcdef-fedcba9876543210"),
+            Some(("0123456789abcdef", "fedcba9876543210"))
+        );
+        assert_eq!(parse_tplan_token("vplan-0123456789abcdef-fedcba9876543210"), None);
+        assert_eq!(parse_tplan_token("tplan-0123-fedcba9876543210"), None);
+        assert_eq!(parse_tplan_token("tplan-zzzzzzzzzzzzzzzz-fedcba9876543210"), None);
+        assert_eq!(
+            parse_tplan_token("tplan-0123456789abcdef-fedcba9876543210-extra"),
+            None
+        );
+    }
+
+    #[test]
+    fn chapter_log_reconcile_and_toggle_plan_tokens_work_end_to_end() {
+        let dir = init_test_repo();
+        let mut rt = Runtime::startup(dir.path().to_path_buf(), BackendChoice::Watcher).unwrap();
+
+        // Modify a.txt and reconcile explicitly -> verify uniform reconcile DTO fields.
+        std::fs::write(dir.path().join("a.txt"), "v2\n").unwrap();
+        let rec_resp = call_rt(&mut rt, None, "reconcile", json!({}));
+        assert!(rec_resp.error.is_none(), "{rec_resp:?}");
+        let rec: ReconcileResult = rec_resp.into_typed().unwrap().unwrap();
+        assert_eq!(rec.backend, "watcher");
+        assert!(rec.last_lsn > rec.lsn_before);
+        assert!(!rec.committed_sheets.is_empty());
+        let first_edit_sheet = rec.committed_sheets[0];
+
+        // Stamp a historical chapter at lsn_before with external_ref and metadata.
+        let ch_bad_ext = call_rt(
+            &mut rt,
+            None,
+            "chapter",
+            json!({ "label": "bad", "external_ref": "   " }),
+        );
+        assert_eq!(ch_bad_ext.error.unwrap().code, codes::INVALID_PARAMS);
+
+        let ch_bad_lsn = call_rt(
+            &mut rt,
+            None,
+            "chapter",
+            json!({ "label": "future", "at_lsn": 99_999 }),
+        );
+        assert_eq!(ch_bad_lsn.error.unwrap().code, codes::INVALID_PARAMS);
+
+        let ch_ok = call_rt(
+            &mut rt,
+            None,
+            "chapter",
+            json!({
+                "label": "hist-cp",
+                "at_lsn": rec.lsn_before,
+                "external_ref": "gh:org/repo#10",
+                "metadata": { "agent": "tester" }
+            }),
+        );
+        let ch_res: ChapterResult = ch_ok.into_typed().unwrap().unwrap();
+        assert_eq!(ch_res.chapter.lsn, rec.lsn_before);
+        assert_eq!(ch_res.chapter.external_ref.as_deref(), Some("gh:org/repo#10"));
+        assert_eq!(
+            ch_res.chapter.metadata.get("agent").map(String::as_str),
+            Some("tester")
+        );
+
+        // Attach annotations to sheet + op_group and verify `log` enrichment & prefix filter.
+        let sheet_id_2 = {
+            std::fs::write(dir.path().join("b.txt"), "b2\n").unwrap();
+            let r2: ReconcileResult = call_rt(&mut rt, None, "reconcile", json!({}))
+                .into_typed()
+                .unwrap()
+                .unwrap();
+            r2.committed_sheets[0]
+        };
+        let mut og_meta = BTreeMap::new();
+        og_meta.insert("turn".to_owned(), "2".to_owned());
+        let gid = rt.store_mut().confirm_op_group(vec![sheet_id_2]).unwrap();
+        rt.store_mut()
+            .publish_metadata_batch(&[
+                Record::Annotation(AnnotationRecord {
+                    target: AnnotationTarget::Sheets([first_edit_sheet].into_iter().collect()),
+                    external_ref: Some("gh:org/repo#10/edit".to_owned()),
+                    metadata: BTreeMap::from([("k".to_owned(), "v".to_owned())]),
+                }),
+                Record::Annotation(AnnotationRecord {
+                    target: AnnotationTarget::OpGroup(gid),
+                    external_ref: Some("gh:org/repo#10/group".to_owned()),
+                    metadata: og_meta,
+                }),
+            ])
+            .unwrap();
+
+        let log_res: LogResult = call_rt(
+            &mut rt,
+            None,
+            "log",
+            json!({ "external_ref": "gh:org/repo#10" }),
+        )
+        .into_typed()
+        .unwrap()
+        .unwrap();
+        assert_eq!(log_res.total, 3);
+        let has_chap = log_res
+            .entries
+            .iter()
+            .any(|e| e["kind"] == "chapter" && e["id"] == ch_res.chapter.id);
+        let has_sheet1 = log_res.entries.iter().any(|e| {
+            e["kind"] == "sheet"
+                && e["lsn"] == first_edit_sheet
+                && e["external_ref"] == "gh:org/repo#10/edit"
+                && e["metadata"]["k"] == "v"
+        });
+        let has_sheet2_via_og = log_res
+            .entries
+            .iter()
+            .any(|e| e["kind"] == "sheet" && e["lsn"] == sheet_id_2);
+        assert!(has_chap && has_sheet1 && has_sheet2_via_og);
+
+        // Undo dry-run -> plan_token -> drift detection -> fresh plan_token succeeds.
+        let dry_undo: ToggleDryRunResult = call_rt(
+            &mut rt,
+            None,
+            "undo",
+            json!({ "sheets": [sheet_id_2], "dry_run": true }),
+        )
+        .into_typed()
+        .unwrap()
+        .unwrap();
+        let tok_stale = dry_undo.plan_token.clone().expect("plan_token emitted");
+        assert!(tok_stale.starts_with("tplan-"));
+
+        // Timeline drift before applying stale token -> codes::DRIFT (timeline).
+        std::fs::write(dir.path().join("a.txt"), "v3\n").unwrap();
+        let _ = call_rt(&mut rt, None, "reconcile", json!({}));
+        let drift_resp = call_rt(
+            &mut rt,
+            None,
+            "undo",
+            json!({ "sheets": [sheet_id_2], "plan_token": tok_stale }),
+        );
+        let drift_err = drift_resp.error.expect("stale token rejected");
+        assert_eq!(drift_err.code, codes::DRIFT);
+        let drift_data: PlanDriftData =
+            serde_json::from_value(drift_err.data.unwrap()).unwrap();
+        assert!(drift_data.stale_plan);
+        assert_eq!(drift_data.drift_side.as_deref(), Some("timeline"));
+
+        // Re-preview and apply with fresh plan_token.
+        let dry_undo2: ToggleDryRunResult = call_rt(
+            &mut rt,
+            None,
+            "undo",
+            json!({ "sheets": [sheet_id_2], "dry_run": true }),
+        )
+        .into_typed()
+        .unwrap()
+        .unwrap();
+        let tok_fresh = dry_undo2.plan_token.expect("fresh token");
+
+        // Dirty buffer changes plan_token -> codes::DRIFT (plan).
+        let _ = call_rt(
+            &mut rt,
+            None,
+            "dirty_buffers",
+            json!({ "session": "ed", "paths": ["b.txt"] }),
+        );
+        let plan_drift_resp = call_rt(
+            &mut rt,
+            None,
+            "undo",
+            json!({ "sheets": [sheet_id_2], "plan_token": tok_fresh }),
+        );
+        let plan_drift_err = plan_drift_resp.error.expect("dirty buffer drift rejected");
+        assert_eq!(plan_drift_err.code, codes::DRIFT);
+        let plan_drift_data: PlanDriftData =
+            serde_json::from_value(plan_drift_err.data.unwrap()).unwrap();
+        assert_eq!(plan_drift_data.drift_side.as_deref(), Some("plan"));
+
+        let _ = call_rt(
+            &mut rt,
+            None,
+            "dirty_buffers",
+            json!({ "session": "ed", "paths": [] }),
+        );
+        let undo_ok = call_rt(
+            &mut rt,
+            None,
+            "undo",
+            json!({ "sheets": [sheet_id_2], "plan_token": tok_fresh }),
+        );
+        assert!(undo_ok.error.is_none(), "{undo_ok:?}");
+        assert_eq!(std::fs::read_to_string(dir.path().join("b.txt")).unwrap(), "b1\n");
+
+        // Rewind dry_run emits target_lsn + plan_token and commits cleanly.
+        let dry_rew: RewindDryRunResult = call_rt(
+            &mut rt,
+            None,
+            "rewind",
+            json!({ "lsn": rec.lsn_before, "dry_run": true }),
+        )
+        .into_typed()
+        .unwrap()
+        .unwrap();
+        assert_eq!(dry_rew.target_lsn, Some(rec.lsn_before));
+        let rew_tok = dry_rew.plan_token.expect("rewind plan_token");
+        let rew_ok = call_rt(
+            &mut rt,
+            None,
+            "rewind",
+            json!({ "lsn": rec.lsn_before, "plan_token": rew_tok }),
+        );
+        assert!(rew_ok.error.is_none(), "{rew_ok:?}");
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "v1\n");
+
+        rt.finish();
+    }
+
+    #[test]
+    fn view_spawn_leases_renew_disconnect_and_list_work() {
+        let dir = init_test_repo();
+        let mut rt = Runtime::startup(dir.path().to_path_buf(), BackendChoice::Watcher).unwrap();
+
+        let bad_ttl = call_rt(
+            &mut rt,
+            Some(7),
+            "view",
+            json!({ "action": "spawn", "name": "v0", "no_git_worktree": true, "lease_ttl_s": 0 }),
+        );
+        assert_eq!(bad_ttl.error.unwrap().code, codes::INVALID_PARAMS);
+
+        let bad_ext = call_rt(
+            &mut rt,
+            Some(7),
+            "view",
+            json!({ "action": "spawn", "name": "v0", "no_git_worktree": true, "external_ref": "  " }),
+        );
+        assert_eq!(bad_ext.error.unwrap().code, codes::INVALID_PARAMS);
+
+        let spawned: ViewActionResult = call_rt(
+            &mut rt,
+            Some(7),
+            "view",
+            json!({
+                "action": "spawn",
+                "name": "v1",
+                "no_git_worktree": true,
+                "policy": "temporary",
+                "external_ref": "task-77",
+                "lease_id": "lease-77",
+                "lease_ttl_s": 120,
+                "bind_connection": true,
+                "disconnect_grace_s": 5
+            }),
+        )
+        .into_typed()
+        .unwrap()
+        .unwrap();
+        assert_eq!(spawned.lease_id.as_deref(), Some("lease-77"));
+        let view = spawned.view.unwrap();
+        assert_eq!(view["external_ref"], json!("task-77"));
+        assert_eq!(view["lease"]["lease_id"], json!("lease-77"));
+        assert_eq!(view["lease"]["bound_connection"], json!(true));
+        assert_eq!(view["lease"]["disconnected"], json!(false));
+
+        // Mismatched lease_id is rejected.
+        let wrong_id = call_rt(
+            &mut rt,
+            Some(7),
+            "view",
+            json!({ "action": "renew_lease", "name": "v1", "lease_id": "wrong" }),
+        );
+        assert_eq!(wrong_id.error.unwrap().code, codes::INVALID_PARAMS);
+
+        // Connection 7 closes -> lease enters disconnected grace without rebinding on other conn unless asked.
+        rt.view_leases.on_connection_closed(7, Instant::now());
+        let list_res: ViewActionResult = call_rt(&mut rt, None, "view", json!({ "action": "list" }))
+            .into_typed()
+            .unwrap()
+            .unwrap();
+        let listed = &list_res.views.unwrap()[0];
+        assert_eq!(listed["external_ref"], json!("task-77"));
+        assert_eq!(listed["lease"]["disconnected"], json!(true));
+
+        // Renew from conn 8 without bind_connection keeps it unbound; with bind_connection: true binds to 8.
+        let renewed_unbound: ViewActionResult = call_rt(
+            &mut rt,
+            Some(8),
+            "view",
+            json!({ "action": "renew_lease", "name": "v1", "lease_ttl_s": 60 }),
+        )
+        .into_typed()
+        .unwrap()
+        .unwrap();
+        assert_eq!(renewed_unbound.extra["lease"]["bound_connection"], json!(false));
+
+        let renewed_bound: ViewActionResult = call_rt(
+            &mut rt,
+            Some(8),
+            "view",
+            json!({ "action": "renew_lease", "name": "v1", "bind_connection": true }),
+        )
+        .into_typed()
+        .unwrap()
+        .unwrap();
+        assert_eq!(renewed_bound.extra["lease"]["bound_connection"], json!(true));
+
+        // View without lease fails renew_lease unless lease args are passed.
+        let _ = call_rt(
+            &mut rt,
+            None,
+            "view",
+            json!({ "action": "spawn", "name": "v2", "no_git_worktree": true }),
+        );
+        let no_lease = call_rt(
+            &mut rt,
+            None,
+            "view",
+            json!({ "action": "renew_lease", "name": "v2" }),
+        );
+        assert_eq!(no_lease.error.unwrap().code, codes::INVALID_PARAMS);
+
+        // Drop removes lease entry.
+        let drop_v1 = call_rt(
+            &mut rt,
+            None,
+            "view",
+            json!({ "action": "drop", "name": "v1" }),
+        );
+        assert!(drop_v1.error.is_none(), "{drop_v1:?}");
+        assert!(rt.view_leases.get("v1").is_none());
+
+        let drop_v2 = call_rt(
+            &mut rt,
+            None,
+            "view",
+            json!({ "action": "drop", "name": "v2" }),
+        );
+        assert!(drop_v2.error.is_none(), "{drop_v2:?}");
+
+        rt.finish();
+    }
+}
+

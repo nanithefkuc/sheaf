@@ -51,6 +51,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs, io,
+    os::fd::{AsRawFd, RawFd},
     os::linux::fs::MetadataExt,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
@@ -309,6 +310,12 @@ impl WatcherBackend {
     /// Whether the initial import has been emitted.
     pub fn is_imported(&self) -> bool {
         self.imported
+    }
+
+    /// Borrowed raw file descriptor of the underlying inotify instance (owned
+    /// and closed by [`WatcherBackend`]; useful for readiness polling).
+    pub fn inotify_raw_fd(&self) -> RawFd {
+        self.inotify.as_raw_fd()
     }
 
     /// Deterministic mutation barrier (§4.1): drain the event queue,

@@ -94,6 +94,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             limit,
             follow,
             git_branch,
+            external_ref,
         } => {
             let mut params = serde_json::Map::new();
             if let Some(path) = path {
@@ -107,6 +108,9 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             }
             if let Some(branch) = git_branch {
                 params.insert("git_branch".to_owned(), json!(branch));
+            }
+            if let Some(ext) = external_ref {
+                params.insert("external_ref".to_owned(), json!(ext));
             }
             let root = root::resolve_store_root(cli.root.as_deref())?;
             let result = protocol::call_read_only(&root, "log", Value::Object(params))?;
@@ -134,7 +138,13 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 protocol::call_read_only(&root, "diff", Value::Object(params))?;
             report::print_result("diff", &result, cli.json)
         }
-        Command::Chapter { label, scope, pin } => {
+        Command::Chapter {
+            label,
+            scope,
+            pin,
+            at_lsn,
+            external_ref,
+        } => {
             let mut params = serde_json::Map::new();
             params.insert("label".to_owned(), json!(label));
             if let Some(scope) = scope {
@@ -142,6 +152,12 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             }
             if *pin {
                 params.insert("pinned".to_owned(), json!(true));
+            }
+            if let Some(lsn) = at_lsn {
+                params.insert("at_lsn".to_owned(), json!(lsn));
+            }
+            if let Some(ext) = external_ref {
+                params.insert("external_ref".to_owned(), json!(ext));
             }
             let result = client(cli.root.as_deref())?.call("chapter", Value::Object(params))?;
             report::print_result("chapter", &result, cli.json)
@@ -155,6 +171,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             all_actors,
             force,
             dry_run,
+            plan_token,
         } => {
             let effective_sheets = merge_sheet_arg(*sheet, sheets)?;
             validate_target(chapter, &effective_sheets, op_group)?;
@@ -166,6 +183,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 *all_actors,
                 *force,
                 *dry_run,
+                plan_token,
             );
             let result = client(cli.root.as_deref())?.call("undo", params)?;
             report::print_result("undo", &result, cli.json)
@@ -179,6 +197,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             all_actors,
             force,
             dry_run,
+            plan_token,
         } => {
             let effective_sheets = merge_sheet_arg(*sheet, sheets)?;
             validate_target(chapter, &effective_sheets, op_group)?;
@@ -190,6 +209,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 *all_actors,
                 *force,
                 *dry_run,
+                plan_token,
             );
             let result = client(cli.root.as_deref())?.call("redo", params)?;
             report::print_result("redo", &result, cli.json)
@@ -200,6 +220,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             path,
             replace_untracked,
             dry_run,
+            plan_token,
         } => {
             let mut params = serde_json::Map::new();
             match (target, lsn) {
@@ -224,6 +245,9 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             }
             if *dry_run {
                 params.insert("dry_run".to_owned(), json!(true));
+            }
+            if let Some(tok) = plan_token {
+                params.insert("plan_token".to_owned(), json!(tok));
             }
             attach_caller_env(&mut params);
             let result = client(cli.root.as_deref())?.call("rewind", Value::Object(params))?;
@@ -417,6 +441,10 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 policy,
                 purpose,
                 owner_pid,
+                external_ref,
+                lease_id,
+                lease_ttl_s,
+                disconnect_grace_s,
             } => {
                 let mut params = serde_json::Map::new();
                 params.insert("action".to_owned(), json!("spawn"));
@@ -436,6 +464,40 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                         .and_then(|s| s.parse::<u32>().ok())
                 }) {
                     params.insert("owner_pid".to_owned(), json!(pid));
+                }
+                if let Some(ext) = external_ref {
+                    params.insert("external_ref".to_owned(), json!(ext));
+                }
+                if let Some(lid) = lease_id {
+                    params.insert("lease_id".to_owned(), json!(lid));
+                }
+                if let Some(ttl) = lease_ttl_s {
+                    params.insert("lease_ttl_s".to_owned(), json!(ttl));
+                }
+                if let Some(grace) = disconnect_grace_s {
+                    params.insert("disconnect_grace_s".to_owned(), json!(grace));
+                }
+                attach_caller_env(&mut params);
+                let result = client(cli.root.as_deref())?.call("view", Value::Object(params))?;
+                report::print_result("view", &result, cli.json)
+            }
+            ViewCommand::RenewLease {
+                name,
+                lease_id,
+                lease_ttl_s,
+                disconnect_grace_s,
+            } => {
+                let mut params = serde_json::Map::new();
+                params.insert("action".to_owned(), json!("renew_lease"));
+                params.insert("name".to_owned(), json!(name));
+                if let Some(lid) = lease_id {
+                    params.insert("lease_id".to_owned(), json!(lid));
+                }
+                if let Some(ttl) = lease_ttl_s {
+                    params.insert("lease_ttl_s".to_owned(), json!(ttl));
+                }
+                if let Some(grace) = disconnect_grace_s {
+                    params.insert("disconnect_grace_s".to_owned(), json!(grace));
                 }
                 attach_caller_env(&mut params);
                 let result = client(cli.root.as_deref())?.call("view", Value::Object(params))?;
@@ -901,6 +963,7 @@ fn attach_caller_env(params: &mut serde_json::Map<String, Value>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn undo_redo_params(
     chapter: &Option<String>,
     sheets: &Option<Vec<u64>>,
@@ -909,6 +972,7 @@ fn undo_redo_params(
     all_actors: bool,
     force: bool,
     dry_run: bool,
+    plan_token: &Option<String>,
 ) -> Value {
     let mut params = serde_json::Map::new();
     if let Some(chapter) = chapter {
@@ -931,6 +995,9 @@ fn undo_redo_params(
     }
     if dry_run {
         params.insert("dry_run".to_owned(), json!(true));
+    }
+    if let Some(tok) = plan_token {
+        params.insert("plan_token".to_owned(), json!(tok));
     }
     attach_caller_env(&mut params);
     Value::Object(params)

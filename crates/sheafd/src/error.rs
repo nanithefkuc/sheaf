@@ -274,7 +274,8 @@ fn timeline_error_to_rpc(err: TimelineError) -> RpcError {
         };
     }
     let caller_error = match &err {
-        TimelineError::UnknownSheet(_)
+        TimelineError::UnknownView(_)
+        | TimelineError::UnknownSheet(_)
         | TimelineError::SheetWrongFile { .. }
         | TimelineError::UnknownDirOp(_)
         | TimelineError::UnknownChapter(_)
@@ -358,10 +359,18 @@ pub fn worktree_error_to_rpc(err: sheaf_store::worktree::WorktreeError) -> RpcEr
 
 /// Maps a store failure.
 pub fn store_error_to_rpc(err: sheaf_store::store::StoreError) -> RpcError {
-    RpcError {
+    match err {
+        sheaf_store::store::StoreError::InvalidChapterLsn { .. } => RpcError {
+            code: codes::INVALID_PARAMS.to_owned(),
+            message: format!("store failure: {err}"),
+            data: None,
+        },
+        sheaf_store::store::StoreError::Timeline(tl_err) => timeline_error_to_rpc(tl_err),
+        other => RpcError {
             code: codes::INTERNAL.to_owned(),
-        message: format!("store failure: {err}"),
-        data: None,
+            message: format!("store failure: {other}"),
+            data: None,
+        },
     }
 }
 
@@ -413,4 +422,32 @@ pub fn bytes_hash(bytes: &[u8]) -> String {
 /// Renders a root path for JSON reports.
 pub fn root_json(root: &Path) -> Value {
     json!(root.display().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sheaf_store::store::StoreError;
+
+    #[test]
+    fn store_error_maps_chapter_lsn_timeline_and_internal() {
+        let inv = store_error_to_rpc(StoreError::InvalidChapterLsn {
+            at_lsn: 42,
+            reason: "exceeds last_lsn".to_owned(),
+        });
+        assert_eq!(inv.code, codes::INVALID_PARAMS);
+
+        let exp = store_error_to_rpc(StoreError::Timeline(TimelineError::ExpiredReference {
+            file: 1,
+            lsn: 5,
+            generation: 2,
+        }));
+        assert_eq!(exp.code, codes::EXPIRED_REFERENCE);
+
+        let unk_view = store_error_to_rpc(StoreError::Timeline(TimelineError::UnknownView(9)));
+        assert_eq!(unk_view.code, codes::INVALID_PARAMS);
+
+        let internal_err = store_error_to_rpc(StoreError::RepairRequired);
+        assert_eq!(internal_err.code, codes::INTERNAL);
+    }
 }

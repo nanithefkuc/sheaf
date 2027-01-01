@@ -357,9 +357,11 @@ pub struct Runtime {
     pub(crate) git: crate::git_interop::GitObserver,
     /// §4.7 editor-reported unsaved dirty buffers (hazard check on mutations).
     pub(crate) dirty_buffers: crate::editor::DirtyBufferRegistry,
+    /// In-memory hybrid TTL and connection-bound leases for active overlay Views.
+    pub(crate) view_leases: crate::view_mgr::ViewLeaseRegistry,
     last_git_poll: Instant,
     last_mem_trim: Instant,
-    server: ControlServer,
+    server: Option<ControlServer>,
     lock: Option<WriterLock>,
     shutdown: Arc<AtomicBool>,
     #[cfg(target_os = "linux")]
@@ -587,6 +589,9 @@ impl Runtime {
         // worktree in ONE batch; failure is Err (never a per-file fallback
         // startup — one-batch import is atomic).
         import_fresh_skeleton(&root, &mut store, &classifier)?;
+        let mut view_leases = crate::view_mgr::ViewLeaseRegistry::default();
+        let active_views = crate::view_mgr::active_views(store.records());
+        view_leases.seed_from_annotations(store.timeline(), &active_views, Instant::now());
         let idx_path = root.join(".sheaf").join("derived").join("index").join("trigrams.idx");
         let trigram_index = crate::grep::TrigramIndex::load(&idx_path, store.generation().id)
             .unwrap_or_else(|| crate::grep::TrigramIndex::new(store.generation().id));
@@ -605,9 +610,10 @@ impl Runtime {
             trigram_index,
             git,
             dirty_buffers: crate::editor::DirtyBufferRegistry::default(),
+            view_leases,
             last_git_poll: Instant::now(),
             last_mem_trim: Instant::now(),
-            server,
+            server: Some(server),
             lock: Some(lock),
             shutdown: Arc::new(AtomicBool::new(false)),
             #[cfg(target_os = "linux")]
@@ -680,17 +686,47 @@ impl Runtime {
                 self.git
                     .poll(self.store.as_mut().expect("store available"), 75);
             }
-            // 1. Serve every ready control connection on this thread.
+            // 1. Service every ready control connection on this thread.
             #[cfg(unix)]
-            while let Some(stream) = self.server.try_accept()? {
-                crate::server::serve_connection(stream, &mut |request| self.dispatch(request));
+            {
+                let mut server = self.server.take().expect("control server available");
+                if let Err(err) = server.accept_pending() {
+                    self.server = Some(server);
+                    return Err(err.into());
+                }
+                let closed_ids = server.service_clients(&mut |req, cid| {
+                    self.dispatch_with_conn(req, Some(cid))
+                });
+                self.server = Some(server);
+                if !closed_ids.is_empty() {
+                    let now = Instant::now();
+                    for cid in closed_ids {
+                        self.view_leases.on_connection_closed(cid, now);
+                    }
+                }
             }
             #[cfg(windows)]
-            while let Some(pending) = self.server.try_recv() {
-                let response = self.dispatch(&pending.request);
-                pending.reply(response);
+            {
+                let server = self.server.take().expect("control server available");
+                let closed_ids = server.drain_closed_conns();
+                if !closed_ids.is_empty() {
+                    let now = Instant::now();
+                    for cid in closed_ids {
+                        self.view_leases.on_connection_closed(cid, now);
+                    }
+                }
+                while let Some(pending) = server.try_recv() {
+                    let response = self.dispatch_with_conn(&pending.request, Some(pending.conn_id));
+                    pending.reply(response);
+                }
+                self.server = Some(server);
+            }
+            if self.shutdown.load(Ordering::SeqCst) || signal_shutdown() {
+                break;
             }
             // 2. Process backend events.
+            #[cfg(unix)]
+            let mut capture_errored = false;
             #[cfg(target_os = "linux")]
             {
                 let watcher = matches!(self.backend, Backend::Watcher(_));
@@ -706,9 +742,10 @@ impl Runtime {
                         Some(&mut self.reuse),
                         self.reuse_window_ms,
                     );
-                    match backend.poll(IDLE_POLL, &mut bridge) {
+                    match backend.poll(Duration::ZERO, &mut bridge) {
                         Ok(()) => poll_streak = 0,
                         Err(err) => {
+                            capture_errored = true;
                             poll_streak += 1;
                             tracing::error!(
                                 error = %err,
@@ -721,7 +758,6 @@ impl Runtime {
                     }
                 } else {
                     self.drain_fuse_sink();
-                    std::thread::sleep(FUSE_IDLE);
                 }
             }
             #[cfg(windows)]
@@ -779,9 +815,10 @@ impl Runtime {
                     Some(&mut self.reuse),
                     self.reuse_window_ms,
                 );
-                match backend.poll(IDLE_POLL, &mut bridge) {
+                match backend.poll(Duration::ZERO, &mut bridge) {
                     Ok(()) => poll_streak = 0,
                     Err(err) => {
+                        capture_errored = true;
                         poll_streak += 1;
                         tracing::error!(
                             error = %err,
@@ -795,8 +832,8 @@ impl Runtime {
             }
             // §4.4: flush due OpGroup windows at the idle deadline.
             self.flush_opgroups(false);
-            // Periodic memory maintenance: evict cold FugueTrees and return
-            // freed glibc heap pages to the OS.
+            // Periodic memory maintenance: evict cold FugueTrees, reap expired
+            // orphan views, and return freed glibc heap pages to the OS.
             if self.last_mem_trim.elapsed() >= MEM_TRIM_INTERVAL {
                 self.last_mem_trim = Instant::now();
                 let (auto_reap, stale_after_s) = {
@@ -804,16 +841,30 @@ impl Runtime {
                     (vcfg.auto_reap, vcfg.stale_after_s)
                 };
                 if auto_reap && !self.stats.commit_uncertain {
+                    let active_before = crate::view_mgr::active_views(
+                        self.store.as_ref().expect("store available").records(),
+                    );
                     let store = self.store.as_mut().expect("store available");
                     let _ = crate::view_mgr::cleanup_orphan_views(
                         store,
                         &self.dirty_buffers,
+                        &self.view_leases,
+                        Instant::now(),
                         "sheaf/auto-reap",
                         false,
                         Some(stale_after_s),
                         None,
                         false,
                     );
+                    let active_after = crate::view_mgr::active_views(
+                        self.store.as_ref().expect("store available").records(),
+                    );
+                    for (vname, vmeta) in active_before {
+                        if !active_after.contains_key(&vname) {
+                            self.view_leases.remove(&vname);
+                            self.trigram_index.drop_view(vmeta.id);
+                        }
+                    }
                 }
                 let evicted = self
                     .store
@@ -828,8 +879,73 @@ impl Runtime {
             // 3. Complete a pending unmount (down/shutdown async path).
             #[cfg(target_os = "linux")]
             self.check_unmount_complete();
+            // 4. Multiplexed wait across control listener, active clients, and inotify.
+            #[cfg(unix)]
+            if !capture_errored
+                && !self.shutdown.load(Ordering::SeqCst)
+                && !signal_shutdown()
+                && !self
+                    .server
+                    .as_ref()
+                    .is_some_and(|s| s.has_pending_buffered_frames())
+            {
+                self.wait_for_events();
+            }
         }
         Ok(())
+    }
+
+    #[cfg(unix)]
+    fn wait_for_events(&self) {
+        let Some(server) = self.server.as_ref() else {
+            return;
+        };
+        let client_fds = server.client_raw_fds();
+        let mut fds = Vec::with_capacity(2 + client_fds.len());
+        fds.push(libc::pollfd {
+            fd: server.listener_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        #[cfg(target_os = "linux")]
+        if let Backend::Watcher(ref w) = self.backend {
+            fds.push(libc::pollfd {
+                fd: w.inotify_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        for fd in client_fds {
+            fds.push(libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        let now = Instant::now();
+        let mut wait = {
+            #[cfg(target_os = "linux")]
+            {
+                if matches!(self.backend, Backend::Watcher(_)) {
+                    IDLE_POLL
+                } else {
+                    FUSE_IDLE
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                IDLE_POLL
+            }
+        };
+        let git_rem =
+            Duration::from_millis(50).saturating_sub(now.saturating_duration_since(self.last_git_poll));
+        wait = wait.min(git_rem);
+        if let Some(ctrl_wait) = server.next_poll_timeout(now) {
+            wait = wait.min(ctrl_wait);
+        }
+        let timeout_ms = wait.as_millis().min(i32::MAX as u128) as i32;
+        // SAFETY: `fds` points to valid `pollfd` entries for `fds.len()`.
+        let _ = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
     }
 
     /// Shutdown cleanup: unmount (lazy fallback), remove the marker and the
@@ -923,7 +1039,9 @@ impl Runtime {
                 }
             }
         }
-        self.server.remove_socket();
+        if let Some(server) = self.server.take() {
+            server.remove_socket();
+        }
         drop(self.lock.take());
         tracing::info!("daemon stopped");
     }
@@ -1296,6 +1414,20 @@ impl Runtime {
         self.store.as_mut().expect("store available")
     }
 
+    pub(crate) fn view_mut_ctx(
+        &mut self,
+    ) -> (
+        &mut Store,
+        &crate::editor::DirtyBufferRegistry,
+        &mut crate::view_mgr::ViewLeaseRegistry,
+    ) {
+        (
+            self.store.as_mut().expect("store available"),
+            &self.dirty_buffers,
+            &mut self.view_leases,
+        )
+    }
+
     /// Filesystem handle used for `.sheaf/` metadata I/O (bypasses FUSE while
     /// mounted so editor drafts never recurse through the mount).
     pub(crate) fn store_fs(&self) -> &dyn sheaf_store::fs::Fs {
@@ -1313,6 +1445,9 @@ impl Runtime {
         let reopened = Store::open(self.store_fs.clone(), store_root)
             .map_err(|err| DaemonError::Store(format!("rebind store after generation switch: {err}")))?;
         let gen_id = reopened.generation().id;
+        let active_views = crate::view_mgr::active_views(reopened.records());
+        self.view_leases
+            .seed_from_annotations(reopened.timeline(), &active_views, Instant::now());
         self.store = Some(reopened);
         self.trigram_index = crate::grep::TrigramIndex::new(gen_id);
         self.stats.secret_warnings.clear();
@@ -1429,7 +1564,7 @@ impl Runtime {
     /// window ids are never stamped on Sheets). Dissolved windows need no
     /// action: their Sheets stay ordinary per-save Sheets. No-op captures
     /// never entered the tracker (empty plans are not recorded).
-    fn flush_opgroups(&mut self, all: bool) {
+    pub(crate) fn flush_opgroups(&mut self, all: bool) {
         let now = now_ms();
         let outcomes = if all {
             self.opgroups.flush_all()

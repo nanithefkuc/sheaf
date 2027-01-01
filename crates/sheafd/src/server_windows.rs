@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use sheaf_core::blob::{hash_bytes, hash_hex};
 use sheaf_protocol::{
     DEADLINE, MAX_FRAME_BYTES, PROTOCOL_VERSION, Request, Response, WindowsEndpoint, codes,
-    endpoint_file_path, read_frame, write_frame,
+    endpoint_file_path, write_frame,
 };
 use sheaf_store::fs::{Fs, PublishMode, RealFs, publish_file};
 use windows_sys::Win32::Foundation::{
@@ -38,8 +38,7 @@ use windows_sys::Win32::Security::{
     TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FlushFileBuffers, PIPE_ACCESS_DUPLEX,
-    ReadFile, WriteFile,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
@@ -53,12 +52,17 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::error::DaemonError;
 
+/// Maximum idle duration between requests on a persistent named-pipe connection.
+pub const IDLE_CONN_TIMEOUT: Duration = Duration::from_secs(300);
+
 const MAX_ACTIVE_WORKERS: usize = 8;
 const MAX_PIPE_INSTANCES: u32 = 16;
 const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
+const READ_CHUNK_BYTES: usize = 8192;
 
 pub(crate) struct PendingControl {
     pub request: Request,
+    pub conn_id: u64,
     reply_tx: mpsc::SyncSender<Response>,
 }
 
@@ -109,6 +113,7 @@ pub struct ControlServer {
     endpoint: WindowsEndpoint,
     endpoint_path: PathBuf,
     req_rx: Mutex<mpsc::Receiver<PendingControl>>,
+    conn_closed_rx: Mutex<mpsc::Receiver<u64>>,
     shutdown_flag: Arc<AtomicBool>,
     shutdown_event: Arc<OwnedHandle>,
     acceptor: Mutex<Option<JoinHandle<()>>>,
@@ -149,6 +154,7 @@ impl ControlServer {
         });
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let (req_tx, req_rx) = mpsc::sync_channel::<PendingControl>(32);
+        let (conn_closed_tx, conn_closed_rx) = mpsc::channel::<u64>();
         let active_workers = Arc::new(AtomicUsize::new(0));
 
         let acceptor = spawn_acceptor(AcceptorConfig {
@@ -156,6 +162,7 @@ impl ControlServer {
             wide_pipe,
             sddl,
             req_tx,
+            conn_closed_tx,
             shutdown_flag: shutdown_flag.clone(),
             shutdown_event: shutdown_event.clone(),
             active_workers,
@@ -171,6 +178,7 @@ impl ControlServer {
             endpoint,
             endpoint_path,
             req_rx: Mutex::new(req_rx),
+            conn_closed_rx: Mutex::new(conn_closed_rx),
             shutdown_flag,
             shutdown_event,
             acceptor: Mutex::new(Some(acceptor)),
@@ -187,10 +195,25 @@ impl ControlServer {
         self.req_rx.lock().unwrap().try_recv().ok()
     }
 
+    /// Drains connection IDs for all client pipe workers that have exited.
+    pub fn drain_closed_conns(&self) -> Vec<u64> {
+        let mut closed = Vec::new();
+        let rx = self.conn_closed_rx.lock().unwrap();
+        while let Ok(conn_id) = rx.try_recv() {
+            closed.push(conn_id);
+        }
+        closed
+    }
+
     /// Serves all currently pending control requests on the caller's thread.
     pub fn serve_pending(&self, dispatch: &mut dyn FnMut(&Request) -> Response) -> io::Result<usize> {
         let mut served = 0usize;
         while let Some(pending) = self.try_recv() {
+            tracing::trace!(
+                conn_id = pending.conn_id,
+                id = pending.request.id,
+                "dispatching pending control request"
+            );
             let response = dispatch(&pending.request);
             pending.reply(response);
             served += 1;
@@ -241,6 +264,7 @@ struct AcceptorConfig {
     wide_pipe: Vec<u16>,
     sddl: String,
     req_tx: mpsc::SyncSender<PendingControl>,
+    conn_closed_tx: mpsc::Sender<u64>,
     shutdown_flag: Arc<AtomicBool>,
     shutdown_event: Arc<OwnedHandle>,
     active_workers: Arc<AtomicUsize>,
@@ -266,6 +290,7 @@ fn acceptor_loop(cfg: AcceptorConfig) {
         unsafe { OwnedHandle::from_raw_handle(raw_ev as std::os::windows::io::RawHandle) };
 
     let mut next_pipe = Some(cfg.first_pipe);
+    let mut next_conn_id: u64 = 1;
     while !cfg.shutdown_flag.load(Ordering::Acquire) {
         let pipe = match next_pipe.take() {
             Some(p) => p,
@@ -351,21 +376,33 @@ fn acceptor_loop(cfg: AcceptorConfig) {
             continue;
         }
 
+        let conn_id = next_conn_id;
+        next_conn_id += 1;
         let req_tx = cfg.req_tx.clone();
+        let conn_closed_tx = cfg.conn_closed_tx.clone();
         let shutdown_flag = cfg.shutdown_flag.clone();
         let shutdown_event = cfg.shutdown_event.clone();
         let active = cfg.active_workers.clone();
         let spawn = std::thread::Builder::new()
             .name("sheafd-pipe-conn".to_owned())
             .spawn(move || {
-                struct WorkerGuard(Arc<AtomicUsize>);
+                struct WorkerGuard {
+                    active: Arc<AtomicUsize>,
+                    conn_id: u64,
+                    conn_closed_tx: mpsc::Sender<u64>,
+                }
                 impl Drop for WorkerGuard {
                     fn drop(&mut self) {
-                        self.0.fetch_sub(1, Ordering::AcqRel);
+                        self.active.fetch_sub(1, Ordering::AcqRel);
+                        let _ = self.conn_closed_tx.send(self.conn_id);
                     }
                 }
-                let _guard = WorkerGuard(active);
-                serve_pipe_worker(pipe, req_tx, shutdown_flag, shutdown_event);
+                let _guard = WorkerGuard {
+                    active,
+                    conn_id,
+                    conn_closed_tx,
+                };
+                serve_pipe_worker(conn_id, pipe, req_tx, shutdown_flag, shutdown_event);
             });
         if let Err(err) = spawn {
             cfg.active_workers.fetch_sub(1, Ordering::AcqRel);
@@ -418,7 +455,7 @@ impl ServerOverlappedPipe {
             .deadline
             .saturating_duration_since(now)
             .as_millis()
-            .min(u32::MAX as u128 - 1) as u32;
+            .clamp(1, u32::MAX as u128 - 1) as u32;
         let handles = [
             self.io_event.as_raw_handle() as HANDLE,
             self.shutdown_event.as_raw_handle() as HANDLE,
@@ -571,87 +608,239 @@ impl Write for ServerOverlappedPipe {
     }
 }
 
+trait DeadlinePipe: Read {
+    fn set_deadline(&mut self, deadline: Instant);
+}
+
+impl DeadlinePipe for ServerOverlappedPipe {
+    fn set_deadline(&mut self, deadline: Instant) {
+        self.deadline = deadline;
+    }
+}
+
+enum PipeFrame {
+    Frame(Vec<u8>),
+    CleanEof,
+    Shutdown,
+    Timeout,
+    Oversized,
+    TruncatedEof,
+    IoError(io::Error),
+}
+
+fn read_next_pipe_frame<P: DeadlinePipe>(pipe: &mut P, buf: &mut Vec<u8>) -> PipeFrame {
+    let mut chunk = [0u8; READ_CHUNK_BYTES];
+    let mut scanned = 0usize;
+    let mut frame_deadline = if buf.is_empty() {
+        None
+    } else {
+        Some(Instant::now() + DEADLINE)
+    };
+    let idle_deadline = Instant::now() + IDLE_CONN_TIMEOUT;
+
+    loop {
+        if let Some(rel) = buf[scanned..].iter().position(|&b| b == b'\n') {
+            let pos = scanned + rel;
+            if pos + 1 > MAX_FRAME_BYTES {
+                buf.drain(..=pos);
+                return PipeFrame::Oversized;
+            }
+            let frame = buf[..pos].to_vec();
+            buf.drain(..=pos);
+            return PipeFrame::Frame(frame);
+        }
+        scanned = buf.len();
+        if buf.len() >= MAX_FRAME_BYTES {
+            return PipeFrame::Oversized;
+        }
+        let now = Instant::now();
+        let active_deadline = match frame_deadline {
+            Some(deadline) => deadline,
+            None => idle_deadline,
+        };
+        if now >= active_deadline {
+            return if frame_deadline.is_some() {
+                PipeFrame::Timeout
+            } else {
+                PipeFrame::CleanEof
+            };
+        }
+        pipe.set_deadline(active_deadline);
+        let max_read = (MAX_FRAME_BYTES - buf.len()).min(chunk.len());
+        match pipe.read(&mut chunk[..max_read]) {
+            Ok(0) => {
+                return if buf.is_empty() {
+                    PipeFrame::CleanEof
+                } else {
+                    PipeFrame::TruncatedEof
+                };
+            }
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if frame_deadline.is_none() && !buf.is_empty() {
+                    frame_deadline = Some(Instant::now() + DEADLINE);
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => return PipeFrame::Shutdown,
+            Err(err) if err.kind() == io::ErrorKind::TimedOut => {
+                return if frame_deadline.is_some() {
+                    PipeFrame::Timeout
+                } else {
+                    PipeFrame::CleanEof
+                };
+            }
+            Err(err) => return PipeFrame::IoError(err),
+        }
+    }
+}
+
+fn handle_pipe_frame(
+    conn_id: u64,
+    frame: &[u8],
+    req_tx: &mpsc::SyncSender<PendingControl>,
+    shutdown_flag: &AtomicBool,
+) -> Response {
+    if frame.is_empty() {
+        return Response::err(
+            0,
+            codes::INVALID_PARAMS,
+            "control frame must not be empty",
+            None,
+        );
+    }
+    let request = match serde_json::from_slice::<Request>(frame) {
+        Ok(request) => request,
+        Err(err) => {
+            return Response::err(
+                0,
+                codes::INVALID_PARAMS,
+                format!("malformed control request: {err}"),
+                None,
+            );
+        }
+    };
+    if request.version != PROTOCOL_VERSION {
+        return Response::err(
+            request.id,
+            codes::PROTOCOL_VERSION,
+            format!(
+                "protocol version {} is not supported; this daemon speaks version {PROTOCOL_VERSION}",
+                request.version
+            ),
+            None,
+        );
+    }
+    let req_id = request.id;
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    if req_tx
+        .send(PendingControl {
+            request,
+            conn_id,
+            reply_tx,
+        })
+        .is_err()
+    {
+        return Response::err(
+            req_id,
+            codes::INTERNAL,
+            "daemon runtime stopped before dispatching request",
+            None,
+        );
+    }
+    wait_for_dispatch(req_id, reply_rx, shutdown_flag)
+}
+
+fn write_terminal_error(
+    pipe: &mut ServerOverlappedPipe,
+    shutdown_flag: &AtomicBool,
+    code: &str,
+    message: String,
+) {
+    if !shutdown_flag.load(Ordering::Acquire) {
+        pipe.deadline = Instant::now() + DEADLINE;
+        let resp = Response::err(0, code, message, None);
+        let _ = write_frame(pipe, &resp);
+    }
+}
+
 fn serve_pipe_worker(
+    conn_id: u64,
     handle: OwnedHandle,
     req_tx: mpsc::SyncSender<PendingControl>,
     shutdown_flag: Arc<AtomicBool>,
     shutdown_event: Arc<OwnedHandle>,
 ) {
-    let Ok(mut pipe) = ServerOverlappedPipe::new(handle, shutdown_event, Instant::now() + DEADLINE)
+    let Ok(mut pipe) =
+        ServerOverlappedPipe::new(handle, shutdown_event, Instant::now() + IDLE_CONN_TIMEOUT)
     else {
         return;
     };
 
-    let response = match read_frame(&mut pipe) {
-        Err(err) => {
-            if err.kind() == io::ErrorKind::Interrupted {
-                unsafe { DisconnectNamedPipe(pipe.raw_handle()) };
-                return;
-            }
-            tracing::warn!(error = %err, "control frame read failed");
-            Response::err(
-                0,
-                codes::IO,
-                format!("control frame read failed: {err}"),
-                None,
-            )
+    let mut read_buf = Vec::new();
+    let mut disconnect_on_exit = true;
+
+    loop {
+        if shutdown_flag.load(Ordering::Acquire) {
+            break;
         }
-        Ok(frame) => {
-            if frame.len() + 1 > MAX_FRAME_BYTES {
-                Response::err(
-                    0,
+        let response = match read_next_pipe_frame(&mut pipe, &mut read_buf) {
+            PipeFrame::CleanEof | PipeFrame::Shutdown => break,
+            PipeFrame::TruncatedEof => {
+                tracing::warn!(conn_id, "control pipe closed before a complete control frame");
+                break;
+            }
+            PipeFrame::IoError(err) => {
+                tracing::warn!(conn_id, error = %err, "control frame read failed");
+                break;
+            }
+            PipeFrame::Oversized => {
+                tracing::warn!(conn_id, "control frame exceeds max size");
+                write_terminal_error(
+                    &mut pipe,
+                    &shutdown_flag,
                     codes::INVALID_PARAMS,
                     format!("control frame exceeds {MAX_FRAME_BYTES} bytes"),
-                    None,
-                )
-            } else {
-                match serde_json::from_slice::<Request>(&frame) {
-                    Err(err) => Response::err(
-                        0,
-                        codes::INVALID_PARAMS,
-                        format!("malformed control request: {err}"),
-                        None,
-                    ),
-                    Ok(request) if request.version != PROTOCOL_VERSION => Response::err(
-                        request.id,
-                        codes::PROTOCOL_VERSION,
-                        format!(
-                            "protocol version {} is not supported; this daemon speaks version {PROTOCOL_VERSION}",
-                            request.version
-                        ),
-                        None,
-                    ),
-                    Ok(request) => {
-                        let req_id = request.id;
-                        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-                        if req_tx.send(PendingControl { request, reply_tx }).is_err() {
-                            Response::err(
-                                req_id,
-                                codes::INTERNAL,
-                                "daemon runtime stopped before dispatching request",
-                                None,
-                            )
-                        } else {
-                            wait_for_dispatch(req_id, reply_rx, &shutdown_flag)
-                        }
-                    }
-                }
+                );
+                disconnect_on_exit = false;
+                break;
             }
-        }
-    };
+            PipeFrame::Timeout => {
+                tracing::warn!(conn_id, "control frame read exceeded deadline");
+                write_terminal_error(
+                    &mut pipe,
+                    &shutdown_flag,
+                    codes::TIMEOUT,
+                    format!("control frame read timed out after {}s", DEADLINE.as_secs()),
+                );
+                disconnect_on_exit = false;
+                break;
+            }
+            PipeFrame::Frame(frame) => {
+                handle_pipe_frame(conn_id, &frame, &req_tx, &shutdown_flag)
+            }
+        };
 
-    if !shutdown_flag.load(Ordering::Acquire) {
+        if shutdown_flag.load(Ordering::Acquire) {
+            break;
+        }
         pipe.deadline = Instant::now() + DEADLINE;
         if let Err(err) = write_frame(&mut pipe, &response) {
-            tracing::warn!(error = %err, id = response.id, "control response write failed");
-        } else if !shutdown_flag.load(Ordering::Acquire) {
-            unsafe {
-                FlushFileBuffers(pipe.raw_handle());
+            if err.kind() != io::ErrorKind::Interrupted {
+                tracing::warn!(
+                    conn_id,
+                    error = %err,
+                    id = response.id,
+                    "control response write failed"
+                );
             }
+            break;
         }
     }
-    unsafe {
-        DisconnectNamedPipe(pipe.raw_handle());
+
+    if disconnect_on_exit {
+        unsafe {
+            DisconnectNamedPipe(pipe.raw_handle());
+        }
     }
 }
 
@@ -1025,6 +1214,94 @@ mod tests {
             unsafe { EqualSid(ace_sid, user.User.Sid) },
             0,
             "pipe ACE SID must match the current user SID"
+        );
+    }
+
+    struct ScriptedPipe {
+        steps: std::collections::VecDeque<io::Result<Vec<u8>>>,
+        deadlines: Vec<Instant>,
+    }
+
+    impl Read for ScriptedPipe {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.steps.pop_front() {
+                None => Ok(0),
+                Some(Ok(bytes)) => {
+                    let n = bytes.len().min(buf.len());
+                    buf[..n].copy_from_slice(&bytes[..n]);
+                    if bytes.len() > n {
+                        self.steps.push_front(Ok(bytes[n..].to_vec()));
+                    }
+                    Ok(n)
+                }
+                Some(Err(err)) => Err(err),
+            }
+        }
+    }
+
+    impl DeadlinePipe for ScriptedPipe {
+        fn set_deadline(&mut self, deadline: Instant) {
+            self.deadlines.push(deadline);
+        }
+    }
+
+    #[test]
+    fn read_next_pipe_frame_supports_pipelining_clean_eof_and_timeouts() {
+        let mut pipe = ScriptedPipe {
+            steps: std::collections::VecDeque::from([
+                Ok(b"{\"id\":1}\n{\"id\":2}\n".to_vec()),
+            ]),
+            deadlines: Vec::new(),
+        };
+        let mut buf = Vec::new();
+        assert!(matches!(
+            read_next_pipe_frame(&mut pipe, &mut buf),
+            PipeFrame::Frame(f) if f == b"{\"id\":1}"
+        ));
+        assert!(matches!(
+            read_next_pipe_frame(&mut pipe, &mut buf),
+            PipeFrame::Frame(f) if f == b"{\"id\":2}"
+        ));
+        // Clean EOF after complete frames.
+        assert!(matches!(
+            read_next_pipe_frame(&mut pipe, &mut buf),
+            PipeFrame::CleanEof
+        ));
+        // Idle wait must have requested ~IDLE_CONN_TIMEOUT deadline.
+        let last_deadline = pipe.deadlines.last().copied().unwrap();
+        assert!(last_deadline.saturating_duration_since(Instant::now()) > DEADLINE);
+
+        // Idle timeout when buffer is empty maps to CleanEof.
+        let mut idle_pipe = ScriptedPipe {
+            steps: std::collections::VecDeque::from([Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "idle",
+            ))]),
+            deadlines: Vec::new(),
+        };
+        let mut empty_buf = Vec::new();
+        assert!(matches!(
+            read_next_pipe_frame(&mut idle_pipe, &mut empty_buf),
+            PipeFrame::CleanEof
+        ));
+
+        // Partial frame followed by TimedOut maps to Timeout and switches deadline to DEADLINE.
+        let mut stalled_pipe = ScriptedPipe {
+            steps: std::collections::VecDeque::from([
+                Ok(b"{\"partial\":".to_vec()),
+                Err(io::Error::new(io::ErrorKind::TimedOut, "frame timeout")),
+            ]),
+            deadlines: Vec::new(),
+        };
+        let mut partial_buf = Vec::new();
+        assert!(matches!(
+            read_next_pipe_frame(&mut stalled_pipe, &mut partial_buf),
+            PipeFrame::Timeout
+        ));
+        assert_eq!(stalled_pipe.deadlines.len(), 2);
+        assert!(
+            stalled_pipe.deadlines[1].saturating_duration_since(Instant::now())
+                <= DEADLINE + Duration::from_secs(1)
         );
     }
 }

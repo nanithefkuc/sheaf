@@ -37,7 +37,7 @@ pub use sheaf_store::record::{
     ViewGitMode, ViewLifecycleState, ViewMetaRecord, ViewPolicy, ViewVerificationRecord,
     ViewWorkerRecord,
 };
-use sheaf_store::record::Record;
+use sheaf_store::record::{AnnotationRecord, AnnotationTarget, Record};
 use sheaf_store::store::Store;
 use sheaf_store::wal::WalRecord;
 
@@ -157,6 +157,10 @@ pub struct SpawnViewOpts {
     pub owner_session: Option<String>,
     pub owner_actor: Option<String>,
     pub owner_pid: Option<u32>,
+    pub external_ref: Option<String>,
+    pub lease_id: Option<String>,
+    pub lease_ttl_s: Option<u64>,
+    pub disconnect_grace_s: Option<u64>,
 }
 
 /// Historical or active View entry reconstructed from the WAL.
@@ -549,24 +553,52 @@ pub fn spawn_view(
         lifecycle_state: ViewLifecycleState::Active,
     };
 
-    // Publish durable ViewSpawn + ViewMeta records.
-    if let Err(err) = store.publish_metadata(Record::ViewSpawn {
-        view: view_id,
-        name: name.to_owned(),
-        parent: 0,
-        at_lsn,
-        root: view_root.display().to_string(),
-    }) {
-        let _ = drop_view_files(&repo_root, &view_root, git_mode);
-        return Err(format!("failed to publish ViewSpawn: {err}"));
-    }
-    if let Err(err) = store.publish_metadata(Record::ViewMeta(meta.to_record())) {
-        let _ = drop_view_files(&repo_root, &view_root, git_mode);
-        let _ = store.publish_metadata(Record::ViewDrop {
+    // Publish durable ViewSpawn + ViewMeta (+ optional View Annotation) atomically.
+    let mut batch = vec![
+        Record::ViewSpawn {
             view: view_id,
             name: name.to_owned(),
-        });
-        return Err(format!("failed to publish ViewMeta: {err}"));
+            parent: 0,
+            at_lsn,
+            root: view_root.display().to_string(),
+        },
+        Record::ViewMeta(meta.to_record()),
+    ];
+    let external_ref = opts.external_ref.filter(|s| !s.trim().is_empty());
+    let lease_id = opts.lease_id.filter(|s| !s.trim().is_empty());
+    if external_ref.is_some()
+        || lease_id.is_some()
+        || opts.lease_ttl_s.is_some()
+        || opts.disconnect_grace_s.is_some()
+    {
+        let mut metadata = BTreeMap::new();
+        if let Some(lid) = lease_id {
+            metadata.insert("lease_id".to_owned(), lid);
+        }
+        if let Some(ttl_s) = opts.lease_ttl_s {
+            metadata.insert("lease_ttl_s".to_owned(), ttl_s.to_string());
+        }
+        if let Some(grace_s) = opts.disconnect_grace_s {
+            metadata.insert("disconnect_grace_s".to_owned(), grace_s.to_string());
+        }
+        batch.push(Record::Annotation(AnnotationRecord {
+            target: AnnotationTarget::View(view_id),
+            external_ref,
+            metadata,
+        }));
+    }
+    if let Err(err) = store.publish_metadata_batch(&batch) {
+        let _ = drop_view_files(&repo_root, &view_root, git_mode);
+        if store.timeline().view_ids().any(|v| v == view_id) {
+            let mut failed_meta = meta.clone();
+            failed_meta.lifecycle_state = ViewLifecycleState::Abandoned;
+            let _ = store.publish_metadata(Record::ViewMeta(failed_meta.to_record()));
+            let _ = store.publish_metadata(Record::ViewDrop {
+                view: view_id,
+                name: name.to_owned(),
+            });
+        }
+        return Err(format!("failed to publish ViewSpawn/ViewMeta: {err}"));
     }
 
     // Materialize every tracked directory and file of `view_id` into `view_root`.
@@ -1071,6 +1103,17 @@ fn collect_view_diff_entries(store: &Store, meta: &ViewMeta) -> Result<Vec<ViewD
         if timeline.file_dag(file).is_none() {
             continue;
         }
+        let view_only_sheets: Vec<SheetId> = v_mask.difference(&m_mask).iter().collect();
+        let view_only_dirops: Vec<u64> = timeline
+            .dir_log()
+            .ops_for(file)
+            .iter()
+            .filter(|op| v_dir.contains(op.id) && !m_dir.contains(op.id))
+            .map(|op| op.id)
+            .collect();
+        if view_only_sheets.is_empty() && view_only_dirops.is_empty() {
+            continue;
+        }
         let before = if m_path.is_none() || m_mask.is_empty() {
             None
         } else {
@@ -1103,15 +1146,6 @@ fn collect_view_diff_entries(store: &Store, meta: &ViewMeta) -> Result<Vec<ViewD
                 "modified"
             }
         };
-
-        let view_only_sheets: Vec<SheetId> = v_mask.difference(&m_mask).iter().collect();
-        let view_only_dirops: Vec<u64> = timeline
-            .dir_log()
-            .ops_for(file)
-            .iter()
-            .filter(|op| v_dir.contains(op.id) && !m_dir.contains(op.id))
-            .map(|op| op.id)
-            .collect();
 
         let base_mask = v_mask.intersection(&m_mask);
         let p_str = display_path
@@ -1798,6 +1832,245 @@ pub fn inspect_view_disk_state(store: &Store, meta: &ViewMeta) -> ViewDiskInspec
     }
 }
 
+/// Returns the optional `external_ref` attached to `view_id` via `AnnotationTarget::View`.
+pub fn view_external_ref(tl: &Timeline, view_id: ViewId) -> Option<&str> {
+    tl.view_annotation(view_id)
+        .and_then(|a| a.external_ref.as_deref())
+}
+
+/// Active lease state for one temporary/managed View.
+#[derive(Clone, Debug)]
+pub struct LeaseEntry {
+    pub lease_id: String,
+    pub view_name: String,
+    pub worker_id: Option<String>,
+    pub ttl: Duration,
+    pub expires_at: Instant,
+    pub conn_id: Option<u64>,
+    pub disconnect_grace: Duration,
+    pub disconnected_at: Option<Instant>,
+}
+
+/// Read-only snapshot of a View lease's status at a monotonic instant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeaseInspection {
+    pub lease_id: String,
+    pub worker_id: Option<String>,
+    pub ttl_s: u64,
+    pub expires_in_ms: u64,
+    pub expired: bool,
+    pub disconnected: bool,
+    pub bound_connection: bool,
+}
+
+impl LeaseInspection {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "lease_id": self.lease_id,
+            "worker_id": self.worker_id,
+            "ttl_s": self.ttl_s,
+            "expires_in_ms": self.expires_in_ms,
+            "expired": self.expired,
+            "disconnected": self.disconnected,
+            "bound_connection": self.bound_connection,
+        })
+    }
+}
+
+/// In-memory hybrid lease registry for View TTLs and connection-bound disconnects.
+#[derive(Clone, Debug, Default)]
+pub struct ViewLeaseRegistry {
+    entries: BTreeMap<String, LeaseEntry>,
+}
+
+impl ViewLeaseRegistry {
+    /// Registers or replaces the active lease entry for `entry.view_name`.
+    pub fn register(&mut self, entry: LeaseEntry) {
+        self.entries.insert(entry.view_name.clone(), entry);
+    }
+
+    /// Renews an active lease (or attaches one if `ttl_override` is provided).
+    /// Rejects mismatched `lease_id` with `INVALID_PARAMS`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn renew(
+        &mut self,
+        view_name: &str,
+        lease_id: Option<&str>,
+        ttl_override: Option<Duration>,
+        bind_connection: Option<bool>,
+        conn_id: Option<u64>,
+        disconnect_grace_override: Option<Duration>,
+        now: Instant,
+    ) -> Result<LeaseEntry, RpcError> {
+        if let Some(lid) = lease_id {
+            if lid.trim().is_empty() {
+                return Err(rpc_invalid("`lease_id` must not be empty", None));
+            }
+        }
+        if let Some(entry) = self.entries.get_mut(view_name) {
+            if let Some(expected) = lease_id {
+                if entry.lease_id != expected {
+                    return Err(rpc_invalid(
+                        format!(
+                            "lease_id mismatch for view {view_name:?}: expected {:?}, got {expected:?}",
+                            entry.lease_id
+                        ),
+                        Some(json!({
+                            "view": view_name,
+                            "expected_lease_id": entry.lease_id,
+                            "provided_lease_id": expected,
+                        })),
+                    ));
+                }
+            }
+            if let Some(ttl) = ttl_override {
+                entry.ttl = ttl;
+            }
+            if let Some(grace) = disconnect_grace_override {
+                entry.disconnect_grace = grace;
+            }
+            entry.expires_at = add_duration_clamped(now, entry.ttl);
+            match bind_connection {
+                Some(true) => entry.conn_id = conn_id,
+                Some(false) => entry.conn_id = None,
+                None => {
+                    if entry.disconnected_at.is_some() && entry.conn_id.is_some() {
+                        entry.conn_id = conn_id;
+                    }
+                }
+            }
+            entry.disconnected_at = None;
+            return Ok(entry.clone());
+        }
+
+        let Some(ttl) = ttl_override else {
+            return Err(rpc_invalid(
+                format!("view {view_name:?} has no active lease (provide `lease_ttl_s` to attach one)"),
+                None,
+            ));
+        };
+        let entry = LeaseEntry {
+            lease_id: lease_id
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("lease-{view_name}")),
+            view_name: view_name.to_owned(),
+            worker_id: None,
+            ttl,
+            expires_at: add_duration_clamped(now, ttl),
+            conn_id: if bind_connection == Some(true) {
+                conn_id
+            } else {
+                None
+            },
+            disconnect_grace: disconnect_grace_override.unwrap_or(Duration::ZERO),
+            disconnected_at: None,
+        };
+        self.entries.insert(view_name.to_owned(), entry.clone());
+        Ok(entry)
+    }
+
+    /// Removes the lease entry for `view_name`, if any.
+    pub fn remove(&mut self, view_name: &str) -> Option<LeaseEntry> {
+        self.entries.remove(view_name)
+    }
+
+    /// Marks every lease bound to `conn_id` as disconnected at `now` and caps
+    /// its deadline to `now + disconnect_grace` (`0` expires immediately).
+    pub fn on_connection_closed(&mut self, conn_id: u64, now: Instant) -> usize {
+        let mut count = 0usize;
+        for entry in self.entries.values_mut() {
+            if entry.conn_id == Some(conn_id) {
+                entry.disconnected_at = Some(now);
+                let grace_deadline = add_duration_clamped(now, entry.disconnect_grace);
+                entry.expires_at = entry.expires_at.min(grace_deadline);
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Seeds restart grace leases from durable `AnnotationTarget::View` metadata
+    /// for active Views carrying `"lease_ttl_s"`.
+    pub fn seed_from_annotations(
+        &mut self,
+        tl: &Timeline,
+        active: &BTreeMap<String, ViewMeta>,
+        now: Instant,
+    ) {
+        for (view_name, meta) in active {
+            if self.entries.contains_key(view_name) {
+                continue;
+            }
+            let Some(ann) = tl.view_annotation(meta.id) else {
+                continue;
+            };
+            let Some(ttl_s) = ann
+                .metadata
+                .get("lease_ttl_s")
+                .and_then(|s| s.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            let lease_id = ann
+                .metadata
+                .get("lease_id")
+                .cloned()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("lease-{}", meta.view_uid));
+            let grace_s = ann
+                .metadata
+                .get("disconnect_grace_s")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let ttl = Duration::from_secs(ttl_s);
+            self.entries.insert(
+                view_name.clone(),
+                LeaseEntry {
+                    lease_id,
+                    view_name: view_name.clone(),
+                    worker_id: None,
+                    ttl,
+                    expires_at: add_duration_clamped(now, ttl),
+                    conn_id: None,
+                    disconnect_grace: Duration::from_secs(grace_s),
+                    disconnected_at: None,
+                },
+            );
+        }
+    }
+
+    /// Inspects the lease for `view_name` against `now` (`expired` iff `now >= expires_at`).
+    pub fn inspect(&self, view_name: &str, now: Instant) -> Option<LeaseInspection> {
+        let entry = self.entries.get(view_name)?;
+        let expired = now >= entry.expires_at;
+        let expires_in_ms = if expired {
+            0
+        } else {
+            u64::try_from(entry.expires_at.saturating_duration_since(now).as_millis())
+                .unwrap_or(u64::MAX)
+        };
+        Some(LeaseInspection {
+            lease_id: entry.lease_id.clone(),
+            worker_id: entry.worker_id.clone(),
+            ttl_s: entry.ttl.as_secs(),
+            expires_in_ms,
+            expired,
+            disconnected: entry.disconnected_at.is_some(),
+            bound_connection: entry.conn_id.is_some(),
+        })
+    }
+
+    /// Returns the raw `LeaseEntry` for `view_name`, if registered.
+    pub fn get(&self, view_name: &str) -> Option<&LeaseEntry> {
+        self.entries.get(view_name)
+    }
+}
+
+fn add_duration_clamped(base: Instant, dur: Duration) -> Instant {
+    base.checked_add(dur)
+        .unwrap_or_else(|| base + Duration::from_secs(10 * 365 * 86_400))
+}
+
 /// Complete read-only runtime inspection for one View (used by session_summary,
 /// orphans, cleanup, finish, and abandon).
 #[derive(Clone, Debug)]
@@ -1814,6 +2087,8 @@ pub struct ViewRuntimeInspection {
     pub verification_status: &'static str,
     pub age_s: u64,
     pub expired: bool,
+    pub external_ref: Option<String>,
+    pub lease: Option<LeaseInspection>,
     pub orphan_block_reasons: Vec<String>,
 }
 
@@ -1862,6 +2137,8 @@ impl ViewRuntimeInspection {
             "last_activity_ns": self.meta.last_activity_ns,
             "age_s": self.age_s,
             "expired": self.expired,
+            "external_ref": self.external_ref,
+            "lease": self.lease.as_ref().map(LeaseInspection::to_json),
             "has_pending_capture": has_pending_capture,
             "pending_capture_paths": self.disk.pending_capture_paths,
             "has_unintegrated_work": has_unintegrated_work,
@@ -1888,11 +2165,15 @@ pub fn inspect_view_runtime(
     store: &Store,
     meta: &ViewMeta,
     dirty: &DirtyBufferRegistry,
+    leases: &ViewLeaseRegistry,
+    now_mono: Instant,
     stale_after_s: Option<u64>,
     now: u64,
 ) -> ViewRuntimeInspection {
     let disk = inspect_view_disk_state(store, meta);
     let owner_liveness = check_pid_liveness(meta.owner_pid);
+    let external_ref = view_external_ref(store.timeline(), meta.id).map(str::to_owned);
+    let lease = leases.inspect(&meta.name, now_mono);
 
     let mut active_workers_count = 0usize;
     let mut active_workers_known = true;
@@ -1988,12 +2269,20 @@ pub fn inspect_view_runtime(
     } else if meta.policy == ViewPolicy::Persistent {
         block_reasons.push("persistent_policy_protected".to_owned());
     }
-    match owner_liveness {
-        ProcessLiveness::Alive => block_reasons.push("owner_session_alive".to_owned()),
-        ProcessLiveness::Unknown if !meta.is_legacy_unowned && meta.policy == ViewPolicy::Temporary => {
-            block_reasons.push("owner_liveness_unknown".to_owned());
+    if let Some(ref lease_insp) = lease {
+        if !lease_insp.expired {
+            block_reasons.push("owner_lease_active".to_owned());
         }
-        ProcessLiveness::Exited | ProcessLiveness::Unknown => {}
+    } else {
+        match owner_liveness {
+            ProcessLiveness::Alive => block_reasons.push("owner_session_alive".to_owned()),
+            ProcessLiveness::Unknown
+                if !meta.is_legacy_unowned && meta.policy == ViewPolicy::Temporary =>
+            {
+                block_reasons.push("owner_liveness_unknown".to_owned());
+            }
+            ProcessLiveness::Exited | ProcessLiveness::Unknown => {}
+        }
     }
     if active_workers_count > 0 {
         block_reasons.push("active_delegated_workers".to_owned());
@@ -2031,6 +2320,8 @@ pub fn inspect_view_runtime(
         verification_status,
         age_s,
         expired,
+        external_ref,
+        lease,
         orphan_block_reasons: block_reasons,
     }
 }
@@ -2266,6 +2557,8 @@ fn capture_and_verify_settled(
     meta: &ViewMeta,
     caller_actor: &str,
     dirty: &DirtyBufferRegistry,
+    leases: &ViewLeaseRegistry,
+    now_mono: Instant,
     force: bool,
 ) -> Result<(ViewMeta, ViewRuntimeInspection, usize), RpcError> {
     let mut total_synced = if meta.root.is_dir() {
@@ -2285,7 +2578,7 @@ fn capture_and_verify_settled(
         .get(&meta.name)
         .cloned()
         .unwrap_or_else(|| meta.clone());
-    let mut post_insp = inspect_view_runtime(store, &refreshed, dirty, None, now_ns());
+    let mut post_insp = inspect_view_runtime(store, &refreshed, dirty, leases, now_mono, None, now_ns());
 
     if post_insp.disk.disk_scan_error.is_none()
         && !post_insp.disk.pending_capture_paths.is_empty()
@@ -2303,7 +2596,7 @@ fn capture_and_verify_settled(
             .get(&meta.name)
             .cloned()
             .unwrap_or(refreshed);
-        post_insp = inspect_view_runtime(store, &refreshed, dirty, None, now_ns());
+        post_insp = inspect_view_runtime(store, &refreshed, dirty, leases, now_mono, None, now_ns());
     }
 
     if let Some(ref scan_err) = post_insp.disk.disk_scan_error {
@@ -2339,6 +2632,8 @@ pub fn drop_view_checked(
     caller_session: Option<&str>,
     caller_actor: &str,
     dirty: &DirtyBufferRegistry,
+    leases: &ViewLeaseRegistry,
+    now_mono: Instant,
     force: bool,
     allow_foreign_owner: bool,
 ) -> Result<(u32, Value), RpcError> {
@@ -2352,7 +2647,7 @@ pub fn drop_view_checked(
     };
 
     check_ownership_for_finalize(&meta, caller_session, allow_foreign_owner)?;
-    let insp = inspect_view_runtime(store, &meta, dirty, None, now_ns());
+    let insp = inspect_view_runtime(store, &meta, dirty, leases, now_mono, None, now_ns());
     check_active_writers_and_dirty(&insp, force)?;
     if let Some(ref scan_err) = insp.disk.disk_scan_error {
         return Err(RpcError {
@@ -2366,7 +2661,7 @@ pub fn drop_view_checked(
     }
 
     let (refreshed, post_insp, synced) =
-        capture_and_verify_settled(store, &meta, caller_actor, dirty, force)?;
+        capture_and_verify_settled(store, &meta, caller_actor, dirty, leases, now_mono, force)?;
     drop_view(store, &refreshed).map_err(|err| RpcError {
         code: codes::IO.to_owned(),
         message: err,
@@ -2396,6 +2691,8 @@ pub fn finish_view(
     caller_session: Option<&str>,
     caller_actor: &str,
     dirty: &DirtyBufferRegistry,
+    leases: &ViewLeaseRegistry,
+    now_mono: Instant,
     dry_run: bool,
     force: bool,
     allow_foreign_owner: bool,
@@ -2433,7 +2730,7 @@ pub fn finish_view(
     };
 
     check_ownership_for_finalize(&meta, caller_session, allow_foreign_owner)?;
-    let insp = inspect_view_runtime(store, &meta, dirty, None, now_ns());
+    let insp = inspect_view_runtime(store, &meta, dirty, leases, now_mono, None, now_ns());
     check_active_writers_and_dirty(&insp, force)?;
 
     if insp.disk.disk_scan_error.is_some() {
@@ -2473,7 +2770,7 @@ pub fn finish_view(
 
     // Durably capture any pending disk edits and re-verify writers, holders, scan health.
     let (refreshed, post_insp, synced) =
-        capture_and_verify_settled(store, &meta, caller_actor, dirty, force)?;
+        capture_and_verify_settled(store, &meta, caller_actor, dirty, leases, now_mono, force)?;
     if !post_insp.disk.unintegrated_paths.is_empty() {
         return Err(RpcError {
             code: codes::REJECTED.to_owned(),
@@ -2554,6 +2851,8 @@ pub fn abandon_view(
     caller_session: Option<&str>,
     caller_actor: &str,
     dirty: &DirtyBufferRegistry,
+    leases: &ViewLeaseRegistry,
+    now_mono: Instant,
     dry_run: bool,
     force: bool,
     allow_foreign_owner: bool,
@@ -2590,7 +2889,7 @@ pub fn abandon_view(
     };
 
     check_ownership_for_finalize(&meta, caller_session, allow_foreign_owner)?;
-    let insp = inspect_view_runtime(store, &meta, dirty, None, now_ns());
+    let insp = inspect_view_runtime(store, &meta, dirty, leases, now_mono, None, now_ns());
     check_active_writers_and_dirty(&insp, force)?;
 
     if insp.disk.disk_scan_error.is_some() {
@@ -2622,7 +2921,7 @@ pub fn abandon_view(
 
     // Capture any unobserved edits durably and re-verify before removing directory.
     let (refreshed, post_insp, synced) =
-        capture_and_verify_settled(store, &meta, caller_actor, dirty, force)?;
+        capture_and_verify_settled(store, &meta, caller_actor, dirty, leases, now_mono, force)?;
     let mut final_meta = refreshed;
     final_meta.lifecycle_state = ViewLifecycleState::Abandoned;
     final_meta.last_activity_ns = now_ns();
@@ -2673,6 +2972,8 @@ pub fn abandon_view(
 pub fn list_orphan_views(
     store: &Store,
     dirty: &DirtyBufferRegistry,
+    leases: &ViewLeaseRegistry,
+    now_mono: Instant,
     stale_after_s: Option<u64>,
 ) -> Value {
     let active = active_views(store.records());
@@ -2682,7 +2983,7 @@ pub fn list_orphan_views(
     let mut protected = Vec::new();
 
     for meta in active.values() {
-        let insp = inspect_view_runtime(store, meta, dirty, stale_after_s, now);
+        let insp = inspect_view_runtime(store, meta, dirty, leases, now_mono, stale_after_s, now);
         if meta.is_legacy_unowned || meta.policy == ViewPolicy::Persistent {
             protected.push(insp.to_json());
         } else if insp.safe_to_reap() {
@@ -2706,9 +3007,12 @@ pub fn list_orphan_views(
 /// persistent or legacy unowned Views, never relies on expiry alone, refuses
 /// on uncertainty, captures unobserved edits durably before dropping, and
 /// never purges WAL history.
+#[allow(clippy::too_many_arguments)]
 pub fn cleanup_orphan_views(
     store: &mut Store,
     dirty: &DirtyBufferRegistry,
+    leases: &ViewLeaseRegistry,
+    now_mono: Instant,
     caller_actor: &str,
     dry_run: bool,
     stale_after_s: Option<u64>,
@@ -2752,7 +3056,7 @@ pub fn cleanup_orphan_views(
     let mut protected = Vec::new();
 
     for meta in targets {
-        let insp = inspect_view_runtime(store, &meta, dirty, stale_after_s, now);
+        let insp = inspect_view_runtime(store, &meta, dirty, leases, now_mono, stale_after_s, now);
         if meta.is_legacy_unowned || meta.policy == ViewPolicy::Persistent {
             protected.push(json!({
                 "name": meta.name,
@@ -2791,7 +3095,7 @@ pub fn cleanup_orphan_views(
         // Capture any unobserved last edit durably and re-verify ALL runtime safety
         // conditions before removing the View directory or recording ViewDrop!
         let (refreshed, post_insp, synced) =
-            match capture_and_verify_settled(store, &meta, caller_actor, dirty, false) {
+            match capture_and_verify_settled(store, &meta, caller_actor, dirty, leases, now_mono, false) {
                 Ok(triple) => triple,
                 Err(rpc_err) => {
                     skipped.push(json!({
@@ -2953,7 +3257,7 @@ fn rpc_drift(
     }
 }
 
-fn compute_source_state_digest16(tl: &Timeline, view_id: ViewId) -> String {
+pub(crate) fn compute_source_state_digest16(tl: &Timeline, view_id: ViewId) -> String {
     let mut h = blake3::Hasher::new();
     h.update(b"src16:");
     h.update(&view_id.to_le_bytes());
@@ -2986,7 +3290,7 @@ fn compute_source_state_digest16(tl: &Timeline, view_id: ViewId) -> String {
     hash_hex(h.finalize().as_bytes())[..16].to_owned()
 }
 
-fn hash_live_disk_entry(repo_root: &Path, rel: Option<&RelPath>, h: &mut blake3::Hasher) {
+pub(crate) fn hash_live_disk_entry(repo_root: &Path, rel: Option<&RelPath>, h: &mut blake3::Hasher) {
     let Some(rel) = rel else {
         h.update(b"none;");
         return;
@@ -3151,7 +3455,7 @@ fn spec_for_whole_entry(
                 base_mask: e.base_mask.clone(),
                 text: synthesized,
                 actor: actor_id,
-                include_dirops: true,
+                include_dirops: !e.view_only_dirops.is_empty(),
                 mode: mode_change,
             }))
         } else if !e.view_only_dirops.is_empty() || mode_change.is_some() {
@@ -3165,6 +3469,14 @@ fn spec_for_whole_entry(
         } else {
             Ok(None)
         }
+    } else if e.view_only_dirops.is_empty()
+        && e.main_path.is_some()
+        && e.main_path != e.view_path
+    {
+        Ok(Some(ViewApplyFileSpec::Sheets {
+            sheets: e.view_only_sheets.clone(),
+            include_dirops: false,
+        }))
     } else {
         Ok(Some(ViewApplyFileSpec::WholePath))
     }
@@ -3267,6 +3579,11 @@ pub fn prepare_view_apply(
             let has_partially_integrated_hunks = entries
                 .iter()
                 .any(|e| e.hunk_splittable && e.unapplied_hunks.len() < e.all_hunks.len());
+            let has_main_only_rename = entries.iter().any(|e| {
+                e.view_only_dirops.is_empty()
+                    && e.main_path.is_some()
+                    && e.main_path != e.view_path
+            });
             let mut whole_ids = BTreeSet::new();
             let mut unlink_vec = Vec::new();
             let mut source_sheet_set = BTreeSet::new();
@@ -3282,7 +3599,7 @@ pub fn prepare_view_apply(
                     whole_ids.insert(e.file_id);
                 }
             }
-            let planned = if has_partially_integrated_hunks {
+            let planned = if has_partially_integrated_hunks || has_main_only_rename {
                 let mut specs = BTreeMap::new();
                 for e in &entries {
                     if e.change_kind != "deleted" {

@@ -9,6 +9,8 @@
 //! (`CARGO_BIN_EXE_sheafd`); front-end code is never involved. Tests are
 //! written to be run on the verification host, not here.
 
+use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -17,7 +19,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use sheaf_protocol::{Request, Response, RpcError, call, codes};
+use sheaf_protocol::dto::{
+    ChapterParams, DiffParams, EmptyParams, LogParams, ReconcileResult, StatusParams, ViewParams,
+};
+use sheaf_protocol::{PersistentClient, Request, Response, RpcError, call, codes};
 use sheaf_store::fs::RealFs;
 use sheaf_store::store::Store;
 use tempfile::TempDir;
@@ -2270,5 +2275,814 @@ fn whole_path_and_view_apply_avoid_conflict_with_integrated_hunks() {
         "{f3_after}"
     );
 
+    drop(daemon);
+}
+
+#[test]
+fn view_diff_and_apply_preserve_main_ahead_work_and_detect_whole_overlap() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+
+    std::fs::write(root.join("main_edit.txt"), "v1\n").unwrap();
+    std::fs::write(root.join("chmod_target.sh"), "#!/bin/sh\necho hi\n").unwrap();
+    std::fs::set_permissions(
+        root.join("chmod_target.sh"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("to_rename.txt"),
+        "shared line 1\nshared line 2\nshared line 3\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("bin.dat"), &[0u8, 1, 2, 3]).unwrap();
+    std::fs::write(root.join("view_work.txt"), "base\n").unwrap();
+
+    init_store(&root);
+    let daemon = spawn_daemon(&root);
+    wait_daemon(&root);
+    call_ok(&root, "reconcile", json!({}));
+    wait_until(|| watching(&root) >= 5, SETTLE, "initial files tracked");
+
+    let sp_v1 = call_ok(
+        &root,
+        "view",
+        json!({ "action": "spawn", "name": "v1", "no_git_worktree": true }),
+    );
+    let v1_root = Path::new(sp_v1["view"]["root"].as_str().unwrap()).to_path_buf();
+
+    // Advance main ahead of v1.
+    std::fs::write(root.join("main_edit.txt"), "v2 from main\n").unwrap();
+    std::fs::set_permissions(
+        root.join("chmod_target.sh"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    std::fs::write(root.join("main_only_new.txt"), "brand new on main\n").unwrap();
+    std::fs::rename(root.join("to_rename.txt"), root.join("renamed_on_main.txt")).unwrap();
+
+    // Edit inside v1 without moving to_rename.txt.
+    std::fs::write(
+        v1_root.join("to_rename.txt"),
+        "shared line 1\nVIEW EDIT\nshared line 3\n",
+    )
+    .unwrap();
+    std::fs::write(v1_root.join("view_work.txt"), "base\nfrom view\n").unwrap();
+
+    call_ok(&root, "reconcile", json!({}));
+
+    let diff_v1 = call_ok(&root, "view", json!({ "action": "diff", "name": "v1" }));
+    let diff_files = diff_v1["files"].as_array().unwrap();
+    assert!(
+        diff_files.iter().any(|f| f["path"] == "to_rename.txt"),
+        "expected to_rename.txt in view diff: {diff_v1}"
+    );
+    assert!(
+        diff_files.iter().any(|f| f["path"] == "view_work.txt"),
+        "expected view_work.txt in view diff: {diff_v1}"
+    );
+    for main_only in ["main_edit.txt", "chmod_target.sh", "main_only_new.txt"] {
+        assert!(
+            !diff_files.iter().any(|f| f["path"] == main_only),
+            "main-ahead path {main_only} must not appear in view diff: {diff_v1}"
+        );
+    }
+    assert!(
+        !diff_files.iter().any(|f| f["change_kind"] == "deleted"),
+        "main-ahead files must never be reported as deleted in view diff: {diff_v1}"
+    );
+
+    // Whole-View apply preserves all main-ahead changes and applies view edits across main's rename.
+    call_ok(&root, "view", json!({ "action": "apply", "name": "v1" }));
+    assert_eq!(
+        std::fs::read_to_string(root.join("main_only_new.txt")).unwrap(),
+        "brand new on main\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("main_edit.txt")).unwrap(),
+        "v2 from main\n"
+    );
+    let chmod_mode = std::fs::metadata(root.join("chmod_target.sh"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_ne!(
+        chmod_mode & 0o111,
+        0,
+        "executable bit on chmod_target.sh must be preserved (mode {chmod_mode:#o})"
+    );
+    assert!(
+        !root.join("to_rename.txt").exists(),
+        "to_rename.txt must stay moved on main"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("renamed_on_main.txt")).unwrap(),
+        "shared line 1\nVIEW EDIT\nshared line 3\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("view_work.txt")).unwrap(),
+        "base\nfrom view\n"
+    );
+
+    // Concurrent Whole-Sheet overlap on binary bin.dat triggers REJECTED + concurrent_overlap.
+    let sp_v2 = call_ok(
+        &root,
+        "view",
+        json!({ "action": "spawn", "name": "v2", "no_git_worktree": true }),
+    );
+    let v2_root = Path::new(sp_v2["view"]["root"].as_str().unwrap()).to_path_buf();
+    std::fs::write(root.join("bin.dat"), &[9u8, 9, 9, 9]).unwrap();
+    std::fs::write(v2_root.join("bin.dat"), &[7u8, 7, 7, 7]).unwrap();
+    call_ok(&root, "reconcile", json!({}));
+
+    let overlap_err = call_err(&root, "view", json!({ "action": "apply", "name": "v2" }));
+    assert_eq!(overlap_err.code, codes::REJECTED, "{overlap_err:?}");
+    let hazards = overlap_err
+        .data
+        .as_ref()
+        .and_then(|d| d["hazards"].as_array())
+        .expect("hazards array");
+    assert!(
+        hazards
+            .iter()
+            .any(|h| h["kind"] == "concurrent_overlap" && h["path"] == "bin.dat"),
+        "expected concurrent_overlap on bin.dat: {overlap_err:?}"
+    );
+    assert_eq!(std::fs::read(root.join("bin.dat")).unwrap(), [9, 9, 9, 9]);
+
+    drop(daemon);
+}
+
+#[test]
+fn chapter_undo_handles_dirops_and_enforces_dirop_auth() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+
+    init_store(&root);
+    std::fs::write(
+        root.join(".sheaf/config.toml"),
+        "[agents]\nmay_undo_actors = [\"self\"]\n",
+    )
+    .unwrap();
+
+    let daemon = spawn_daemon(&root);
+    wait_daemon(&root);
+
+    std::fs::write(root.join("keep.txt"), "orig\n").unwrap();
+    call_ok(&root, "reconcile", json!({}));
+
+    call_ok(&root, "chapter", json!({ "label": "turn-create-delete" }));
+    std::fs::write(root.join("created.txt"), "new\n").unwrap();
+    std::fs::remove_file(root.join("keep.txt")).unwrap();
+    call_ok(&root, "reconcile", json!({}));
+    assert!(root.join("created.txt").exists());
+    assert!(!root.join("keep.txt").exists());
+
+    let undo_res = call_ok(
+        &root,
+        "undo",
+        json!({ "chapter": "turn-create-delete", "all_actors": true }),
+    );
+    assert!(undo_res["txn"].is_u64(), "expected committed undo: {undo_res}");
+    assert!(
+        !root.join("created.txt").exists(),
+        "created.txt must be removed on chapter undo"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("keep.txt")).unwrap(),
+        "orig\n"
+    );
+
+    // Unattributed DirOps (standalone Unlink + Move) must be refused for agent/alice under self-only policy.
+    std::fs::write(root.join("target.txt"), "target\n").unwrap();
+    std::fs::write(root.join("r1.txt"), "rename me\n").unwrap();
+    call_ok(&root, "reconcile", json!({}));
+    let before_del = call_ok(&root, "chapter", json!({ "label": "before-del" }));
+    let before_del_lsn = before_del["chapter"]["lsn"].as_u64().unwrap();
+
+    std::fs::remove_file(root.join("target.txt")).unwrap();
+    std::fs::rename(root.join("r1.txt"), root.join("r2.txt")).unwrap();
+    call_ok(&root, "reconcile", json!({}));
+
+    call_ok(
+        &root,
+        "register_session",
+        json!({ "session": "sess-alice", "actor": "agent/alice" }),
+    );
+
+    let undo_err = call_err(
+        &root,
+        "undo",
+        json!({
+            "chapter": "before-del",
+            "all_actors": true,
+            "session": "sess-alice",
+            "caller_actor": "agent/alice",
+            "enforce_agent_policy": true,
+        }),
+    );
+    assert_eq!(undo_err.code, codes::FORBIDDEN, "{undo_err:?}");
+    let unauth_ops = undo_err
+        .data
+        .as_ref()
+        .and_then(|d| d["unauthorized_dir_ops"].as_array())
+        .expect("unauthorized_dir_ops array");
+    assert!(
+        unauth_ops.len() >= 2,
+        "expected both Unlink and Move in unauthorized_dir_ops: {undo_err:?}"
+    );
+    assert!(unauth_ops.iter().all(|entry| entry["actor"] == "unknown"));
+
+    // Verify rewind hits the same DirOp authorization refusal without altering disk.
+    let rew_err = call_err(
+        &root,
+        "rewind",
+        json!({
+            "lsn": before_del_lsn,
+            "session": "sess-alice",
+            "caller_actor": "agent/alice",
+            "enforce_agent_policy": true,
+        }),
+    );
+    assert_eq!(rew_err.code, codes::FORBIDDEN, "{rew_err:?}");
+    let rew_unauth_ops = rew_err
+        .data
+        .as_ref()
+        .and_then(|d| d["unauthorized_dir_ops"].as_array())
+        .expect("unauthorized_dir_ops array on rewind");
+    assert!(!rew_unauth_ops.is_empty(), "{rew_err:?}");
+
+    assert!(!root.join("target.txt").exists());
+    assert!(!root.join("r1.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("r2.txt")).unwrap(),
+        "rename me\n"
+    );
+
+    drop(daemon);
+}
+
+#[test]
+fn retroactive_chapter_at_lsn_external_ref_log_grep_and_bounds() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::write(root.join("base.txt"), "seed\n").unwrap();
+
+    init_store(&root);
+    std::fs::write(root.join(".sheaf/config.toml"), "[retention]\nhorizon_days = 0\n").unwrap();
+
+    let daemon = spawn_daemon(&root);
+    wait_daemon(&root);
+    call_ok(&root, "reconcile", json!({}));
+
+    std::fs::write(root.join("f1.txt"), "line-alpha\n").unwrap();
+    let rec1 = call_ok(&root, "reconcile", json!({}));
+    let lsn1 = rec1["last_lsn"].as_u64().unwrap();
+
+    let txn_begin_f2 = call_ok(&root, "status", json!({}))["next_lsn"]
+        .as_u64()
+        .unwrap();
+    std::fs::write(root.join("f2.txt"), "turn1-only-marker\n").unwrap();
+    let rec2 = call_ok(&root, "reconcile", json!({}));
+    let lsn2 = rec2["last_lsn"].as_u64().unwrap();
+    let s_f2 = rec2["committed_sheets"][0].as_u64().unwrap();
+
+    std::fs::write(root.join("f1.txt"), "line-beta\n").unwrap();
+    let rec3 = call_ok(&root, "reconcile", json!({}));
+    let lsn3 = rec3["last_lsn"].as_u64().unwrap();
+    assert!(lsn1 < lsn2 && lsn2 < lsn3);
+
+    // Stamp retroactive chapters with external_ref + metadata.
+    let ch1 = call_ok(
+        &root,
+        "chapter",
+        json!({
+            "label": "ch-first",
+            "at_lsn": lsn1,
+            "external_ref": "novelite/turn-1",
+            "metadata": { "agent": "writer" },
+        }),
+    );
+    assert_eq!(ch1["chapter"]["lsn"], json!(lsn1));
+    assert_eq!(ch1["chapter"]["external_ref"], json!("novelite/turn-1"));
+    assert_eq!(
+        ch1["chapter"]["metadata"],
+        json!({ "agent": "writer" })
+    );
+
+    let ch2 = call_ok(
+        &root,
+        "chapter",
+        json!({
+            "label": "ch-second",
+            "at_lsn": lsn2,
+            "external_ref": "novelite/turn-2",
+        }),
+    );
+    assert_eq!(ch2["chapter"]["lsn"], json!(lsn2));
+    assert_eq!(ch2["chapter"]["external_ref"], json!("novelite/turn-2"));
+
+    // Verify unfiltered log + prefix/exact external_ref filters.
+    let log_all = call_ok(&root, "log", json!({ "limit": 200 }));
+    let all_entries = log_all["entries"].as_array().unwrap();
+    let c1_entry = all_entries
+        .iter()
+        .find(|e| e["kind"] == "chapter" && e["label"] == "ch-first")
+        .expect("ch-first in log");
+    assert_eq!(c1_entry["external_ref"], json!("novelite/turn-1"));
+    assert_eq!(c1_entry["metadata"], json!({ "agent": "writer" }));
+    let c2_entry = all_entries
+        .iter()
+        .find(|e| e["kind"] == "chapter" && e["label"] == "ch-second")
+        .expect("ch-second in log");
+    assert_eq!(c2_entry["external_ref"], json!("novelite/turn-2"));
+
+    let log_prefix = call_ok(&root, "log", json!({ "external_ref": "novelite/" }));
+    let prefix_labels: Vec<&str> = log_prefix["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "chapter")
+        .filter_map(|e| e["label"].as_str())
+        .collect();
+    assert!(prefix_labels.contains(&"ch-first"), "{log_prefix}");
+    assert!(prefix_labels.contains(&"ch-second"), "{log_prefix}");
+
+    let log_exact = call_ok(&root, "log", json!({ "external_ref": "novelite/turn-2" }));
+    let exact_labels: Vec<&str> = log_exact["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "chapter")
+        .filter_map(|e| e["label"].as_str())
+        .collect();
+    assert_eq!(exact_labels, vec!["ch-second"]);
+
+    // Verify (start, end] span for ch-first: (lsn1, lsn2] includes f2.txt only.
+    let g_in = call_ok(
+        &root,
+        "grep",
+        json!({ "pattern": "turn1-only-marker", "chapter": "ch-first" }),
+    );
+    assert_eq!(g_in["count"], json!(1), "{g_in}");
+    assert_eq!(g_in["matches"][0]["path"], json!("f2.txt"));
+
+    let g_before = call_ok(
+        &root,
+        "grep",
+        json!({ "pattern": "line-alpha", "chapter": "ch-first" }),
+    );
+    assert_eq!(g_before["count"], json!(0), "lsn1 must be excluded: {g_before}");
+
+    let g_after = call_ok(
+        &root,
+        "grep",
+        json!({ "pattern": "line-beta", "chapter": "ch-first" }),
+    );
+    assert_eq!(g_after["count"], json!(0), "lsn3 must be excluded: {g_after}");
+
+    let undo_dry = call_ok(
+        &root,
+        "undo",
+        json!({ "chapter": "ch-first", "dry_run": true }),
+    );
+    let undo_files = undo_dry["files"].as_array().unwrap();
+    assert_eq!(undo_files.len(), 1, "{undo_dry}");
+    assert_eq!(undo_files[0]["path"], json!("f2.txt"));
+    assert_eq!(undo_files[0]["sheets_off"], json!([s_f2]));
+
+    // Verify future at_lsn and mid-transaction at_lsn reject with INVALID_PARAMS without advancing WAL.
+    let stable_lsn = call_ok(&root, "status", json!({}))["last_lsn"]
+        .as_u64()
+        .unwrap();
+    let future_err = call_err(
+        &root,
+        "chapter",
+        json!({ "label": "too-high", "at_lsn": stable_lsn + 100 }),
+    );
+    assert_eq!(future_err.code, codes::INVALID_PARAMS);
+    assert_eq!(
+        call_ok(&root, "status", json!({}))["last_lsn"],
+        json!(stable_lsn)
+    );
+
+    // Mid-transaction inside f2.txt's creation txn: TxnBegin and Sheet both < DirOp::Link hi.
+    assert_eq!(txn_begin_f2, s_f2 - 1);
+    for mid_lsn in [txn_begin_f2, s_f2] {
+        let mid_err = call_err(
+            &root,
+            "chapter",
+            json!({ "label": "mid-txn", "at_lsn": mid_lsn }),
+        );
+        assert_eq!(mid_err.code, codes::INVALID_PARAMS, "lsn {mid_lsn}: {mid_err:?}");
+        assert_eq!(
+            call_ok(&root, "status", json!({}))["last_lsn"],
+            json!(stable_lsn)
+        );
+    }
+
+    // Multi-file batch via view apply -> test intermediate Sheet LSN strictly inside TxnBegin..hi.
+    let sp_batch = call_ok(
+        &root,
+        "view",
+        json!({ "action": "spawn", "name": "v-batch", "no_git_worktree": true }),
+    );
+    let vb_root = Path::new(sp_batch["view"]["root"].as_str().unwrap()).to_path_buf();
+    std::fs::write(vb_root.join("b1.txt"), "batch-1\n").unwrap();
+    std::fs::write(vb_root.join("b2.txt"), "batch-2\n").unwrap();
+    let pre_apply_lsn = call_ok(&root, "status", json!({}))["last_lsn"]
+        .as_u64()
+        .unwrap();
+    call_ok(&root, "view", json!({ "action": "apply", "name": "v-batch" }));
+    let post_apply_lsn = call_ok(&root, "status", json!({}))["last_lsn"]
+        .as_u64()
+        .unwrap();
+    let log_batch = call_ok(&root, "log", json!({ "limit": 20 }));
+    let mut batch_sheet_lsns: Vec<u64> = log_batch["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| {
+            e["kind"] == "sheet"
+                && e["lsn"].as_u64().is_some_and(|l| l > pre_apply_lsn && l <= post_apply_lsn)
+        })
+        .filter_map(|e| e["lsn"].as_u64())
+        .collect();
+    batch_sheet_lsns.sort_unstable();
+    assert_eq!(batch_sheet_lsns.len(), 2, "{log_batch}");
+    let mid_sheet_err = call_err(
+        &root,
+        "chapter",
+        json!({ "label": "mid-sheet", "at_lsn": batch_sheet_lsns[0] }),
+    );
+    assert_eq!(mid_sheet_err.code, codes::INVALID_PARAMS);
+    assert_eq!(
+        call_ok(&root, "status", json!({}))["last_lsn"],
+        json!(post_apply_lsn)
+    );
+    call_ok(&root, "view", json!({ "action": "finish", "name": "v-batch" }));
+
+    // Post-GC ExpiredReference: f1.txt was edited at lsn1 and lsn3; gc regeneses {s1, s3} and expires historical lsn1 mask.
+    let gc_res = call_ok(&root, "gc", json!({ "horizon_days": 0 }));
+    assert!(
+        gc_res["regeneses_applied"].as_u64().unwrap_or(0) >= 1,
+        "expected regenesis: {gc_res}"
+    );
+    assert!(
+        gc_res["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["path"] == "f1.txt"
+                && f["status"] == "regenesed"
+                && f["horizon_sheets"].as_u64().unwrap_or(0) >= 2),
+        "expected f1.txt regenesis across >= 2 sheets: {gc_res}"
+    );
+
+    let post_gc_lsn = call_ok(&root, "status", json!({}))["last_lsn"]
+        .as_u64()
+        .unwrap();
+    let exp_err = call_err(
+        &root,
+        "chapter",
+        json!({ "label": "expired", "at_lsn": lsn1 }),
+    );
+    assert_eq!(exp_err.code, codes::EXPIRED_REFERENCE, "{exp_err:?}");
+    assert_eq!(
+        call_ok(&root, "status", json!({}))["last_lsn"],
+        json!(post_gc_lsn),
+        "expired chapter refusal must not advance WAL"
+    );
+    assert_eq!(call_ok(&root, "doctor", json!({}))["clean"], json!(true));
+
+    drop(daemon);
+}
+
+#[test]
+fn toggle_and_rewind_plan_token_guards_against_drift() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::write(root.join("seed.txt"), "seed\n").unwrap();
+
+    init_store(&root);
+    let daemon = spawn_daemon(&root);
+    wait_daemon(&root);
+    call_ok(&root, "reconcile", json!({}));
+
+    std::fs::write(root.join("doc.txt"), "v1\n").unwrap();
+    let rec1 = call_ok(&root, "reconcile", json!({}));
+    let lsn1 = rec1["last_lsn"].as_u64().unwrap();
+
+    std::fs::write(root.join("doc.txt"), "v2\n").unwrap();
+    let rec2 = call_ok(&root, "reconcile", json!({}));
+    let s2 = rec2["committed_sheets"][0].as_u64().unwrap();
+
+    // Undo with valid plan_token succeeds.
+    let undo_dry = call_ok(&root, "undo", json!({ "sheets": [s2], "dry_run": true }));
+    let undo_tok = undo_dry["plan_token"].as_str().unwrap().to_owned();
+    assert!(undo_tok.starts_with("tplan-"), "{undo_dry}");
+    call_ok(
+        &root,
+        "undo",
+        json!({ "sheets": [s2], "plan_token": undo_tok }),
+    );
+    assert_eq!(std::fs::read_to_string(root.join("doc.txt")).unwrap(), "v1\n");
+
+    // Dry-run redo captures token, then direct un-reconciled disk write causes DRIFT on execute.
+    let redo_dry = call_ok(&root, "redo", json!({ "sheets": [s2], "dry_run": true }));
+    let redo_tok = redo_dry["plan_token"].as_str().unwrap().to_owned();
+    assert!(redo_tok.starts_with("tplan-"), "{redo_dry}");
+
+    std::fs::write(root.join("doc.txt"), "drifted on disk\n").unwrap();
+    let redo_err = call_err(
+        &root,
+        "redo",
+        json!({ "sheets": [s2], "plan_token": redo_tok }),
+    );
+    assert_eq!(redo_err.code, codes::DRIFT, "{redo_err:?}");
+    assert_eq!(
+        redo_err.data.as_ref().unwrap()["stale_plan"],
+        json!(true),
+        "{redo_err:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("doc.txt")).unwrap(),
+        "drifted on disk\n"
+    );
+    let log_after_drift = call_ok(&root, "log", json!({ "path": "doc.txt" }));
+    let s2_entry = log_after_drift["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "sheet" && e["lsn"] == json!(s2))
+        .expect("s2 in log");
+    assert_eq!(s2_entry["on"], json!(false), "stale redo must not re-enable s2");
+
+    // Rewind with valid plan_token succeeds, while stale token after timeline change fails with DRIFT.
+    std::fs::write(root.join("doc.txt"), "v3\n").unwrap();
+    call_ok(&root, "reconcile", json!({}));
+
+    let rew_dry = call_ok(&root, "rewind", json!({ "lsn": lsn1, "dry_run": true }));
+    let rew_tok = rew_dry["plan_token"].as_str().unwrap().to_owned();
+    assert!(rew_tok.starts_with("tplan-"), "{rew_dry}");
+    call_ok(
+        &root,
+        "rewind",
+        json!({ "lsn": lsn1, "plan_token": rew_tok }),
+    );
+    assert_eq!(std::fs::read_to_string(root.join("doc.txt")).unwrap(), "v1\n");
+
+    std::fs::write(root.join("doc.txt"), "v4\n").unwrap();
+    call_ok(&root, "reconcile", json!({}));
+    let rew_dry2 = call_ok(&root, "rewind", json!({ "lsn": lsn1, "dry_run": true }));
+    let rew_tok2 = rew_dry2["plan_token"].as_str().unwrap().to_owned();
+
+    // Advance timeline independently before executing rewind with rew_tok2.
+    std::fs::write(root.join("other.txt"), "timeline shifted\n").unwrap();
+    let rec_other = call_ok(&root, "reconcile", json!({}));
+    let lsn_before_stale = rec_other["last_lsn"].as_u64().unwrap();
+
+    let rew_err = call_err(
+        &root,
+        "rewind",
+        json!({ "lsn": lsn1, "plan_token": rew_tok2 }),
+    );
+    assert_eq!(rew_err.code, codes::DRIFT, "{rew_err:?}");
+    assert_eq!(
+        rew_err.data.as_ref().unwrap()["stale_plan"],
+        json!(true),
+        "{rew_err:?}"
+    );
+    assert_eq!(std::fs::read_to_string(root.join("doc.txt")).unwrap(), "v4\n");
+    assert_eq!(
+        call_ok(&root, "status", json!({}))["last_lsn"],
+        json!(lsn_before_stale)
+    );
+
+    drop(daemon);
+}
+
+#[test]
+fn hybrid_view_leases_disconnect_and_ttl_expiry() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::write(root.join("seed.txt"), "base\n").unwrap();
+
+    init_store(&root);
+    let daemon = spawn_daemon(&root);
+    wait_daemon(&root);
+    call_ok(&root, "reconcile", json!({}));
+
+    let mut client = PersistentClient::connect(&root).unwrap();
+    let spawn_conn = client
+        .view(&ViewParams {
+            name: Some("leased-conn".into()),
+            no_git_worktree: Some(true),
+            policy: Some("temporary".into()),
+            owner_pid: Some(std::process::id()),
+            lease_id: Some("lease-c1".into()),
+            lease_ttl_s: Some(30),
+            bind_connection: Some(true),
+            disconnect_grace_s: Some(0),
+            ..ViewParams::new("spawn")
+        })
+        .unwrap();
+    let conn_view_root = Path::new(
+        spawn_conn.view.as_ref().unwrap()["root"]
+            .as_str()
+            .unwrap(),
+    )
+    .to_path_buf();
+    std::fs::write(conn_view_root.join("leased_work.txt"), "LEASED_CONN_HISTORY\n").unwrap();
+
+    let orph_active = call_ok(&root, "view", json!({ "action": "orphans" }));
+    let blocked_entry = orph_active["blocked"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"] == "leased-conn")
+        .expect("leased-conn must be blocked while lease active");
+    assert!(
+        blocked_entry["block_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == "owner_lease_active"),
+        "{blocked_entry}"
+    );
+
+    let renewed = client
+        .view(&ViewParams {
+            name: Some("leased-conn".into()),
+            lease_id: Some("lease-c1".into()),
+            lease_ttl_s: Some(30),
+            ..ViewParams::new("renew_lease")
+        })
+        .unwrap();
+    assert_eq!(renewed.lease_id.as_deref(), Some("lease-c1"));
+
+    // Disconnect PersistentClient without killing current test PID.
+    drop(client);
+
+    wait_until(
+        || {
+            let orph = call_ok(&root, "view", json!({ "action": "orphans" }));
+            orph["candidates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| {
+                    v["name"] == "leased-conn"
+                        && v["safe_to_reap"] == json!(true)
+                        && v["owner_liveness"] == json!("alive")
+                })
+        },
+        SETTLE,
+        "leased-conn disconnect grace expiry",
+    );
+
+    let clean_conn = call_ok(
+        &root,
+        "view",
+        json!({ "action": "cleanup", "names": ["leased-conn"] }),
+    );
+    let cleaned = clean_conn["cleaned"].as_array().unwrap();
+    assert_eq!(cleaned.len(), 1, "{clean_conn}");
+    assert_eq!(cleaned[0]["name"], json!("leased-conn"));
+    assert_eq!(cleaned[0]["history_retained"], json!(true));
+    assert!(!conn_view_root.exists());
+
+    let gr = call_ok(
+        &root,
+        "grep",
+        json!({ "pattern": "LEASED_CONN_HISTORY", "history": true }),
+    );
+    assert_eq!(gr["count"], json!(1), "{gr}");
+
+    // TTL expiry without bind_connection while owner_pid remains alive.
+    let spawn_ttl = call_ok(
+        &root,
+        "view",
+        json!({
+            "action": "spawn",
+            "name": "leased-ttl",
+            "no_git_worktree": true,
+            "policy": "temporary",
+            "owner_pid": std::process::id(),
+            "lease_ttl_s": 1,
+            "bind_connection": false,
+        }),
+    );
+    let ttl_view_root = Path::new(spawn_ttl["view"]["root"].as_str().unwrap()).to_path_buf();
+
+    let orph_ttl_active = call_ok(&root, "view", json!({ "action": "orphans" }));
+    assert!(
+        orph_ttl_active["blocked"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["name"] == "leased-ttl"
+                && v["block_reasons"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r == "owner_lease_active")),
+        "{orph_ttl_active}"
+    );
+
+    thread::sleep(Duration::from_millis(1200));
+    wait_until(
+        || {
+            let orph = call_ok(&root, "view", json!({ "action": "orphans" }));
+            orph["candidates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| {
+                    v["name"] == "leased-ttl"
+                        && v["safe_to_reap"] == json!(true)
+                        && v["owner_liveness"] == json!("alive")
+                })
+        },
+        SETTLE,
+        "leased-ttl expiry",
+    );
+
+    let clean_ttl = call_ok(
+        &root,
+        "view",
+        json!({ "action": "cleanup", "names": ["leased-ttl"] }),
+    );
+    assert_eq!(clean_ttl["cleaned"].as_array().unwrap().len(), 1);
+    assert!(!ttl_view_root.exists());
+
+    drop(daemon);
+}
+
+#[test]
+fn reconcile_uniform_result_and_persistent_client_pipelining() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::write(root.join("seed.txt"), "init\n").unwrap();
+
+    init_store(&root);
+    let daemon = spawn_daemon(&root);
+    wait_daemon(&root);
+
+    let mut client = PersistentClient::connect(&root).unwrap();
+
+    std::fs::write(root.join("alpha.txt"), "alpha 1\n").unwrap();
+    std::fs::write(root.join("beta.txt"), "beta 1\n").unwrap();
+    let raw_rec: Value = client
+        .call_method("reconcile", &EmptyParams::default())
+        .unwrap();
+    let rec: ReconcileResult = serde_json::from_value(raw_rec).unwrap();
+    assert_eq!(rec.backend, "watcher");
+    assert!(rec.lsn_before < rec.last_lsn, "{rec:?}");
+    assert!(rec.events > 0, "{rec:?}");
+    assert!(rec.commits > 0, "{rec:?}");
+    assert!(!rec.committed_sheets.is_empty(), "{rec:?}");
+
+    // Pipeline repeated status, chapter, log, diff, and reconcile calls over the same connection.
+    for round in 0..3 {
+        let fname = format!("pipe_{round}.txt");
+        let ch_label = format!("pipe-ch-{round}");
+        std::fs::write(root.join(&fname), format!("round {round}\n")).unwrap();
+
+        let r = client.reconcile().unwrap();
+        assert_eq!(r.backend, "watcher");
+        assert!(r.lsn_before < r.last_lsn, "{r:?}");
+        assert!(r.events > 0, "{r:?}");
+        assert!(r.commits > 0, "{r:?}");
+        assert!(!r.committed_sheets.is_empty(), "{r:?}");
+
+        let st = client.status(&StatusParams::default()).unwrap();
+        assert_eq!(st.last_lsn, r.last_lsn);
+
+        let mut cp = ChapterParams::new(&ch_label);
+        cp.metadata = Some(BTreeMap::from([("round".into(), round.to_string())]));
+        let ch = client.chapter(&cp).unwrap();
+        assert_eq!(ch.chapter.label, ch_label);
+
+        let lg = client.log(&LogParams::default()).unwrap();
+        assert!(
+            lg.entries
+                .iter()
+                .any(|e| e["kind"] == "chapter" && e["label"] == ch_label),
+            "{lg:?}"
+        );
+
+        let df: Value = client.call_method("diff", &DiffParams::default()).unwrap();
+        assert!(
+            df["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["path"] == fname),
+            "{df}"
+        );
+    }
+
+    drop(client);
     drop(daemon);
 }

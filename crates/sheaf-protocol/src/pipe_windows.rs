@@ -20,8 +20,9 @@ use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 
 use crate::{
-    DEADLINE, MAX_ENDPOINT_BYTES, PROTOCOL_VERSION, Request, Response, WindowsEndpoint,
-    endpoint_file_path, read_frame_with_deadline, write_line,
+    DEADLINE, MAX_ENDPOINT_BYTES, Request, Response, WindowsEndpoint, decode_response_line,
+    encode_request_line, endpoint_file_path, read_frame_buffered_with_deadline,
+    read_frame_with_deadline,
 };
 
 fn to_wide_nul(text: &str) -> io::Result<Vec<u16>> {
@@ -105,6 +106,10 @@ impl OverlappedPipe {
             event,
             deadline,
         })
+    }
+
+    fn set_deadline(&mut self, deadline: Instant) {
+        self.deadline = deadline;
     }
 
     fn remaining_ms(&self) -> io::Result<u32> {
@@ -285,20 +290,11 @@ impl Write for OverlappedPipe {
     }
 }
 
-pub fn call(root: &Path, request: &Request) -> io::Result<Response> {
-    call_with_deadline(root, request, DEADLINE)
-}
-
-pub(crate) fn call_with_deadline(
-    root: &Path,
-    request: &Request,
-    budget: Duration,
-) -> io::Result<Response> {
+fn connect_pipe_handle(root: &Path, deadline: Instant) -> io::Result<OwnedHandle> {
     let ep = read_validated_endpoint(root)?;
     let wide_pipe = to_wide_nul(&ep.pipe)?;
-    let deadline = Instant::now() + budget;
 
-    let handle = loop {
+    loop {
         let raw = unsafe {
             CreateFileW(
                 wide_pipe.as_ptr(),
@@ -311,7 +307,9 @@ pub(crate) fn call_with_deadline(
             )
         };
         if raw != INVALID_HANDLE_VALUE {
-            break unsafe { OwnedHandle::from_raw_handle(raw as std::os::windows::io::RawHandle) };
+            return Ok(unsafe {
+                OwnedHandle::from_raw_handle(raw as std::os::windows::io::RawHandle)
+            });
         }
         let err = io::Error::last_os_error();
         match err.raw_os_error().map(|c| c as u32) {
@@ -332,36 +330,86 @@ pub(crate) fn call_with_deadline(
                 let rem_ms = deadline
                     .saturating_duration_since(now)
                     .as_millis()
-                    .min(250)
-                    .max(1) as u32;
+                    .clamp(1, 250) as u32;
                 unsafe { WaitNamedPipeW(wide_pipe.as_ptr(), rem_ms) };
             }
             _ => return Err(err),
         }
-    };
+    }
+}
 
+/// Long-lived Windows named-pipe connection wrapping an [`OwnedHandle`] and a
+/// reusable `OVERLAPPED` event across sequential requests.
+pub struct WindowsPersistentPipe {
+    pipe: OverlappedPipe,
+    read_buf: Vec<u8>,
+}
+
+/// Platform-neutral alias for [`WindowsPersistentPipe`].
+pub type PersistentPipe = WindowsPersistentPipe;
+
+impl WindowsPersistentPipe {
+    /// Connects to the Windows named pipe advertised at `root` under [`DEADLINE`].
+    pub fn connect(root: &Path) -> io::Result<Self> {
+        let deadline = Instant::now() + DEADLINE;
+        let handle = connect_pipe_handle(root, deadline)?;
+        let pipe = OverlappedPipe::new(handle, deadline)?;
+        Ok(Self {
+            pipe,
+            read_buf: Vec::new(),
+        })
+    }
+
+    /// Sends one request and reads its response over the open pipe connection,
+    /// resetting the [`DEADLINE`] budget per call.
+    pub fn call(&mut self, request: &Request) -> io::Result<Response> {
+        self.call_with_deadline(request, DEADLINE)
+    }
+
+    pub(crate) fn call_with_deadline(
+        &mut self,
+        request: &Request,
+        budget: Duration,
+    ) -> io::Result<Response> {
+        let deadline = Instant::now() + budget;
+        self.pipe.set_deadline(deadline);
+        let wire = encode_request_line(request)?;
+        self.pipe.write_all(&wire)?;
+        self.pipe.flush()?;
+
+        let line = read_frame_buffered_with_deadline(&mut self.pipe, &mut self.read_buf, deadline)?;
+        let response = decode_response_line(&line)?;
+        if response.id != request.id {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "response id mismatch: expected {}, got {}",
+                    request.id, response.id
+                ),
+            ));
+        }
+        Ok(response)
+    }
+}
+
+pub fn call(root: &Path, request: &Request) -> io::Result<Response> {
+    call_with_deadline(root, request, DEADLINE)
+}
+
+pub(crate) fn call_with_deadline(
+    root: &Path,
+    request: &Request,
+    budget: Duration,
+) -> io::Result<Response> {
+    let deadline = Instant::now() + budget;
+    let handle = connect_pipe_handle(root, deadline)?;
     let mut pipe = OverlappedPipe::new(handle, deadline)?;
-    let frame = serde_json::to_vec(request)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-    write_line(&mut pipe, &frame)?;
+    let wire = encode_request_line(request)?;
+    pipe.write_all(&wire)?;
+    pipe.flush()?;
 
     let line = read_frame_with_deadline(&mut pipe, deadline)?;
-    let response: Response = serde_json::from_slice(&line).map_err(|err| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("malformed control response: {err}"),
-        )
-    })?;
-    if response.version != PROTOCOL_VERSION {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "protocol version mismatch: daemon answered version {} but this client speaks {}",
-                response.version, PROTOCOL_VERSION
-            ),
-        ));
-    }
-    Ok(response)
+    decode_response_line(&line)
 }
 
 #[cfg(test)]

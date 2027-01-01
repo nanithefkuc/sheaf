@@ -497,8 +497,8 @@ fn entry_parents(dag: &FileDag, members: &Mask) -> Mask {
 ///
 /// `retained` are the caller's retained masks (§3.8.3): live View masks,
 /// Branch masks, and masks at pinned or recent Chapters. `chapter_lsns` are
-/// Chapter boundary Lsns; a boundary strictly between `min(R)` and `max(R)`
-/// is refused unless `merge_chapters` is set.
+/// Chapter boundary Lsns; a boundary in `[min(R), max(R))` (separating members
+/// under `(start, end]` chapter spans) is refused unless `merge_chapters` is set.
 ///
 /// The returned refusals are ordered by precondition, then by ascending
 /// SheetId (and retained-mask index).
@@ -628,14 +628,14 @@ pub fn check_compaction(
         exposure(CompactSite::Parents(sheet.id), &sheet.parents, &mut refusals);
     }
 
-    // (e) Chapter boundaries strictly inside R's Lsn span.
+    // (e) Chapter boundaries separating members of R under `(start, end]` spans.
     if !merge_chapters {
         let min = members.min().expect("checked non-empty");
         let max = members.max().expect("checked non-empty");
         let mut boundaries: Vec<Lsn> = chapter_lsns
             .iter()
             .copied()
-            .filter(|lsn| min < *lsn && *lsn < max)
+            .filter(|lsn| min <= *lsn && *lsn < max)
             .collect();
         boundaries.sort_unstable();
         boundaries.dedup();

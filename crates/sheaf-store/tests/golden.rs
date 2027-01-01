@@ -23,8 +23,8 @@ use sheaf_core::txn::{DirPlan, DirStep, FileImage, FilePlan, MaterializeStep, Tx
 use sheaf_store::format::{FormatVersion, read_format};
 use sheaf_store::fs::RealFs;
 use sheaf_store::record::{
-    ConsumeBy, DriftImage, Record, RecordKind, ViewGitMode, ViewLifecycleState, ViewMetaRecord,
-    ViewPolicy, ViewVerificationRecord, ViewWorkerRecord,
+    AnnotationRecord, AnnotationTarget, ConsumeBy, DriftImage, Record, RecordKind, ViewGitMode,
+    ViewLifecycleState, ViewMetaRecord, ViewPolicy, ViewVerificationRecord, ViewWorkerRecord,
 };
 use sheaf_store::wal::{
     BATCH_HEADER_LEN, BatchEncoding, Compression, RawSegment, SEGMENT_HEADER_LEN, WalOptions,
@@ -371,6 +371,13 @@ fn golden_records() -> Vec<Record> {
                 timed_out: false,
             }),
             lifecycle_state: ViewLifecycleState::Active,
+        }),
+        Record::Annotation(AnnotationRecord {
+            target: AnnotationTarget::Chapter(7),
+            external_ref: Some("turn-1".to_owned()),
+            metadata: [("source".to_owned(), "test".to_owned())]
+                .into_iter()
+                .collect(),
         }),
     ]
 }
