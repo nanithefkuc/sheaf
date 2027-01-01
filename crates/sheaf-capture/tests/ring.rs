@@ -381,3 +381,51 @@ fn foreign_files_are_never_touched() {
     assert!(ring_dir.join(format!("{legacy_stem}.data")).exists());
     assert!(!entry_path(&ring_dir, Path::new("good.log")).exists());
 }
+
+#[test]
+fn identical_inserts_dedup_get_avoids_disk_rewrite_and_coalesce_batches_updates() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut opts = ring_opts(4096, 1024);
+    opts.volatile_coalesce_ms = 80;
+    let mut ring = ring_in(dir.path(), opts);
+
+    // First insert writes immediately.
+    ring.insert(Path::new(".env"), b"A=1").unwrap();
+    let s1 = ring.io_stats();
+    assert_eq!(s1.inserts_written, 1);
+    assert_eq!(s1.inserts_dedup, 0);
+
+    // Identical re-insert skips disk write completely.
+    ring.insert(Path::new(".env"), b"A=1").unwrap();
+    let s2 = ring.io_stats();
+    assert_eq!(s2.inserts_written, 1);
+    assert_eq!(s2.inserts_dedup, 1);
+
+    // get() does NOT rewrite or sync the envelope on disk.
+    assert_eq!(ring.get(Path::new(".env")).unwrap().unwrap(), b"A=1");
+    assert_eq!(ring.io_stats().inserts_written, 1);
+
+    // Rapid updates within coalesce_ms stay buffered in RAM.
+    ring.insert(Path::new(".env"), b"A=2").unwrap();
+    ring.insert(Path::new(".env"), b"A=3").unwrap();
+    ring.insert(Path::new(".env"), b"A=4").unwrap();
+    assert_eq!(
+        ring.io_stats().inserts_written,
+        1,
+        "rapid updates inside coalesce window should buffer in RAM"
+    );
+
+    // After the window elapses, flush_coalesced writes only the latest image once.
+    thread::sleep(Duration::from_millis(95));
+    let flushed = ring.flush_coalesced().unwrap();
+    assert_eq!(flushed, 1);
+    assert_eq!(ring.io_stats().inserts_written, 2);
+    assert_eq!(ring.get(Path::new(".env")).unwrap().unwrap(), b"A=4");
+
+    // Reopening a persisted ring suppresses identical startup re-inserts too.
+    drop(ring);
+    let mut ring2 = ring_in(dir.path(), ring_opts(4096, 1024));
+    ring2.insert(Path::new(".env"), b"A=4").unwrap();
+    assert_eq!(ring2.io_stats().inserts_written, 0);
+    assert_eq!(ring2.io_stats().inserts_dedup, 1);
+}

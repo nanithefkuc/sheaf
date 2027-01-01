@@ -79,6 +79,7 @@ use sheaf_core::ids::{DirOpId, Lsn, SheetId, TxnId};
 
 use crate::fs::{Fs, PublishMode, ensure_dir_durable, publish_file};
 use crate::highwater::{Highwater, HighwaterError, Watermark, WatermarkSlot};
+use crate::metrics::StoreIoMetrics;
 use crate::record::{EncodedRecord, Record, RecordCodec, RecordError};
 
 /// First Lsn of a store. Lsn 0 is reserved (no record).
@@ -413,6 +414,7 @@ pub struct WalWriter {
     /// appended since the last drain — never a second full-history cache.
     published: Vec<WalRecord>,
     poisoned: bool,
+    metrics: Arc<StoreIoMetrics>,
 }
 
 impl WalWriter {
@@ -512,6 +514,7 @@ impl WalWriter {
             staged: Vec::new(),
             published: Vec::new(),
             poisoned: false,
+            metrics: Arc::new(StoreIoMetrics::default()),
         };
         Ok((
             writer,
@@ -521,6 +524,12 @@ impl WalWriter {
                 unacknowledged,
             },
         ))
+    }
+
+    /// Attaches shared store I/O metrics to this writer and its watermark.
+    pub fn set_metrics(&mut self, metrics: Arc<StoreIoMetrics>) {
+        self.highwater.set_metrics(Arc::clone(&metrics));
+        self.metrics = metrics;
     }
 
     /// The Lsn the next record will receive. Build records with consecutive
@@ -542,6 +551,16 @@ impl WalWriter {
     /// The write cap (`storage.max_batch_bytes`) this writer enforces.
     pub fn max_batch_bytes(&self) -> u64 {
         self.opts.max_batch_bytes
+    }
+
+    /// True when the writer has appended batches awaiting a `sync()` barrier.
+    pub fn has_pending_sync(&self) -> bool {
+        self.dirty || self.pending.is_some()
+    }
+
+    /// True when a prior I/O failure poisoned this writer.
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
     }
 
     /// The valid-but-unacknowledged frames found at open, for adoption.
@@ -800,6 +819,7 @@ impl WalWriter {
                     self.poisoned = true;
                     return Err(err.into());
                 }
+                self.metrics.record_wal_segment_sync();
                 self.dirty = false;
             }
             self.segment_seq += 1;
@@ -832,6 +852,7 @@ impl WalWriter {
             self.poisoned = true;
             return Err(err.into());
         }
+        self.metrics.record_wal_append(raw_len, batch.len() as u64);
 
         self.next_lsn = end;
         self.segment_len += batch.len() as u64;
@@ -871,7 +892,10 @@ impl WalWriter {
         let path = segment_path(&self.dir, self.segment_seq);
         if self.segment_exists && self.dirty {
             match self.fs.sync_file(&path) {
-                Ok(()) => self.dirty = false,
+                Ok(()) => {
+                    self.metrics.record_wal_segment_sync();
+                    self.dirty = false;
+                }
                 Err(err) => {
                     self.poisoned = true;
                     return Err(err.into());
@@ -1014,6 +1038,20 @@ impl WalReader {
     /// otherwise [`FIRST_LSN`].
     pub fn read_all(&self) -> ReadOutcome {
         self.read_from(self.first_lsn)
+    }
+
+    /// Reads every valid record up to the durably acknowledged `HIGHWATER`
+    /// watermark (filtering out any valid-but-unacknowledged group-commit
+    /// frames still in flight past `acked_last_lsn`). Ordinary read-only
+    /// readers (`ReadOnlyStore`) use this so in-flight group commits never
+    /// become visible before acknowledgement; crash/forensic callers use
+    /// [`WalReader::read_all`].
+    pub fn read_acknowledged(&self) -> ReadOutcome {
+        let mut outcome = self.read_all();
+        if let Some(slot) = self.watermark {
+            outcome.records.retain(|r| r.lsn <= slot.acked_last_lsn);
+        }
+        outcome
     }
 
     /// Reads records starting at `from` through the end of the readable WAL.

@@ -103,6 +103,8 @@ impl Runtime {
         params: &Value,
         conn_id: Option<u64>,
     ) -> Result<Value, sheaf_protocol::RpcError> {
+        #[cfg(target_os = "linux")]
+        self.drain_fuse_sink_opts(true);
         match method {
             "status" => self.method_status(params),
             "log" => self.method_log(params),
@@ -282,6 +284,15 @@ impl Runtime {
                 "pid": std::process::id(),
                 "uptime_s": self.started().elapsed().as_secs(),
                 "single_writer": true,
+            },
+            "storage_io": {
+                "store": self.store().io_stats(),
+                "views": {
+                    "materialize_files": crate::view_mgr::view_io_stats().view_materialize_files,
+                    "materialize_bytes": crate::view_mgr::view_io_stats().view_materialize_bytes,
+                    "verify_scratch_files": crate::view_mgr::view_io_stats().verify_scratch_files,
+                    "verify_scratch_bytes": crate::view_mgr::view_io_stats().verify_scratch_bytes,
+                },
             },
         }))
     }
@@ -1540,6 +1551,9 @@ impl Runtime {
             .store_mut()
             .gc(dry_run, params.horizon_days, refs::now_ns())
             .map_err(store_error_to_rpc)?;
+        if !dry_run {
+            let _ = crate::view_mgr::gc_all_unused_lower_snapshots(self.store());
+        }
         Ok(views::gc_report_json(self.root(), &report))
     }
 
@@ -1873,6 +1887,7 @@ impl Runtime {
                 self.mutation_barrier()?;
                 let opts = crate::view_mgr::SpawnViewOpts {
                     no_git_worktree: params.no_git_worktree.unwrap_or(false),
+                    no_git_worktree_explicit: params.no_git_worktree,
                     policy,
                     purpose: params.purpose.clone(),
                     owner_session: params.session.clone(),
@@ -2370,9 +2385,59 @@ impl Runtime {
                     .get(name)
                     .cloned()
                     .ok_or_else(|| invalid_params(format!("unknown view {name:?}"), None))?;
-                // Sync any edited files in the View directory into its View timeline first.
-                crate::view_mgr::sync_view(self.store_mut(), &meta, &caller_actor)
+
+                // Opt-in deferred capture policy (RAM Views only, default off):
+                // - Sheet/OpGroup selectors require explicit `promote` first if RAM edits exist.
+                // - Dry-run previews directly from RAM with ZERO WAL writes.
+                // - Real apply syncs only selected paths (or whole view) right before integration.
+                if meta.capture_policy == "deferred" {
+                    let has_sheet_selector = params.sheets.as_ref().is_some_and(|s| !s.is_empty())
+                        || params.op_groups.as_ref().is_some_and(|g| !g.is_empty());
+                    if has_sheet_selector {
+                        let insp = crate::view_mgr::inspect_view_disk_state(self.store(), &meta);
+                        if !insp.pending_capture_paths.is_empty() {
+                            return Err(invalid_params(
+                                format!(
+                                    "deferred view {:?} has uncaptured RAM edits; run view action \"promote\" before selecting by sheet or op_group, or apply by path",
+                                    meta.name
+                                ),
+                                None,
+                            ));
+                        }
+                    }
+                    let path_filters: Vec<RelPath> = params
+                        .paths
+                        .as_deref()
+                        .unwrap_or(&[])
+                        .iter()
+                        .map(|p| {
+                            RelPath::new(p)
+                                .map_err(|err| invalid_params(format!("invalid path {p:?}: {err}"), None))
+                        })
+                        .collect::<Result<_, _>>()?;
+                    if dry_run && params.hunks.as_ref().is_none_or(|h| h.is_empty()) {
+                        let preview = crate::view_mgr::preview_deferred_view_apply(
+                            self.store(),
+                            &meta,
+                            &path_filters,
+                            &self.dirty_buffers,
+                        )
+                        .map_err(|msg| internal(msg))?;
+                        return Ok(preview);
+                    }
+                    let filter_slice = (!path_filters.is_empty()).then_some(path_filters.as_slice());
+                    crate::view_mgr::sync_view_filtered(
+                        self.store_mut(),
+                        &meta,
+                        &caller_actor,
+                        filter_slice,
+                    )
                     .map_err(|msg| internal(msg))?;
+                } else {
+                    // Normal mode: sync any edited files in the View directory into its View timeline first.
+                    crate::view_mgr::sync_view(self.store_mut(), &meta, &caller_actor)
+                        .map_err(|msg| internal(msg))?;
+                }
 
                 let req = crate::view_mgr::SelectiveApplyRequest {
                     paths: params.paths.clone(),
@@ -2569,9 +2634,77 @@ impl Runtime {
                 });
                 Ok(res)
             }
+            "restore" => {
+                if self.stats().commit_uncertain {
+                    return Err(store_uncertain_error());
+                }
+                let name = params
+                    .name
+                    .as_deref()
+                    .ok_or_else(|| invalid_params("view restore requires `name`", None))?;
+                self.mutation_barrier()?;
+                let (meta, restored) = crate::view_mgr::restore_view_backing(self.store_mut(), name)
+                    .map_err(|msg| invalid_params(msg, None))?;
+                Ok(json!({
+                    "root": root_json(self.root()),
+                    "action": "restore",
+                    "restored": restored,
+                    "view": meta.to_json(),
+                }))
+            }
+            "promote" => {
+                if self.stats().commit_uncertain {
+                    return Err(store_uncertain_error());
+                }
+                let name = params
+                    .name
+                    .as_deref()
+                    .ok_or_else(|| invalid_params("view promote requires `name`", None))?;
+                self.mutation_barrier()?;
+                let views = crate::view_mgr::active_views(self.store().records());
+                let meta = views
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| invalid_params(format!("unknown view {name:?}"), None))?;
+                crate::view_mgr::promote_deferred_view(self.store_mut(), &meta, &caller_actor)
+                    .map_err(|msg| internal(msg))
+            }
+            "discard" => {
+                if self.stats().commit_uncertain {
+                    return Err(store_uncertain_error());
+                }
+                let name = params
+                    .name
+                    .as_deref()
+                    .ok_or_else(|| invalid_params("view discard requires `name`", None))?;
+                self.mutation_barrier()?;
+                let now_mono = Instant::now();
+                let (store, dirty, view_leases) = self.view_mut_ctx();
+                let (vid, res) = crate::view_mgr::discard_view(
+                    store,
+                    name,
+                    params.session.as_deref(),
+                    dirty,
+                    view_leases,
+                    now_mono,
+                    params.force.unwrap_or(false),
+                    params.allow_foreign_owner.unwrap_or(false),
+                )?;
+                self.trigram_index.drop_view(vid);
+                self.view_leases.remove(name);
+                let lsn_now = self.store().timeline().last_lsn();
+                self.emit_stream_event("view_drop", Some(lsn_now), || {
+                    json!({
+                        "name": name,
+                        "view_id": vid,
+                        "reason": "discard",
+                    })
+                });
+                Ok(res)
+            }
             other => Err(invalid_params(
                 format!(
-                    "unknown view action {other:?}; expected list, spawn, refresh, diff, exec, apply, drop, session_summary, attach_worker, detach_worker, finish, abandon, orphans, cleanup, or renew_lease"
+                    "unknown view action {other:?}; expected list, spawn, refresh, restore, promote, discard, diff, exec, apply, drop, session_summary, attach_worker, detach_worker, finish, abandon, orphans, cleanup, or renew_lease"
                 ),
                 None,
             )),
@@ -2605,7 +2738,18 @@ impl Runtime {
                 .get(vname)
                 .cloned()
                 .ok_or_else(|| invalid_params(format!("unknown view {vname:?}"), None))?;
-            if meta.root.is_dir() {
+            if meta.is_backing_missing() {
+                return Err(sheaf_protocol::RpcError {
+                    code: codes::IO.to_owned(),
+                    message: format!(
+                        "view backing {} is missing; run 'sheaf view restore {}' to rematerialize from WAL history",
+                        meta.root.display(),
+                        meta.name
+                    ),
+                    data: None,
+                });
+            }
+            if meta.capture_policy != "deferred" {
                 crate::view_mgr::sync_view(self.store_mut(), &meta, "human")
                     .map_err(|msg| internal(msg))?;
             }
@@ -3256,6 +3400,9 @@ impl Runtime {
         let params: DiscardParams = parse_params(params)?;
         let count = params.count.unwrap_or(usize::MAX);
         let discarded = self.pending.discard_oldest(count);
+        if !discarded.is_empty() {
+            self.poll_retry.on_success();
+        }
         let events: Vec<Value> = discarded
             .iter()
             .map(|retained| {

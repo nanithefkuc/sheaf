@@ -61,6 +61,7 @@ use crate::fs::{Fs, ensure_dir_durable, os_str_to_bytes, write_new_durable};
 use crate::generation::{self, GenerationError, GenerationHeader};
 use crate::highwater::{Highwater, Watermark};
 use crate::materialize::MaterializeError;
+use crate::metrics::{StoreIoMetrics, StoreIoSnapshot};
 use crate::observations::{Observation, ObservationLog};
 use crate::profile::{PROFILE_FILE, StoreProfile};
 use crate::record::{
@@ -159,6 +160,14 @@ pub struct Store {
     /// The authoritative replay-record stream, retained for inspection and GC
     /// root computation.
     records: Vec<crate::wal::WalRecord>,
+    metrics: Arc<StoreIoMetrics>,
+    /// Number of single-frame capture transactions currently staged in the WAL
+    /// awaiting the next group-commit `flush_group_commit()` barrier.
+    group_pending_txns: u64,
+    /// When `true`, [`Store::commit`] routes eligible single-frame captures
+    /// through [`Store::commit_deferred_capture`] so callers can coalesce
+    /// multiple independent captures behind one `flush_group_commit()` barrier.
+    in_capture_group: bool,
 }
 
 impl std::fmt::Debug for Store {
@@ -212,7 +221,8 @@ impl Store {
             return Err(StoreError::RepairRequired);
         }
         let store_id = load_or_create_store_id(&*fs, &sheaf)?;
-        let blobs = BlobStore::open(fs.clone(), gen_dir.join("blobs"));
+        let metrics = Arc::new(StoreIoMetrics::default());
+        let blobs = BlobStore::open(fs.clone(), gen_dir.join("blobs")).with_metrics(metrics.clone());
         let worktree = Worktree::new(fs.clone(), root.clone());
         let staging = Staging::new(fs.clone(), root.clone());
 
@@ -221,6 +231,7 @@ impl Store {
         // a damaged watermark.
         let (mut writer, report) =
             WalWriter::open_at(fs.clone(), &wal_dir, options.clone(), generation.suffix_start_lsn)?;
+        writer.set_metrics(metrics.clone());
         adopt_unacknowledged(&blobs, &mut writer, &report)?;
 
         // Reconstruct the complete replay stream (snapshot base + WAL suffix)
@@ -296,7 +307,7 @@ impl Store {
         replay(&mut timeline, &records, &blobs, &mut observations)?;
         let recovery_actor = timeline.intern_actor("recovery");
 
-        let executor = Executor::new(
+        let mut executor = Executor::new(
             fs.clone(),
             writer,
             blobs.clone(),
@@ -306,6 +317,7 @@ impl Store {
             store_id,
             generation.id,
         );
+        executor.set_metrics(metrics.clone());
         let mut store = Store {
             fs,
             root,
@@ -324,6 +336,9 @@ impl Store {
             recovery_actor,
             config,
             records,
+            metrics,
+            group_pending_txns: 0,
+            in_capture_group: false,
         };
         // Initial drain/reset of the writer's published-record delta: the
         // writer may carry rows (adopted frames, recovery-appended commits)
@@ -454,9 +469,129 @@ impl Store {
         move |path: &RelPath| observe_file(&*fs, &root, path)
     }
 
-    /// Executes `planned` and applies it to the timeline.
+    /// Executes `planned` and applies it to the timeline. When capture-group
+    /// mode is active ([`Store::set_capture_group_mode`]), eligible
+    /// single-frame captures stage in the WAL until [`Store::flush_group_commit`].
     pub fn commit(&mut self, planned: Planned) -> Result<ExecReport, StoreError> {
-        self.commit_observed(planned, &[], Vec::new())
+        if self.in_capture_group {
+            self.commit_deferred_capture(planned)
+        } else {
+            self.commit_observed(planned, &[], Vec::new())
+        }
+    }
+
+    /// Enables or disables capture-group staging for [`Store::commit`].
+    /// Callers MUST follow a `set_capture_group_mode(true)` section with
+    /// `set_capture_group_mode(false)` and [`Store::flush_group_commit`]
+    /// before acknowledging deliveries.
+    pub fn set_capture_group_mode(&mut self, enabled: bool) {
+        self.in_capture_group = enabled;
+    }
+
+    /// Stages a non-materializing capture transaction into the current group
+    /// commit without syncing the WAL immediately (when `[storage].fsync = "batch"`).
+    /// Sequential captures in the same group plan against the updated working
+    /// timeline without cloning `Timeline`; call [`Store::flush_group_commit`]
+    /// to run the single shared durability barrier before acknowledging
+    /// deliveries. Non-eligible or `fsync = "always"` plans flush any prior
+    /// group first and commit synchronously.
+    pub fn commit_deferred_capture(&mut self, planned: Planned) -> Result<ExecReport, StoreError> {
+        let eligible = self.config.storage.fsync != "always"
+            && planned.plan.kind == TxnKind::Capture
+            && planned.plan.writes.is_empty()
+            && planned.plan.dirs.is_empty();
+        if !eligible {
+            self.flush_group_commit()?;
+            return self.commit(planned);
+        }
+        let records: Vec<Record> = planned.records().into_iter().map(record_of).collect();
+        match self.executor.append_single_frame_capture_unsynced(
+            &planned.plan,
+            &records,
+            &planned.blobs,
+        ) {
+            Ok(Some(report)) => {
+                if let Err(err) = self.timeline.commit_planned(planned, &self.blobs) {
+                    self.rollback_unflushed_timeline();
+                    return Err(err.into());
+                }
+                self.group_pending_txns += 1;
+                // Under FsyncPolicy::Always (shouldn't happen here) or if sync
+                // already published records, drain immediately.
+                if !self.executor.wal_has_pending_sync() {
+                    self.records
+                        .extend(self.executor.take_published_records());
+                    self.group_pending_txns = 0;
+                }
+                Ok(report)
+            }
+            Ok(None) => {
+                self.flush_group_commit()?;
+                self.commit(planned)
+            }
+            Err(err) => {
+                if self.executor.wal_is_poisoned() {
+                    self.rollback_unflushed_timeline();
+                }
+                Err(err.into())
+            }
+        }
+    }
+
+    /// Number of capture transactions currently staged awaiting a group-commit
+    /// durability barrier.
+    pub fn pending_group_txns(&self) -> u64 {
+        self.group_pending_txns
+    }
+
+    /// Flushes all staged group-commit capture transactions through one WAL
+    /// segment fsync + one `HIGHWATER` acknowledgement. On I/O failure,
+    /// reconstructs the in-memory timeline back to the last durably published
+    /// `self.records` so unacknowledged speculative state never leaks.
+    pub fn flush_group_commit(&mut self) -> Result<u64, StoreError> {
+        let count = self.group_pending_txns;
+        if count == 0 && !self.executor.wal_has_pending_sync() {
+            return Ok(0);
+        }
+        match self.executor.sync_wal(count) {
+            Ok(()) => {
+                self.records
+                    .extend(self.executor.take_published_records());
+                self.group_pending_txns = 0;
+                Ok(count)
+            }
+            Err(err) => {
+                self.group_pending_txns = 0;
+                self.rollback_unflushed_timeline();
+                Err(err.into())
+            }
+        }
+    }
+
+    /// Rebuilds the in-memory `Timeline` from `self.records` (the last durably
+    /// acknowledged WAL state) if a group-commit sync fails.
+    fn rollback_unflushed_timeline(&mut self) {
+        self.group_pending_txns = 0;
+        let mut fresh = Timeline::new();
+        if let Ok(actor_records) = actors::load(&*self.fs, &self.sheaf) {
+            let _ = actors::restore(&mut fresh, &actor_records);
+        }
+        let mut obs = ObservationLog::default();
+        if replay(&mut fresh, &self.records, &self.blobs, &mut obs).is_ok() {
+            self.recovery_actor = fresh.intern_actor("recovery");
+            self.timeline = fresh;
+            self.observations = obs;
+        }
+    }
+
+    /// Point-in-time snapshot of WAL, `HIGHWATER`, blob, and transaction I/O counters.
+    pub fn io_stats(&self) -> StoreIoSnapshot {
+        self.metrics.snapshot()
+    }
+
+    /// Shared handle to this store's atomic I/O counters.
+    pub fn io_metrics(&self) -> Arc<StoreIoMetrics> {
+        Arc::clone(&self.metrics)
     }
 
     /// Executes `planned` together with `extras` and `Consume` records in one
@@ -480,6 +615,7 @@ impl Store {
         consumes: &[(Lsn, ConsumeBy)],
         mut extras: Vec<Record>,
     ) -> Result<ExecReport, StoreError> {
+        self.flush_group_commit()?;
         // §5.1: a rewind abandons its pre-rewind state. Retain it as a branch
         // named `tip-<state_lsn>` in the SAME transaction, appended after the
         // planned records so their ids do not shift. An existing tip stays
@@ -540,6 +676,7 @@ impl Store {
     /// confirmation before anything is published, so a durable record never
     /// names a sheet replay cannot resolve.
     pub fn confirm_op_group(&mut self, sheets: Vec<SheetId>) -> Result<OpGroupId, StoreError> {
+        self.flush_group_commit()?;
         for &sheet in &sheets {
             if self.timeline.sheet_file(sheet).is_none() {
                 return Err(StoreError::Timeline(TimelineError::UnknownSheet(sheet)));
@@ -645,6 +782,7 @@ impl Store {
         external_ref: Option<String>,
         metadata: BTreeMap<String, String>,
     ) -> Result<Chapter, StoreError> {
+        self.flush_group_commit()?;
         if let Some(target) = at_lsn {
             let last_lsn = self.timeline.last_lsn();
             if target > last_lsn {
@@ -736,6 +874,7 @@ impl Store {
             Some(lsn) => self.timeline.branch_snapshot_at(view_id, name.to_owned(), lsn)?,
             None => self.timeline.branch_snapshot(view_id, name.to_owned())?,
         };
+        self.flush_group_commit()?;
         self.executor
             .publish(&[Record::Branch {
                 branch: branch.clone(),
@@ -756,6 +895,7 @@ impl Store {
             return Ok(None);
         };
         branch.name = to.to_owned();
+        self.flush_group_commit()?;
         self.executor.publish(&[
             Record::Branch {
                 branch: branch.clone(),
@@ -776,6 +916,7 @@ impl Store {
         if !self.timeline.branches().contains_key(name) {
             return Ok(false);
         }
+        self.flush_group_commit()?;
         self.executor.publish(&[Record::BranchDelete {
             name: name.to_owned(),
         }])?;
@@ -790,6 +931,7 @@ impl Store {
         if records.is_empty() {
             return Err(StoreError::Wal(WalError::EmptyBatch));
         }
+        self.flush_group_commit()?;
         let first_lsn = self.next_lsn();
         let res = self.executor.publish(records);
         let published = self.executor.take_published_records();
@@ -1405,9 +1547,11 @@ impl ReadOnlyStore {
         let blobs = BlobStore::open(fs.clone(), gen_dir.join("blobs"));
 
         // Read-only scan: no writer, so no torn-tail repair or truncation.
+        // Stop at the durably acknowledged HIGHWATER boundary so in-flight
+        // group-commit frames never leak into read-only views.
         let (reader, _) =
             WalReader::open_at(fs.clone(), &wal_dir, options, generation.suffix_start_lsn)?;
-        let outcome = reader.read_all();
+        let outcome = reader.read_acknowledged();
         let wal_records = outcome.records;
         let records = replay_base(&fs, &wal_dir, &wal_records, generation.suffix_start_lsn)?;
 

@@ -368,3 +368,191 @@ fn remove_txn_leaves_no_staging_dir_and_reopen_cleans_committed_expect_slots() {
     assert!(!root.join(format!("{STAGING_PREFIX}{}", r_remove.txn)).exists());
     assert!(staging.slot_path(r1.txn, 0).exists());
 }
+
+#[test]
+fn capture_lookahead_and_single_frame_cuts_syncs_from_six_to_two() {
+    use sheaf_core::dirop::RelPath;
+    use sheaf_store::Store;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut store = Store::init(Arc::new(RealFs), root).unwrap();
+    let actor = store.intern_actor("agent").unwrap();
+    let rel = RelPath::new("notes.txt").unwrap();
+
+    // Seed initial file (first reserve triggers one HIGHWATER reservation sync).
+    std::fs::write(root.join("notes.txt"), b"v0\n").unwrap();
+    let ctx = store.plan_ctx();
+    let p0 = store
+        .timeline()
+        .plan_capture(0, &rel, b"v0\n", false, 0o644, actor, None, None, &ctx)
+        .unwrap();
+    store.commit(p0).unwrap();
+
+    // Reset counters after initial reservation and measure 50 steady-state edits.
+    store.io_metrics().reset();
+    for i in 1..=50u32 {
+        let body = format!("line {i}\n");
+        std::fs::write(root.join("notes.txt"), body.as_bytes()).unwrap();
+        let ctx = store.plan_ctx();
+        let planned = store
+            .timeline()
+            .plan_capture(
+                0,
+                &rel,
+                body.as_bytes(),
+                false,
+                0o644,
+                actor,
+                None,
+                None,
+                &ctx,
+            )
+            .unwrap();
+        store.commit(planned).unwrap();
+    }
+
+    let io = store.io_stats();
+    assert_eq!(io.single_frame_txns, 50, "all 50 captures must use single-frame path");
+    assert_eq!(io.two_frame_txns, 0);
+    assert_eq!(
+        io.highwater_reserve_syncs, 0,
+        "lookahead reservation must avoid steady-state reserve syncs"
+    );
+    assert_eq!(io.wal_segment_syncs, 50);
+    assert_eq!(io.highwater_ack_syncs, 50);
+    assert_eq!(
+        io.total_wal_and_hw_syncs(),
+        100,
+        "50 captures must take 100 WAL+HIGHWATER syncs (2/capture), down from 300"
+    );
+
+    // Reopen and verify full integrity + exact final projection.
+    drop(store);
+    let reopened = Store::open(Arc::new(RealFs), root).unwrap();
+    let report = verify(Arc::new(RealFs), reopened.gen_dir(), &WalOptions::default());
+    assert!(report.is_clean(), "doctor problems: {:?}", report.problems);
+    let ps = reopened.timeline().path_state(0).unwrap();
+    let fid = ps
+        .iter()
+        .find(|(_, e)| e.path == rel)
+        .map(|(f, _)| f)
+        .unwrap();
+    let mask = reopened.timeline().mask(0, fid).unwrap();
+    let resolved = reopened
+        .timeline()
+        .resolve_mask(fid, &mask, reopened.blobs())
+        .unwrap();
+    assert_eq!(resolved.bytes, b"line 50\n");
+}
+
+#[test]
+fn group_commit_batches_fifty_captures_into_two_syncs_and_hides_unacked_from_readonly() {
+    use sheaf_core::dirop::RelPath;
+    use sheaf_store::Store;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut store = Store::init(Arc::new(RealFs), root).unwrap();
+    let actor = store.intern_actor("agent").unwrap();
+    let same = RelPath::new("same.txt").unwrap();
+
+    // Seed initial file so reservation lookahead is already primed.
+    std::fs::write(root.join("same.txt"), b"v0\n").unwrap();
+    let ctx = store.plan_ctx();
+    let p0 = store
+        .timeline()
+        .plan_capture(0, &same, b"v0\n", false, 0o644, actor, None, None, &ctx)
+        .unwrap();
+    store.commit(p0).unwrap();
+    let lsn_before_group = store.timeline().last_lsn();
+
+    store.io_metrics().reset();
+    // Stage 50 captures: 25 repeated edits to same.txt + 25 distinct new files.
+    for i in 1..=25u32 {
+        let body = format!("same v{i}\n");
+        std::fs::write(root.join("same.txt"), body.as_bytes()).unwrap();
+        let ctx = store.plan_ctx();
+        let p = store
+            .timeline()
+            .plan_capture(
+                0,
+                &same,
+                body.as_bytes(),
+                false,
+                0o644,
+                actor,
+                None,
+                None,
+                &ctx,
+            )
+            .unwrap();
+        store.commit_deferred_capture(p).unwrap();
+
+        let other = RelPath::new(&format!("f{i:02}.txt")).unwrap();
+        let other_body = format!("file {i}\n");
+        std::fs::write(root.join(other.as_str()), other_body.as_bytes()).unwrap();
+        let ctx2 = store.plan_ctx();
+        let p2 = store
+            .timeline()
+            .plan_capture(
+                0,
+                &other,
+                other_body.as_bytes(),
+                false,
+                0o644,
+                actor,
+                None,
+                None,
+                &ctx2,
+            )
+            .unwrap();
+        store.commit_deferred_capture(p2).unwrap();
+    }
+    assert_eq!(store.pending_group_txns(), 50);
+
+    // Before flush_group_commit(), ReadOnlyStore MUST stop at HIGHWATER acked boundary.
+    let ro_before = Store::open_read_only(Arc::new(RealFs), root).unwrap();
+    assert_eq!(
+        ro_before.timeline().last_lsn(),
+        lsn_before_group,
+        "read-only reader must not observe unacknowledged group-commit frames"
+    );
+
+    // Single group-commit barrier publishes all 50 independent transactions.
+    let flushed = store.flush_group_commit().unwrap();
+    assert_eq!(flushed, 50);
+    let io = store.io_stats();
+    assert_eq!(io.single_frame_txns, 50);
+    assert_eq!(io.group_commit_flushes, 1);
+    assert_eq!(io.group_commit_txns, 50);
+    assert_eq!(io.highwater_reserve_syncs, 0);
+    assert_eq!(io.wal_segment_syncs, 1);
+    assert_eq!(io.highwater_ack_syncs, 1);
+    assert_eq!(
+        io.total_wal_and_hw_syncs(),
+        2,
+        "50 grouped captures must take only 2 WAL+HIGHWATER syncs total"
+    );
+
+    // After flush, ReadOnlyStore + mutable reopen + doctor verify all agree.
+    let ro_after = Store::open_read_only(Arc::new(RealFs), root).unwrap();
+    assert_eq!(ro_after.timeline().last_lsn(), store.timeline().last_lsn());
+    drop(store);
+    let reopened = Store::open(Arc::new(RealFs), root).unwrap();
+    let report = verify(Arc::new(RealFs), reopened.gen_dir(), &WalOptions::default());
+    assert!(report.is_clean(), "doctor problems: {:?}", report.problems);
+    let ps = reopened.timeline().path_state(0).unwrap();
+    let fid = ps
+        .iter()
+        .find(|(_, e)| e.path == same)
+        .map(|(f, _)| f)
+        .unwrap();
+    let mask = reopened.timeline().mask(0, fid).unwrap();
+    let resolved = reopened
+        .timeline()
+        .resolve_mask(fid, &mask, reopened.blobs())
+        .unwrap();
+    assert_eq!(resolved.bytes, b"same v25\n");
+}
+

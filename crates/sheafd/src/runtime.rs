@@ -120,6 +120,93 @@ const MEM_TRIM_INTERVAL: Duration = Duration::from_secs(30);
 /// Maximum number of hot `FugueTree`s retained in RAM between maintenance
 /// ticks; cold files re-hydrate from `(FileDag, BlobStore)` on demand.
 const MAX_RESIDENT_TREES: usize = 64;
+/// Initial exponential backoff after a capture backend poll failure.
+const POLL_RETRY_INITIAL_MS: u64 = 50;
+/// Maximum exponential backoff cap between failing capture backend poll retries.
+const POLL_RETRY_MAX_MS: u64 = 5_000;
+/// Minimum interval between repeated capture poll failure error logs.
+const POLL_RETRY_LOG_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Decision returned by [`PollRetryBackoff::on_failure`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PollFailureDecision {
+    pub(crate) streak: u32,
+    pub(crate) backoff_ms: u64,
+    pub(crate) should_log: bool,
+    pub(crate) suppressed: u64,
+}
+
+/// Non-blocking exponential backoff (`50 ms -> 5 s`, reset on success) and
+/// 30 s error log rate-limiter for failing capture backend polls.
+///
+/// Mirrors the FUSE reconcile loop's outbox drain backoff so a wedged capture
+/// sink or `commit_uncertain` latch neither spins the watcher nor floods
+/// `sheafd.log`, while keeping the control socket immediately responsive.
+#[derive(Debug, Default)]
+pub(crate) struct PollRetryBackoff {
+    streak: u32,
+    backoff_ms: u64,
+    next_retry: Option<Instant>,
+    last_log: Option<Instant>,
+    suppressed_logs: u64,
+}
+
+impl PollRetryBackoff {
+    /// Returns `true` when no backoff is active or the retry deadline has elapsed.
+    pub(crate) fn is_due(&self, now: Instant) -> bool {
+        self.next_retry.is_none_or(|t| now >= t)
+    }
+
+    /// Returns `true` while waiting for a scheduled retry deadline.
+    pub(crate) fn is_backing_off(&self, now: Instant) -> bool {
+        !self.is_due(now)
+    }
+
+    /// Time remaining until the next retry attempt, if a backoff window is active.
+    pub(crate) fn remaining(&self, now: Instant) -> Option<Duration> {
+        self.next_retry.map(|t| t.saturating_duration_since(now))
+    }
+
+    /// Resets backoff and log suppression after a successful poll or recovery action.
+    pub(crate) fn on_success(&mut self) {
+        self.streak = 0;
+        self.backoff_ms = 0;
+        self.next_retry = None;
+        self.last_log = None;
+        self.suppressed_logs = 0;
+    }
+
+    /// Records a poll failure at `now`, schedules the next exponential retry
+    /// deadline, and returns whether an error log should be emitted now.
+    pub(crate) fn on_failure(&mut self, now: Instant) -> PollFailureDecision {
+        self.streak = self.streak.saturating_add(1);
+        self.backoff_ms = if self.backoff_ms == 0 {
+            POLL_RETRY_INITIAL_MS
+        } else {
+            self.backoff_ms
+                .saturating_mul(2)
+                .min(POLL_RETRY_MAX_MS)
+        };
+        self.next_retry = Some(now + Duration::from_millis(self.backoff_ms));
+        let (should_log, suppressed) = match self.last_log {
+            Some(prev) if now.duration_since(prev) < POLL_RETRY_LOG_INTERVAL => {
+                self.suppressed_logs = self.suppressed_logs.saturating_add(1);
+                (false, 0)
+            }
+            _ => {
+                let suppressed = std::mem::take(&mut self.suppressed_logs);
+                self.last_log = Some(now);
+                (true, suppressed)
+            }
+        };
+        PollFailureDecision {
+            streak: self.streak,
+            backoff_ms: self.backoff_ms,
+            should_log,
+            suppressed,
+        }
+    }
+}
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub(crate) fn trim_allocator() {
@@ -376,6 +463,7 @@ pub struct Runtime {
     opgroups_active_deadline_ms: Option<u64>,
     last_git_poll: Instant,
     last_mem_trim: Instant,
+    pub(crate) poll_retry: PollRetryBackoff,
     server: Option<ControlServer>,
     lock: Option<WriterLock>,
     shutdown: Arc<AtomicBool>,
@@ -474,6 +562,12 @@ pub struct FuseState {
     pub backing_fd: BackingFd,
     /// Backing identity reported by `status` (inode of the retained fd).
     pub backing_ino: u64,
+    /// Buffered FUSE capture deliveries awaiting the `storage.batch_ms`
+    /// group-commit flush deadline (anchored to the first queued delivery).
+    pub group_queue: Vec<CaptureDelivery>,
+    pub group_deadline: Option<Instant>,
+    pub group_events: usize,
+    pub group_bytes: u64,
 }
 
 /// A safely retained backing directory fd, opened before the mount and
@@ -671,6 +765,7 @@ impl Runtime {
             opgroups_active_deadline_ms: None,
             last_git_poll: Instant::now(),
             last_mem_trim: Instant::now(),
+            poll_retry: PollRetryBackoff::default(),
             server,
             lock: Some(lock),
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -1167,7 +1262,7 @@ impl Runtime {
                     backend.poll(effective_watcher_timeout, bridge)
                 })?;
             } else {
-                self.drain_fuse_sink();
+                self.drain_fuse_sink_opts(false);
             }
         }
         #[cfg(windows)]
@@ -1241,7 +1336,6 @@ impl Runtime {
     /// The main loop: serve control connections, process capture events, and
     /// complete pending unmounts, until shutdown.
     pub fn event_loop(&mut self) -> Result<(), DaemonError> {
-        let mut poll_streak = 0u32;
         while !self.shutdown.load(Ordering::SeqCst) && !signal_shutdown() {
             // 0. Poll gitdir state machine periodically (~50ms cadence, §5.4).
             if self.last_git_poll.elapsed() >= Duration::from_millis(50) {
@@ -1292,82 +1386,107 @@ impl Runtime {
                 break;
             }
             // 2. Process backend events.
-            #[cfg(unix)]
-            let mut capture_errored = false;
             let records_before = self.stream_records_cursor();
             #[cfg(target_os = "linux")]
             {
                 if matches!(self.backend, Backend::Watcher(_)) {
-                    match self.with_watcher_bridge(|backend, bridge| {
-                        backend.poll(Duration::ZERO, bridge)
-                    }) {
-                        Ok(()) => poll_streak = 0,
-                        Err(err) => {
-                            capture_errored = true;
-                            poll_streak += 1;
-                            tracing::error!(
-                                error = %err,
-                                streak = poll_streak,
-                                retained = self.pending.len(),
-                                "capture backend poll failed; events are retained"
-                            );
-                            std::thread::sleep(Duration::from_millis(100));
+                    let now = Instant::now();
+                    if self.poll_retry.is_due(now) {
+                        match self.with_watcher_bridge(|backend, bridge| {
+                            backend.poll(Duration::ZERO, bridge)
+                        }) {
+                            Ok(()) => self.poll_retry.on_success(),
+                            Err(err) => {
+                                let decision = self.poll_retry.on_failure(Instant::now());
+                                if decision.should_log {
+                                    tracing::error!(
+                                        error = %err,
+                                        streak = decision.streak,
+                                        backoff_ms = decision.backoff_ms,
+                                        suppressed = decision.suppressed,
+                                        retained = self.pending.len(),
+                                        "capture backend poll failed; events are retained"
+                                    );
+                                }
+                            }
                         }
                     }
                 } else {
-                    self.drain_fuse_sink();
+                    self.drain_fuse_sink_opts(false);
                 }
             }
             #[cfg(windows)]
             {
                 if matches!(self.backend, Backend::Watcher(_)) {
-                    match self.with_watcher_bridge(|backend, bridge| {
-                        backend.poll(IDLE_POLL, bridge)
-                    }) {
-                        Ok(()) => poll_streak = 0,
-                        Err(err) => {
-                            poll_streak += 1;
-                            tracing::error!(
-                                error = %err,
-                                streak = poll_streak,
-                                retained = self.pending.len(),
-                                "capture backend poll failed; events are retained"
-                            );
-                            std::thread::sleep(Duration::from_millis(100));
+                    let now = Instant::now();
+                    if self.poll_retry.is_due(now) {
+                        match self.with_watcher_bridge(|backend, bridge| {
+                            backend.poll(IDLE_POLL, bridge)
+                        }) {
+                            Ok(()) => self.poll_retry.on_success(),
+                            Err(err) => {
+                                let decision = self.poll_retry.on_failure(Instant::now());
+                                if decision.should_log {
+                                    tracing::error!(
+                                        error = %err,
+                                        streak = decision.streak,
+                                        backoff_ms = decision.backoff_ms,
+                                        suppressed = decision.suppressed,
+                                        retained = self.pending.len(),
+                                        "capture backend poll failed; events are retained"
+                                    );
+                                }
+                            }
                         }
+                    } else if let Some(rem) = self.poll_retry.remaining(now) {
+                        std::thread::sleep(rem.min(IDLE_POLL));
                     }
                 } else if matches!(self.backend, Backend::WinFsp(_)) {
                     self.drain_winfsp_sink();
-                    match self.poll_winfsp_backing_watcher(Duration::from_millis(5)) {
-                        Ok(()) => poll_streak = 0,
-                        Err(err) => {
-                            poll_streak += 1;
-                            tracing::error!(
-                                error = %err,
-                                streak = poll_streak,
-                                retained = self.pending.len(),
-                                "winfsp backing watcher poll failed; events are retained"
-                            );
-                            std::thread::sleep(Duration::from_millis(100));
+                    let now = Instant::now();
+                    if self.poll_retry.is_due(now) {
+                        match self.poll_winfsp_backing_watcher(Duration::from_millis(5)) {
+                            Ok(()) => self.poll_retry.on_success(),
+                            Err(err) => {
+                                let decision = self.poll_retry.on_failure(Instant::now());
+                                if decision.should_log {
+                                    tracing::error!(
+                                        error = %err,
+                                        streak = decision.streak,
+                                        backoff_ms = decision.backoff_ms,
+                                        suppressed = decision.suppressed,
+                                        retained = self.pending.len(),
+                                        "winfsp backing watcher poll failed; events are retained"
+                                    );
+                                }
+                            }
                         }
+                    } else if let Some(rem) = self.poll_retry.remaining(now) {
+                        std::thread::sleep(rem.min(Duration::from_millis(5)));
                     }
                 }
             }
             #[cfg(not(any(target_os = "linux", windows)))]
             {
-                match self.with_watcher_bridge(|backend, bridge| backend.poll(Duration::ZERO, bridge))
-                {
-                    Ok(()) => poll_streak = 0,
-                    Err(err) => {
-                        capture_errored = true;
-                        poll_streak += 1;
-                        tracing::error!(
-                            error = %err,
-                            streak = poll_streak,
-                            retained = self.pending.len(),
-                            "capture backend poll failed; events are retained"
-                        );
-                        std::thread::sleep(Duration::from_millis(100));
+                let now = Instant::now();
+                if self.poll_retry.is_due(now) {
+                    match self
+                        .with_watcher_bridge(|backend, bridge| backend.poll(Duration::ZERO, bridge))
+                    {
+                        Ok(()) => self.poll_retry.on_success(),
+                        Err(err) => {
+                            let decision = self.poll_retry.on_failure(Instant::now());
+                            if decision.should_log {
+                                tracing::error!(
+                                    error = %err,
+                                    streak = decision.streak,
+                                    backoff_ms = decision.backoff_ms,
+                                    suppressed = decision.suppressed,
+                                    retained = self.pending.len(),
+                                    "capture backend poll failed; events are retained"
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -1436,8 +1555,7 @@ impl Runtime {
             }
             // 4. Multiplexed wait across control listener, active clients, and inotify.
             #[cfg(unix)]
-            if !capture_errored
-                && !self.shutdown.load(Ordering::SeqCst)
+            if !self.shutdown.load(Ordering::SeqCst)
                 && !signal_shutdown()
                 && !self
                     .server
@@ -1455,6 +1573,8 @@ impl Runtime {
         let Some(server) = self.server.as_ref() else {
             return;
         };
+        let now = Instant::now();
+        let backing_off = self.poll_retry.is_backing_off(now);
         let client_fds = server.client_poll_fds();
         let mut fds = Vec::with_capacity(2 + client_fds.len());
         fds.push(libc::pollfd {
@@ -1462,13 +1582,17 @@ impl Runtime {
             events: libc::POLLIN,
             revents: 0,
         });
+        // Omit inotify_fd while capture polling is backed off so unread kernel
+        // events cannot spin `poll(2)` at 100% CPU before the retry deadline.
         #[cfg(target_os = "linux")]
-        if let Backend::Watcher(ref w) = self.backend {
-            fds.push(libc::pollfd {
-                fd: w.inotify_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            });
+        if !backing_off {
+            if let Backend::Watcher(ref w) = self.backend {
+                fds.push(libc::pollfd {
+                    fd: w.inotify_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
         }
         for (fd, events) in client_fds {
             fds.push(libc::pollfd {
@@ -1477,7 +1601,6 @@ impl Runtime {
                 revents: 0,
             });
         }
-        let now = Instant::now();
         let mut wait = {
             #[cfg(target_os = "linux")]
             {
@@ -1492,6 +1615,9 @@ impl Runtime {
                 IDLE_POLL
             }
         };
+        if let Some(retry_wait) = self.poll_retry.remaining(now) {
+            wait = wait.min(retry_wait);
+        }
         let git_rem =
             Duration::from_millis(50).saturating_sub(now.saturating_duration_since(self.last_git_poll));
         wait = wait.min(git_rem);
@@ -1601,71 +1727,201 @@ impl Runtime {
         tracing::info!("daemon stopped");
     }
 
-    /// Drains queued FUSE capture deliveries, committing each one before its
-    /// worker thread is released, recording §4.4 grouping, and feeding the
-    /// mount's projection tracking (§4.6) for every successful commit.
+    /// Drains queued FUSE capture deliveries with immediate flush (`force_flush = true`).
     #[cfg(target_os = "linux")]
     pub(crate) fn drain_fuse_sink(&mut self) {
-        let Backend::Fuse(state) = &mut self.backend else {
-            return;
+        self.drain_fuse_sink_opts(true);
+    }
+
+    /// Drains queued FUSE capture deliveries, optionally buffering up to
+    /// `storage.batch_ms` / `max_group_events` / `max_group_bytes` (anchored
+    /// to the first queued delivery) before running ONE shared WAL + HIGHWATER
+    /// durability barrier and replying to every delivery ONLY after `sync()`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn drain_fuse_sink_opts(&mut self, force_flush: bool) {
+        let (fsync_always, batch_ms, max_events, max_bytes) = {
+            let cfg = &self.store.as_ref().expect("store available").config().storage;
+            (
+                cfg.fsync == "always",
+                cfg.batch_ms,
+                cfg.max_group_events,
+                cfg.max_group_bytes,
+            )
         };
-        // Collect every queued delivery first: processing borrows the store
-        // fields, and the loop must not hold a borrow of the backend state.
         let deliveries: Vec<CaptureDelivery> = {
-            let mut out = Vec::new();
+            let Backend::Fuse(state) = &mut self.backend else {
+                return;
+            };
             while let Ok(delivery) = state.sink_rx.try_recv() {
-                out.push(delivery);
-            }
-            out
-        };
-        for CaptureDelivery { event, reply } in deliveries {
-            // §4.6: feedback paths + writer session, extracted before the
-            // event moves into processing (a rename reports both ends).
-            let feedback = event_feedback_paths(&event);
-            let has_session = event_has_session(&event);
-            let commits_before = self.stats.commits;
-            let now = now_ms();
-            let mut drive = OpGroupDrive {
-                tracker: &mut self.opgroups,
-                now_ms: now,
-            };
-            let mut reuse = ReuseDrive {
-                table: &mut self.reuse,
-                window_ms: self.reuse_window_ms,
-                now_ms: now,
-            };
-            let result = process_event(
-                self.store.as_mut().expect("store available"),
-                &mut self.stats,
-                &mut self.pending,
-                event,
-                Some(&mut drive),
-                Some(&mut reuse),
-            );
-            if result.is_ok() {
-                if has_session && self.stats.commits > commits_before {
-                    self.note_opgroup_activity();
+                if state.group_queue.is_empty() && !fsync_always && batch_ms > 0 {
+                    state.group_deadline = Some(Instant::now() + Duration::from_millis(batch_ms));
                 }
-                self.refresh_cached_store_summary();
-                // §4.6: successful capture commits feed the mount's
-                // projection tracking (real hook; FUSE mode only). After a
-                // durable commit, feedback failure is explicit/fail closed —
-                // never another hidden success: the reply is Err and the
-                // worker retains the event (its contract) and retries.
+                let del_events = delivery.events.len();
+                let del_bytes: u64 = delivery
+                    .events
+                    .iter()
+                    .map(|e| match e {
+                        CaptureEvent::Upsert { bytes, .. } => bytes.len() as u64,
+                        _ => 256,
+                    })
+                    .sum();
+                state.group_events = state.group_events.saturating_add(del_events);
+                state.group_bytes = state.group_bytes.saturating_add(del_bytes);
+                state.group_queue.push(delivery);
+            }
+            if state.group_queue.is_empty() {
+                return;
+            }
+            let due = force_flush
+                || fsync_always
+                || batch_ms == 0
+                || state.group_events >= max_events
+                || state.group_bytes >= max_bytes
+                || state
+                    .group_deadline
+                    .is_none_or(|deadline| Instant::now() >= deadline);
+            if !due {
+                return;
+            }
+            state.group_deadline = None;
+            state.group_events = 0;
+            state.group_bytes = 0;
+            std::mem::take(&mut state.group_queue)
+        };
+
+        let total_events: usize = deliveries.iter().map(|d| d.events.len()).sum();
+        let use_group = !fsync_always && total_events > 1;
+        if use_group {
+            self.store
+                .as_mut()
+                .expect("store available")
+                .set_capture_group_mode(true);
+        }
+
+        // Process deliveries sequentially against the working timeline, holding
+        // back replies until the shared WAL sync barrier succeeds.
+        struct StagedDelivery {
+            reply: mpsc::Sender<sheaf_capture::BatchDeliveryResult>,
+            acked: usize,
+            error: Option<io::Error>,
+            feedback: Vec<(PathBuf, Option<String>)>,
+            has_session: bool,
+        }
+
+        let commits_before = self.stats.commits;
+        let mut staged: Vec<StagedDelivery> = Vec::with_capacity(deliveries.len());
+        let mut halted = false;
+
+        for CaptureDelivery { events, reply } in deliveries {
+            if halted {
+                let _ = reply.send(sheaf_capture::BatchDeliveryResult::partial(
+                    0,
+                    io::Error::other("earlier capture delivery in batch failed"),
+                ));
+                continue;
+            }
+            let mut acked = 0usize;
+            let mut delivery_err: Option<io::Error> = None;
+            let mut feedback_all: Vec<(PathBuf, Option<String>)> = Vec::new();
+            let mut any_session = false;
+            for event in events {
+                let feedback = event_feedback_paths(&event);
+                if event_has_session(&event) {
+                    any_session = true;
+                }
+                let now = now_ms();
+                let mut drive = OpGroupDrive {
+                    tracker: &mut self.opgroups,
+                    now_ms: now,
+                };
+                let mut reuse = ReuseDrive {
+                    table: &mut self.reuse,
+                    window_ms: self.reuse_window_ms,
+                    now_ms: now,
+                };
+                match process_event(
+                    self.store.as_mut().expect("store available"),
+                    &mut self.stats,
+                    &mut self.pending,
+                    event,
+                    Some(&mut drive),
+                    Some(&mut reuse),
+                ) {
+                    Ok(()) => {
+                        acked += 1;
+                        feedback_all.extend(feedback);
+                    }
+                    Err(err) => {
+                        delivery_err = Some(err);
+                        halted = true;
+                        break;
+                    }
+                }
+            }
+            staged.push(StagedDelivery {
+                reply,
+                acked,
+                error: delivery_err,
+                feedback: feedback_all,
+                has_session: any_session,
+            });
+        }
+
+        if use_group {
+            let store = self.store.as_mut().expect("store available");
+            store.set_capture_group_mode(false);
+            if let Err(flush_err) = store.flush_group_commit() {
+                self.stats.commit_uncertain = true;
+                tracing::error!(
+                    error = %flush_err,
+                    "FUSE group commit flush failed; mutations halted under the lock"
+                );
+                let msg = format!("group commit flush failed: {flush_err}");
+                for item in staged {
+                    let _ = item.reply.send(sheaf_capture::BatchDeliveryResult::partial(
+                        0,
+                        io::Error::other(msg.clone()),
+                    ));
+                }
+                return;
+            }
+        }
+
+        // WAL barrier is now durable: update summaries, send projection
+        // feedback, and acknowledge every committed prefix.
+        let any_committed = self.stats.commits > commits_before;
+        if any_committed {
+            self.refresh_cached_store_summary();
+        }
+        let mut any_session_committed = false;
+        for item in staged {
+            if item.acked > 0 {
+                if item.has_session {
+                    any_session_committed = true;
+                }
                 if let Err(err) = projection_entries_for_paths(
-                    &feedback,
+                    &item.feedback,
                     self.store.as_ref().expect("store available"),
                 )
-                    .and_then(|entries| self.note_projection_committed(&entries))
+                .and_then(|entries| self.note_projection_committed(&entries))
                 {
-                    let _ = reply.send(Err(io::Error::new(
-                        io::ErrorKind::Other,
-                        format!("projection feedback failed after durable commit: {err}"),
-                    )));
+                    let _ = item.reply.send(sheaf_capture::BatchDeliveryResult::partial(
+                        item.acked,
+                        io::Error::other(format!(
+                            "projection feedback failed after durable commit: {err}"
+                        )),
+                    ));
                     continue;
                 }
             }
-            let _ = reply.send(result);
+            let res = match item.error {
+                Some(err) => sheaf_capture::BatchDeliveryResult::partial(item.acked, err),
+                None => sheaf_capture::BatchDeliveryResult::ok(item.acked),
+            };
+            let _ = item.reply.send(res);
+        }
+        if any_session_committed && any_committed {
+            self.note_opgroup_activity();
         }
     }
 
@@ -2092,6 +2348,7 @@ impl Runtime {
         let records_before = self.stream_records_cursor();
         self.with_watcher_bridge(|backend, bridge| backend.mutation_barrier(bridge))
             .map_err(|err| crate::error::io_error_to_rpc("capture reconciliation failed", err))?;
+        self.poll_retry.on_success();
         self.flush_opgroups(true);
         self.emit_wal_events_since_opt(records_before);
         Ok(())
@@ -2333,38 +2590,58 @@ impl Runtime {
             }
             out
         };
-        for CaptureDelivery { event, reply } in deliveries {
-            let feedback = event_feedback_paths(&event);
-            let has_session = event_has_session(&event);
+        for CaptureDelivery { events, reply } in deliveries {
+            let mut acked = 0usize;
+            let mut err_out = None;
+            let mut feedback_all = Vec::new();
+            let mut has_session = false;
             let commits_before = self.stats.commits;
-            let now = now_ms();
-            let mut drive = OpGroupDrive {
-                tracker: &mut self.opgroups,
-                now_ms: now,
+            for event in events {
+                let feedback = event_feedback_paths(&event);
+                if event_has_session(&event) {
+                    has_session = true;
+                }
+                let now = now_ms();
+                let mut drive = OpGroupDrive {
+                    tracker: &mut self.opgroups,
+                    now_ms: now,
+                };
+                let mut reuse = ReuseDrive {
+                    table: &mut self.reuse,
+                    window_ms: self.reuse_window_ms,
+                    now_ms: now,
+                };
+                match process_event(
+                    self.store.as_mut().expect("store available"),
+                    &mut self.stats,
+                    &mut self.pending,
+                    event,
+                    Some(&mut drive),
+                    Some(&mut reuse),
+                ) {
+                    Ok(()) => {
+                        acked += 1;
+                        feedback_all.extend(feedback);
+                    }
+                    Err(e) => {
+                        err_out = Some(e);
+                        break;
+                    }
+                }
+            }
+            let res = match err_out {
+                Some(e) => sheaf_capture::BatchDeliveryResult::partial(acked, e),
+                None => sheaf_capture::BatchDeliveryResult::ok(acked),
             };
-            let mut reuse = ReuseDrive {
-                table: &mut self.reuse,
-                window_ms: self.reuse_window_ms,
-                now_ms: now,
-            };
-            let result = process_event(
-                self.store.as_mut().expect("store available"),
-                &mut self.stats,
-                &mut self.pending,
-                event,
-                Some(&mut drive),
-                Some(&mut reuse),
-            );
-            let commit_ok = result.is_ok();
             // Always acknowledge durable commit result before projection feedback (Astra §7).
-            let _ = reply.send(result);
-            if commit_ok {
+            let _ = reply.send(res);
+            if acked > 0 {
                 if has_session && self.stats.commits > commits_before {
                     self.note_opgroup_activity();
                 }
                 self.refresh_cached_store_summary();
                 if let Err(err) = projection_entries_for_paths(
-                    &feedback,
+                    &feedback_all,
                     self.store.as_ref().expect("store available"),
                 )
                 .and_then(|entries| self.note_projection_committed(&entries))
@@ -2780,25 +3057,39 @@ impl Runtime {
                         while let Ok(del) = state.sink_rx.try_recv() {
                             drained.push(del);
                         }
-                        for CaptureDelivery { event, reply } in drained {
-                            let now = now_ms();
-                            let mut drive = OpGroupDrive {
-                                tracker: &mut self.opgroups,
-                                now_ms: now,
+                        for CaptureDelivery { events, reply } in drained {
+                            let mut acked = 0usize;
+                            let mut err_out = None;
+                            for event in events {
+                                let now = now_ms();
+                                let mut drive = OpGroupDrive {
+                                    tracker: &mut self.opgroups,
+                                    now_ms: now,
+                                };
+                                let mut reuse = ReuseDrive {
+                                    table: &mut self.reuse,
+                                    window_ms: self.reuse_window_ms,
+                                    now_ms: now,
+                                };
+                                match process_event(
+                                    self.store.as_mut().expect("store available"),
+                                    &mut self.stats,
+                                    &mut self.pending,
+                                    event,
+                                    Some(&mut drive),
+                                    Some(&mut reuse),
+                                ) {
+                                    Ok(()) => acked += 1,
+                                    Err(e) => {
+                                        err_out = Some(e);
+                                        break;
+                                    }
+                                }
+                            }
+                            let res = match err_out {
+                                Some(e) => sheaf_capture::BatchDeliveryResult::partial(acked, e),
+                                None => sheaf_capture::BatchDeliveryResult::ok(acked),
                             };
-                            let mut reuse = ReuseDrive {
-                                table: &mut self.reuse,
-                                window_ms: self.reuse_window_ms,
-                                now_ms: now,
-                            };
-                            let res = process_event(
-                                self.store.as_mut().expect("store available"),
-                                &mut self.stats,
-                                &mut self.pending,
-                                event,
-                                Some(&mut drive),
-                                Some(&mut reuse),
-                            );
                             let _ = reply.send(res);
                         }
                         std::thread::sleep(Duration::from_millis(1));
@@ -2809,25 +3100,39 @@ impl Runtime {
         }
 
         // Flush any remaining deliveries in sink_rx.
-        while let Ok(CaptureDelivery { event, reply }) = state.sink_rx.try_recv() {
-            let now = now_ms();
-            let mut drive = OpGroupDrive {
-                tracker: &mut self.opgroups,
-                now_ms: now,
+        while let Ok(CaptureDelivery { events, reply }) = state.sink_rx.try_recv() {
+            let mut acked = 0usize;
+            let mut err_out = None;
+            for event in events {
+                let now = now_ms();
+                let mut drive = OpGroupDrive {
+                    tracker: &mut self.opgroups,
+                    now_ms: now,
+                };
+                let mut reuse = ReuseDrive {
+                    table: &mut self.reuse,
+                    window_ms: self.reuse_window_ms,
+                    now_ms: now,
+                };
+                match process_event(
+                    self.store.as_mut().expect("store available"),
+                    &mut self.stats,
+                    &mut self.pending,
+                    event,
+                    Some(&mut drive),
+                    Some(&mut reuse),
+                ) {
+                    Ok(()) => acked += 1,
+                    Err(e) => {
+                        err_out = Some(e);
+                        break;
+                    }
+                }
+            }
+            let res = match err_out {
+                Some(e) => sheaf_capture::BatchDeliveryResult::partial(acked, e),
+                None => sheaf_capture::BatchDeliveryResult::ok(acked),
             };
-            let mut reuse = ReuseDrive {
-                table: &mut self.reuse,
-                                window_ms: self.reuse_window_ms,
-                now_ms: now,
-            };
-            let res = process_event(
-                self.store.as_mut().expect("store available"),
-                &mut self.stats,
-                &mut self.pending,
-                event,
-                Some(&mut drive),
-                Some(&mut reuse),
-            );
             let _ = reply.send(res);
         }
 
@@ -3151,6 +3456,10 @@ fn mount_fuse_state(root: &Path, force: bool) -> Result<FuseState, DaemonError> 
         watchdog: Some(watchdog_child),
         backing_fd,
         backing_ino,
+        group_queue: Vec::new(),
+        group_deadline: None,
+        group_events: 0,
+        group_bytes: 0,
     })
 }
 
@@ -3225,4 +3534,74 @@ pub(crate) fn install_signal_handlers() {
 
 pub(crate) fn signal_shutdown() -> bool {
     SIGNAL_SHUTDOWN.load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poll_retry_backoff_doubles_caps_and_resets() {
+        let mut backoff = PollRetryBackoff::default();
+        let t0 = Instant::now();
+        assert!(backoff.is_due(t0));
+        assert!(!backoff.is_backing_off(t0));
+        assert_eq!(backoff.remaining(t0), None);
+
+        let expected = [50, 100, 200, 400, 800, 1_600, 3_200, 5_000, 5_000];
+        let mut now = t0;
+        for (idx, &ms) in expected.iter().enumerate() {
+            let decision = backoff.on_failure(now);
+            assert_eq!(decision.streak, (idx + 1) as u32);
+            assert_eq!(decision.backoff_ms, ms);
+            assert!(backoff.is_backing_off(now));
+            assert_eq!(backoff.remaining(now), Some(Duration::from_millis(ms)));
+            let just_before = now + Duration::from_millis(ms - 1);
+            assert!(!backoff.is_due(just_before));
+            now += Duration::from_millis(ms);
+            assert!(backoff.is_due(now));
+        }
+
+        backoff.on_success();
+        assert!(backoff.is_due(now));
+        assert!(!backoff.is_backing_off(now));
+        assert_eq!(backoff.remaining(now), None);
+
+        let after_reset = backoff.on_failure(now);
+        assert_eq!(after_reset.streak, 1);
+        assert_eq!(after_reset.backoff_ms, POLL_RETRY_INITIAL_MS);
+        assert!(after_reset.should_log);
+        assert_eq!(after_reset.suppressed, 0);
+    }
+
+    #[test]
+    fn poll_retry_backoff_rate_limits_logs_and_counts_suppressed() {
+        let mut backoff = PollRetryBackoff::default();
+        let t0 = Instant::now();
+
+        let first = backoff.on_failure(t0);
+        assert!(first.should_log);
+        assert_eq!(first.suppressed, 0);
+
+        for step in 1..=5u64 {
+            let d = backoff.on_failure(t0 + Duration::from_secs(step * 5));
+            assert!(!d.should_log, "step {step} within 30 s should be suppressed");
+            assert_eq!(d.suppressed, 0);
+        }
+
+        let after_window = backoff.on_failure(t0 + POLL_RETRY_LOG_INTERVAL);
+        assert!(after_window.should_log);
+        assert_eq!(after_window.suppressed, 5);
+        assert_eq!(after_window.streak, 7);
+
+        let suppressed_again =
+            backoff.on_failure(t0 + POLL_RETRY_LOG_INTERVAL + Duration::from_secs(1));
+        assert!(!suppressed_again.should_log);
+
+        backoff.on_success();
+        let fresh = backoff.on_failure(t0 + POLL_RETRY_LOG_INTERVAL + Duration::from_secs(2));
+        assert!(fresh.should_log);
+        assert_eq!(fresh.suppressed, 0);
+        assert_eq!(fresh.streak, 1);
+    }
 }

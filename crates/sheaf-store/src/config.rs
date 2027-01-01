@@ -183,6 +183,22 @@ pub struct ViewsConfig {
     pub auto_reap: bool,
     /// Inactivity window in seconds before a temporary view becomes an orphan candidate.
     pub stale_after_s: u64,
+    /// Backing storage class: `"disk"` (default), `"tmpfs"` (RAM-backed
+    /// materialized), or `"overlayfs"` (immutable read-only lower snapshot +
+    /// `tmpfs` upper/work RAM layer).
+    pub backing: String,
+    /// Optional default Git boundary mode: `"linked_worktree"` or `"stub"`.
+    /// When `None` and `backing == "tmpfs"`, defaults to `"stub"` so Git does
+    /// not write worktree state to flash unless explicitly requested.
+    pub git_mode: Option<String>,
+    /// View capture policy: `"normal"` (default) or `"deferred"` (explicit
+    /// opt-in for resource-constrained RAM Views).
+    pub capture: String,
+    /// Optional root directory template for verification scratch trees
+    /// (`{store_id}`, `{repo}` supported). When `None` and `backing == "tmpfs"`,
+    /// scratch trees automatically use a sibling directory under the tmpfs
+    /// views root instead of `.sheaf/volatile/`.
+    pub verify_scratch_root: Option<String>,
 }
 
 impl Default for ViewsConfig {
@@ -192,6 +208,10 @@ impl Default for ViewsConfig {
             shared_readonly: vec!["node_modules/".to_owned()],
             auto_reap: false,
             stale_after_s: 86_400,
+            backing: "disk".to_owned(),
+            git_mode: None,
+            capture: "normal".to_owned(),
+            verify_scratch_root: None,
         }
     }
 }
@@ -203,6 +223,10 @@ pub struct StorageConfig {
     pub fsync: String,
     /// Group-commit interval in milliseconds (daemon concern; recorded here).
     pub batch_ms: u64,
+    /// Maximum capture events buffered per group-commit flush.
+    pub max_group_events: usize,
+    /// Maximum buffered capture payload bytes per group-commit flush.
+    pub max_group_bytes: u64,
     /// A valid zstd level; negative levels are valid and passed through
     /// unchanged (no silent clamp).
     pub zstd_level: i32,
@@ -215,6 +239,8 @@ impl Default for StorageConfig {
         StorageConfig {
             fsync: "batch".to_owned(),
             batch_ms: 10,
+            max_group_events: 64,
+            max_group_bytes: 4 * 1024 * 1024,
             zstd_level: 3,
             max_batch_bytes: DEFAULT_MAX_BATCH_BYTES,
         }
@@ -307,6 +333,38 @@ impl StoreConfig {
             config.storage.fsync = fsync_field(&path, section)?;
             config.storage.batch_ms =
                 unsigned_field(&path, "storage", "batch_ms", section, config.storage.batch_ms, u64::MAX)?;
+            config.storage.max_group_events = unsigned_field(
+                &path,
+                "storage",
+                "max_group_events",
+                section,
+                config.storage.max_group_events as u64,
+                usize::MAX as u64,
+            )? as usize;
+            if config.storage.max_group_events == 0 {
+                return Err(invalid(
+                    &path,
+                    "storage",
+                    "max_group_events",
+                    "expected a positive integer (>= 1)",
+                ));
+            }
+            config.storage.max_group_bytes = unsigned_field(
+                &path,
+                "storage",
+                "max_group_bytes",
+                section,
+                config.storage.max_group_bytes,
+                u64::MAX,
+            )?;
+            if config.storage.max_group_bytes == 0 {
+                return Err(invalid(
+                    &path,
+                    "storage",
+                    "max_group_bytes",
+                    "expected a positive byte cap (>= 1)",
+                ));
+            }
             config.storage.zstd_level = bounded_signed_field(
                 &path,
                 "storage",
@@ -328,7 +386,14 @@ impl StoreConfig {
                 &path,
                 "storage",
                 section,
-                &["fsync", "batch_ms", "zstd_level", "max_batch_bytes"],
+                &[
+                    "fsync",
+                    "batch_ms",
+                    "max_group_events",
+                    "max_group_bytes",
+                    "zstd_level",
+                    "max_batch_bytes",
+                ],
             )?;
         }
         if let Some(section) = table.get("materialize") {
@@ -551,11 +616,92 @@ impl StoreConfig {
                 config.views.stale_after_s,
                 u64::MAX,
             )?;
+            if let Some(val) = section.get("backing") {
+                let s = val
+                    .as_str()
+                    .ok_or_else(|| invalid(&path, "views", "backing", "expected a string"))?;
+                match s {
+                    "disk" | "tmpfs" | "overlayfs" => config.views.backing = s.to_owned(),
+                    other => {
+                        return Err(invalid(
+                            &path,
+                            "views",
+                            "backing",
+                            format!(
+                                "unknown views.backing {other:?}; expected \"disk\", \"tmpfs\", or \"overlayfs\""
+                            ),
+                        ));
+                    }
+                }
+            }
+            if let Some(val) = section.get("git_mode") {
+                let s = val
+                    .as_str()
+                    .ok_or_else(|| invalid(&path, "views", "git_mode", "expected a string"))?;
+                match s {
+                    "linked_worktree" | "stub" => config.views.git_mode = Some(s.to_owned()),
+                    other => {
+                        return Err(invalid(
+                            &path,
+                            "views",
+                            "git_mode",
+                            format!(
+                                "unknown views.git_mode {other:?}; expected \"linked_worktree\" or \"stub\""
+                            ),
+                        ));
+                    }
+                }
+            }
+            if let Some(val) = section.get("capture") {
+                let s = val
+                    .as_str()
+                    .ok_or_else(|| invalid(&path, "views", "capture", "expected a string"))?;
+                match s {
+                    "normal" | "deferred" => config.views.capture = s.to_owned(),
+                    other => {
+                        return Err(invalid(
+                            &path,
+                            "views",
+                            "capture",
+                            format!(
+                                "unknown views.capture {other:?}; expected \"normal\" or \"deferred\""
+                            ),
+                        ));
+                    }
+                }
+            }
+            if let Some(val) = section.get("verify_scratch_root") {
+                let s = val.as_str().ok_or_else(|| {
+                    invalid(&path, "views", "verify_scratch_root", "expected a string")
+                })?;
+                if !s.trim().is_empty() {
+                    config.views.verify_scratch_root = Some(s.to_owned());
+                }
+            }
+            if config.views.capture == "deferred"
+                && !matches!(config.views.backing.as_str(), "tmpfs" | "overlayfs")
+            {
+                return Err(invalid(
+                    &path,
+                    "views",
+                    "capture",
+                    "views.capture = \"deferred\" requires views.backing = \"tmpfs\" or \"overlayfs\"",
+                ));
+            }
             reject_unknown_keys(
                 &path,
                 "views",
                 section,
-                &["root", "shared_readonly", "auto_reap", "stale_after_s"],
+                &[
+                    "root",
+                    "shared_readonly",
+                    "auto_reap",
+                    "stale_after_s",
+                    "backing",
+                    "git_mode",
+                    "capture",
+                    "verify_scratch_root",
+                ],
             )?;
         }
         Ok(config)

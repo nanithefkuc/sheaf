@@ -938,5 +938,6 @@ pub fn reconcile_loop(
         // delivering inline (see `DeliveryWake`).
         wake.wait(sleep_for);
     }
+    FuseState::flush_ring(&state, true);
     debug!("reconcile loop stopped");
 }

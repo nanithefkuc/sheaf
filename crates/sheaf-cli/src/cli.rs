@@ -965,6 +965,32 @@ pub enum ViewCommand {
         reason: Option<String>,
     },
 
+    /// Rematerialize a View whose backing directory vanished (e.g. tmpfs after reboot).
+    Restore {
+        /// View name.
+        name: String,
+    },
+
+    /// Explicitly promote a deferred RAM View's uncaptured edits into durable View Sheets.
+    Promote {
+        /// View name.
+        name: String,
+    },
+
+    /// Explicitly discard a View without recording uncaptured RAM edits into WAL Sheets.
+    Discard {
+        /// View name.
+        name: String,
+
+        /// Override dirty-buffer hazards only.
+        #[arg(long)]
+        force: bool,
+
+        /// Allow discarding a View owned by another session.
+        #[arg(long = "allow-foreign-owner")]
+        allow_foreign_owner: bool,
+    },
+
     /// List orphan temporary Views (safe candidates vs blocked vs protected).
     Orphans {
         /// Optional inactivity threshold in seconds.

@@ -32,6 +32,7 @@ pub mod lock;
 pub mod methods;
 #[cfg(windows)]
 pub mod mount_windows;
+pub mod overlay;
 pub mod privacy;
 pub mod refs;
 pub mod runtime;

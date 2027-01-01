@@ -921,6 +921,9 @@ fn write_tools() -> Vec<Tool> {
                         "list",
                         "spawn",
                         "refresh",
+                        "restore",
+                        "promote",
+                        "discard",
                         "diff",
                         "exec",
                         "apply",
@@ -941,7 +944,7 @@ fn write_tools() -> Vec<Tool> {
                     name: "name",
                     kind: ArgType::String,
                     required: false,
-                    description: "View name (required for spawn, refresh, diff, exec, apply, drop, attach_worker, detach_worker, finish, abandon, renew_lease).",
+                    description: "View name (required for spawn, refresh, restore, promote, discard, diff, exec, apply, drop, attach_worker, detach_worker, finish, abandon, renew_lease).",
                 },
                 ArgSpec {
                     name: "no_git_worktree",

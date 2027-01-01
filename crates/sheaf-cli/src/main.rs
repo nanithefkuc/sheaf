@@ -775,6 +775,40 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 let result = client(single_root)?.call("view", Value::Object(params))?;
                 report::print_result("view", &result, cli.json)
             }
+            ViewCommand::Restore { name } => {
+                let mut params = serde_json::Map::new();
+                params.insert("action".to_owned(), json!("restore"));
+                params.insert("name".to_owned(), json!(name));
+                attach_caller_env(&mut params);
+                let result = client(single_root)?.call("view", Value::Object(params))?;
+                report::print_result("view", &result, cli.json)
+            }
+            ViewCommand::Promote { name } => {
+                let mut params = serde_json::Map::new();
+                params.insert("action".to_owned(), json!("promote"));
+                params.insert("name".to_owned(), json!(name));
+                attach_caller_env(&mut params);
+                let result = client(single_root)?.call("view", Value::Object(params))?;
+                report::print_result("view", &result, cli.json)
+            }
+            ViewCommand::Discard {
+                name,
+                force,
+                allow_foreign_owner,
+            } => {
+                let mut params = serde_json::Map::new();
+                params.insert("action".to_owned(), json!("discard"));
+                params.insert("name".to_owned(), json!(name));
+                if *force {
+                    params.insert("force".to_owned(), json!(true));
+                }
+                if *allow_foreign_owner {
+                    params.insert("allow_foreign_owner".to_owned(), json!(true));
+                }
+                attach_caller_env(&mut params);
+                let result = client(single_root)?.call("view", Value::Object(params))?;
+                report::print_result("view", &result, cli.json)
+            }
             ViewCommand::Orphans { stale_after } => {
                 let mut params = serde_json::Map::new();
                 params.insert("action".to_owned(), json!("orphans"));

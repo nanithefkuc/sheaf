@@ -945,6 +945,33 @@ fn format_view(value: &Value) -> String {
                 format!("view {name:?} abandoned (history retained)")
             }
         }
+        Some("restore") => {
+            let name = value
+                .get("view")
+                .and_then(|v| get_str(v, "name"))
+                .unwrap_or("?");
+            let restored = value
+                .get("restored")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if restored {
+                format!("view {name:?} restored from recorded WAL projection")
+            } else {
+                format!("view {name:?} backing directory already present")
+            }
+        }
+        Some("promote") => {
+            let name = get_str(value, "view").unwrap_or("?");
+            let synced = value
+                .get("synced_commits")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            format!("view {name:?} promoted ({synced} commit(s) recorded)")
+        }
+        Some("discard") => {
+            let name = get_str(value, "name").unwrap_or("?");
+            format!("view {name:?} discarded (uncaptured RAM edits dropped)")
+        }
         Some("orphans") => {
             let cand = value.get("candidates").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
             let blocked = value.get("blocked").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);

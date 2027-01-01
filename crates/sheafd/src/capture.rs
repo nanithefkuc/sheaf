@@ -95,7 +95,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::json;
 use sheaf_capture::classifier::hard_ignored_rel;
 use sheaf_capture::opgroup::OpGroupTracker;
-use sheaf_capture::{CaptureEvent, CaptureMeta, CaptureSink, Provenance};
+use sheaf_capture::{BatchDeliveryResult, CaptureEvent, CaptureMeta, CaptureSink, Provenance};
 use sheaf_core::blob::{BlobHash, hash_bytes, hash_hex};
 use sheaf_core::chapter::SessionKey;
 use sheaf_core::classify::{ClassifyRules, classify};
@@ -331,7 +331,10 @@ impl CapturePending {
     /// Returns `Some(suppressed_count)` when a repeated retained-head failure
     /// should be logged now, or `None` when suppressed by the rate limit.
     fn should_log_retained_failure(&mut self) -> Option<u64> {
-        let now = Instant::now();
+        self.should_log_retained_failure_at(Instant::now())
+    }
+
+    fn should_log_retained_failure_at(&mut self, now: Instant) -> Option<u64> {
         match self.last_fail_log {
             Some(prev) if now.duration_since(prev) < RETAINED_FAIL_LOG_INTERVAL => {
                 self.suppressed_fail_logs = self.suppressed_fail_logs.saturating_add(1);
@@ -449,9 +452,13 @@ pub fn process_event(
     // against a stale next_lsn.
     if stats.commit_uncertain {
         stats.events_deferred += 1;
-        tracing::error!(
-            "store commit state is uncertain; capture processing halted under the lock"
-        );
+        if let Some(suppressed) = pending.should_log_retained_failure() {
+            tracing::error!(
+                retained = pending.len(),
+                suppressed,
+                "store commit state is uncertain; capture processing halted under the lock"
+            );
+        }
         return Err(io::Error::new(
             io::ErrorKind::Other,
             "store commit state is uncertain; event retained",
@@ -890,7 +897,7 @@ fn handle_rename(
 /// translating provenance through the §4.6 total table (see module docs).
 /// Successful non-empty per-session commits are recorded into the §4.4
 /// runtime grouping drive.
-fn apply_persistent_redaction<'a>(
+pub(crate) fn apply_persistent_redaction<'a>(
     store: &Store,
     bytes: &'a [u8],
     is_symlink: bool,
@@ -1882,6 +1889,131 @@ impl CaptureSink for CaptureBridge<'_> {
             }
         }
         result
+    }
+
+    fn capture_batch(&mut self, events: &[CaptureEvent]) -> BatchDeliveryResult {
+        if events.len() <= 1 || self.store.config().storage.fsync == "always" {
+            for (idx, event) in events.iter().enumerate() {
+                if let Err(err) = self.capture(event.clone()) {
+                    return BatchDeliveryResult::partial(idx, err);
+                }
+            }
+            return BatchDeliveryResult::ok(events.len());
+        }
+        let records_before = self.store.records().len();
+        let mut lease_actors: Vec<String> = Vec::new();
+        self.store.set_capture_group_mode(true);
+        for (idx, raw_event) in events.iter().enumerate() {
+            let mut event = raw_event.clone();
+            let has_explicit_actor = event_meta(&event)
+                .actor
+                .as_deref()
+                .is_some_and(|a| !a.is_empty() && a != "unknown");
+            if !has_explicit_actor {
+                if let Some((lease, dirty)) = self.attribution_lease.as_mut() {
+                    let trust = self.store.config().agents.watcher_lease_trust();
+                    let now = Instant::now();
+                    let timeline = self.store.timeline();
+                    if let Some(actor) = resolve_lease_actor_for_event(
+                        *lease, trust, *dirty, timeline, &event, now,
+                    ) {
+                        let lease_session =
+                            lease.active_lease().and_then(|l| l.session.clone());
+                        let meta = event_meta_mut(&mut event);
+                        meta.actor = Some(actor.clone());
+                        if meta.session.is_none() {
+                            meta.session = lease_session;
+                        }
+                        if !lease_actors.contains(&actor) {
+                            lease_actors.push(actor);
+                        }
+                    }
+                } else if let Some(ref actor) = self.actor_override {
+                    let meta = event_meta_mut(&mut event);
+                    meta.actor = Some(actor.clone());
+                }
+            }
+            let now = now_ms();
+            let mut drive = self
+                .opgroups
+                .as_deref_mut()
+                .map(|tracker| OpGroupDrive {
+                    tracker,
+                    now_ms: now,
+                });
+            let window_ms = self.reuse_window_ms;
+            let mut reuse = self
+                .reuse_table
+                .as_deref_mut()
+                .map(|table| ReuseDrive {
+                    table,
+                    window_ms,
+                    now_ms: now,
+                });
+            let step_res = match self.pending.as_deref_mut() {
+                Some(pending) => process_event(
+                    self.store,
+                    self.stats,
+                    pending,
+                    event,
+                    drive.as_mut(),
+                    reuse.as_mut(),
+                ),
+                None => process_event_unretained(self.store, self.stats, event, drive.as_mut()),
+            };
+            if let Err(err) = step_res {
+                self.store.set_capture_group_mode(false);
+                if let Err(flush_err) = self.store.flush_group_commit() {
+                    if classify_commit_uncertain(&flush_err) {
+                        self.stats.commit_uncertain = true;
+                    }
+                    return BatchDeliveryResult::partial(
+                        0,
+                        io::Error::other(format!("group commit flush failed: {flush_err}")),
+                    );
+                }
+                if !lease_actors.is_empty() {
+                    if let Some((lease, _)) = self.attribution_lease.as_mut() {
+                        let timeline = self.store.timeline();
+                        for entry in &self.store.records()[records_before..] {
+                            if let Record::Sheet(sheet) = &entry.record {
+                                if let Some(name) = timeline.actors().name(sheet.actor) {
+                                    if lease_actors.iter().any(|a| a == name) {
+                                        lease.note_attributed_sheet(sheet.id);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return BatchDeliveryResult::partial(idx, err);
+            }
+        }
+        self.store.set_capture_group_mode(false);
+        if let Err(flush_err) = self.store.flush_group_commit() {
+            if classify_commit_uncertain(&flush_err) {
+                self.stats.commit_uncertain = true;
+            }
+            return BatchDeliveryResult::partial(
+                0,
+                io::Error::other(format!("group commit flush failed: {flush_err}")),
+            );
+        }
+        if !lease_actors.is_empty() {
+            if let Some((lease, _)) = self.attribution_lease.as_mut() {
+                let timeline = self.store.timeline();
+                for entry in &self.store.records()[records_before..] {
+                    if let Record::Sheet(sheet) = &entry.record {
+                        if let Some(name) = timeline.actors().name(sheet.actor) {
+                            if lease_actors.iter().any(|a| a == name) {
+                                lease.note_attributed_sheet(sheet.id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        BatchDeliveryResult::ok(events.len())
     }
 }
 
@@ -3228,20 +3360,19 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
     h.iter().map(|word| format!("{word:08x}")).collect()
 }
 
-/// One capture event handed from the FUSE delivery loop to the store thread.
+/// One batch of capture events handed from the FUSE/WinFsp delivery loop to
+/// the single store thread.
 pub struct CaptureDelivery {
-    pub event: CaptureEvent,
-    /// Cross-module responder: the runtime (same crate, different module)
-    /// completes the delivery with the durable commit result.
-    pub reply: mpsc::Sender<io::Result<()>>,
+    pub events: Vec<CaptureEvent>,
+    /// Cross-module responder: the runtime completes the delivery with the
+    /// durable prefix acknowledgement result ONLY after the WAL sync barrier.
+    pub reply: mpsc::Sender<BatchDeliveryResult>,
 }
 
-/// The FUSE-mode capture sink: `capture` runs on the FUSE delivery loop
-/// (never in a request handler), so it hands the event to the single store
-/// thread over a channel and blocks until the durable commit result
-/// arrives. The runtime's event loop drains the channel every iteration,
-/// and the store thread's own filesystem traffic through the mount is
-/// served by the FUSE dispatch thread, which never waits on deliveries.
+/// The FUSE-mode capture sink: `capture` / `capture_batch` run on the FUSE
+/// delivery loop (never in a request handler), handing events to the single
+/// store thread over a channel and blocking until the durable commit result
+/// arrives.
 pub struct FuseSinkBridge {
     tx: mpsc::Sender<CaptureDelivery>,
 }
@@ -3254,24 +3385,50 @@ impl FuseSinkBridge {
 
 impl CaptureSink for FuseSinkBridge {
     fn capture(&mut self, event: CaptureEvent) -> io::Result<()> {
+        let res = self.capture_batch(&[event]);
+        if res.acknowledged >= 1 && res.error.is_none() {
+            Ok(())
+        } else {
+            Err(res.error.unwrap_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Other,
+                    "daemon capture did not acknowledge event",
+                )
+            }))
+        }
+    }
+
+    fn capture_batch(&mut self, events: &[CaptureEvent]) -> BatchDeliveryResult {
+        if events.is_empty() {
+            return BatchDeliveryResult::ok(0);
+        }
         let (reply_tx, reply_rx) = mpsc::channel();
-        self.tx
+        if self
+            .tx
             .send(CaptureDelivery {
-                event,
+                events: events.to_vec(),
                 reply: reply_tx,
             })
-            .map_err(|_| {
+            .is_err()
+        {
+            return BatchDeliveryResult::partial(
+                0,
                 io::Error::new(
                     io::ErrorKind::BrokenPipe,
                     "daemon capture channel is closed",
-                )
-            })?;
-        reply_rx.recv().map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "daemon capture reply was lost",
-            )
-        })?
+                ),
+            );
+        }
+        match reply_rx.recv() {
+            Ok(res) => res,
+            Err(_) => BatchDeliveryResult::partial(
+                0,
+                io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "daemon capture reply was lost",
+                ),
+            ),
+        }
     }
 }
 
@@ -4452,5 +4609,49 @@ mod tests {
         assert_eq!(clean_end.attributed_sheets.len(), 1);
         assert!(clean_end.ambiguous_paths.is_empty());
         assert!(clean_end.downgrade_reason.is_none());
+    }
+
+    #[test]
+    fn commit_uncertain_rate_limits_repeated_error_logs() {
+        let (_dir, mut store) = init_store_with_config(None);
+        let mut stats = RuntimeStats {
+            commit_uncertain: true,
+            ..RuntimeStats::default()
+        };
+        let mut pending = CapturePending::new();
+
+        for _ in 0..5 {
+            let err = process_event(
+                &mut store,
+                &mut stats,
+                &mut pending,
+                CaptureEvent::Upsert {
+                    path: std::path::PathBuf::from("a.txt"),
+                    bytes: b"hello
+".to_vec(),
+                    is_symlink: false,
+                    mode: 0o644,
+                    meta: CaptureMeta::unknown(),
+                },
+                None,
+                None,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("uncertain"));
+        }
+
+        assert_eq!(stats.events_deferred, 5);
+        assert_eq!(pending.suppressed_fail_logs, 4);
+        let last = pending.last_fail_log.expect("first failure logged");
+        assert_eq!(
+            pending.should_log_retained_failure_at(last + Duration::from_secs(10)),
+            None
+        );
+        assert_eq!(pending.suppressed_fail_logs, 5);
+        assert_eq!(
+            pending.should_log_retained_failure_at(last + RETAINED_FAIL_LOG_INTERVAL),
+            Some(5)
+        );
+        assert_eq!(pending.suppressed_fail_logs, 0);
     }
 }

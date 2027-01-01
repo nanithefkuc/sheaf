@@ -110,6 +110,10 @@ pub struct InodeRec {
     pub kind: NodeKind,
     /// `st_mode` as last observed.
     pub mode: u32,
+    /// Monotonic local write generation incremented on through-the-mount
+    /// mutations so an in-flight capture acknowledgment cannot clear a newer
+    /// dirty state.
+    pub write_gen: u32,
     /// Open write-capable handles (open file descriptions, not fds).
     pub writable_handles: usize,
     /// Backing content (or mode) may differ from the projection.
@@ -145,6 +149,7 @@ impl InodeRec {
             projection: None,
             kind,
             mode,
+            write_gen: 0,
             writable_handles: 0,
             dirty: false,
             daemon_pending: false,

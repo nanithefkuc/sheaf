@@ -1154,7 +1154,17 @@ Observed on an active Tier F (`fuse.sheaf` on ext4, no reflinks) multi-agent Rus
 | `.sheaf/views/<active>/` | 25 MiB | 22.4 MiB | Full worktree copy on ext4 (no reflinks); drives the ~32.6 MiB total `.sheaf/` footprint while a View is open |
 | **Total `.sheaf/` (1 active View)** | **~32.6 MiB** | **~26.7 MiB** | Single-day sample only; not yet a multi-week growth baseline |
 
-* **Daemon RSS (Tier F):** `sheafd` observed at ~249–363 MiB RSS (473 MiB HWM) during active FUSE + View traffic on 581 watched files — above the idle 100k-file budget (`≤ 200 MB`) and worth profiling separately.
+* **Daemon RSS (Tier F):** On Day 1 (before PR #14 / #21 / #22), `sheafd` reached 248–363 MiB RSS (473 MiB HWM). After the inode-table, arena, fd-cache, and log-rotation optimization passes (PR #14 + #21 + #22), mid-build Tier F traffic sits comfortably below the 200 MB budget:
+
+| Metric | Day 1 Baseline | After PR #14 | Post-PR #14 + #21 + #22 (mid-build) |
+| :--- | :--- | :--- | :--- |
+| RSS | 248–363 MiB | 129–158 MiB | **82.9 MiB (76.6 MiB PSS)** |
+| Peak HWM | 473 MiB | 172 MiB | **151.4 MiB** |
+| Largest mmap (`inodes`) | 160 MiB (6 arenas) | 98.25 MiB | **25.1 MiB (~4× smaller)** |
+| `[heap]` + thread arena | 76.6 MiB + 160 MiB | 31.0 MiB + 25.4 MiB | **29.1 MiB + 11.4 MiB** |
+| Open FDs | 663 | 1,329 | **322 (`DIR_FD_CACHE_MAX=256` + active handles)** |
+| `sheafd.log` | 5 KiB | 70 MiB (333k lines) | **865 B** (rotated to `sheafd.log.1`) |
+| `sheaf_v2_doctor` | `clean: true` (3 `.sheaf-txn-*`) | `clean: true` (0 leftovers) | **`clean: true` (0 leftovers, 4,439 records)** |
 
 ---
 

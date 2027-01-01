@@ -85,6 +85,8 @@ pub enum InvalOp {
 pub struct CaptureCommit {
     pub nodeid: u64,
     pub new_proj: Projection,
+    /// Inode `write_gen` observed when this capture image was snapshotted.
+    pub write_gen: u32,
 }
 
 /// Wakes the background delivery loop. Request handlers never deliver
@@ -329,8 +331,11 @@ pub struct FuseState {
     classifier: Classifier,
     /// Durable bounded volatile ring at `<alias>/.sheaf/volatile/ring`
     /// (§4.3): eligible volatile bytes are mirrored here, never emitted
-    /// as Sheets.
-    ring: RecoveryRing,
+    /// as Sheets. Held under its own mutex so ring disk I/O runs outside
+    /// `Mutex<FuseState>`.
+    ring: Arc<Mutex<RecoveryRing>>,
+    /// Coalesced pending volatile bytes awaiting off-lock ring insertion.
+    ring_outbox: std::collections::BTreeMap<PathBuf, Vec<u8>>,
     /// Pinned backing root alias (`/proc/<pid>/fd/<dirfd>`), validated
     /// against the backing dirfd at construction. All classifier/ring
     /// pathname metadata IO resolves through it directly to the real
@@ -421,7 +426,10 @@ impl FuseState {
             }
         }
         let classifier = Classifier::with_pinned_backing_root(&alias, &options);
-        let ring = RecoveryRing::new(alias.join(".sheaf").join("volatile").join("ring"), &options)?;
+        let ring = Arc::new(Mutex::new(RecoveryRing::new(
+            alias.join(".sheaf").join("volatile").join("ring"),
+            &options,
+        )?));
         Ok(Self {
             root: root.to_path_buf(),
             backing,
@@ -441,6 +449,7 @@ impl FuseState {
             daemon_tgid_order: Vec::new(),
             classifier,
             ring,
+            ring_outbox: std::collections::BTreeMap::new(),
             alias_root: alias,
             path_masks: HashMap::new(),
             verified_by_path: HashMap::new(),
@@ -760,7 +769,35 @@ impl FuseState {
     /// Narrow internal accessor for the sibling `vfs` module: volatile ring
     /// membership for inspection (§4.3).
     pub(crate) fn ring_contains(&self, rel: &Path) -> bool {
-        self.ring.contains(rel)
+        self.ring_outbox.contains_key(rel)
+            || self
+                .ring
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(rel)
+    }
+
+    /// Flush all queued and coalesced volatile ring entries outside the state mutex.
+    pub(crate) fn flush_ring(state: &Mutex<FuseState>, force_all: bool) {
+        let (ring, items) = {
+            let mut st = state_lock(state);
+            let items = std::mem::take(&mut st.ring_outbox);
+            (st.ring.clone(), items)
+        };
+        let mut r = ring.lock().unwrap_or_else(|e| e.into_inner());
+        for (path, bytes) in items {
+            if let Err(e) = r.insert(&path, &bytes) {
+                warn!(errno = e.raw_os_error(), "volatile ring insert failed");
+            }
+        }
+        let flush_res = if force_all {
+            r.flush_all()
+        } else {
+            r.flush_coalesced()
+        };
+        if let Err(e) = flush_res {
+            warn!(errno = e.raw_os_error(), "volatile ring coalesced flush failed");
+        }
     }
 
     /// Allocate the next directory-handle id (sibling `vfs` opendir).
@@ -894,7 +931,7 @@ impl FuseState {
 
     /// True when the delivery FIFO currently has no queued events.
     pub(crate) fn outbox_is_empty(&self) -> bool {
-        self.outbox.is_empty()
+        self.outbox.is_empty() && self.ring_outbox.is_empty()
     }
 
     /// Refresh root-level ignore rules (`mtime` check on `.gitignore`,
@@ -982,6 +1019,7 @@ impl FuseState {
                 rec.daemon_pending = true;
             } else {
                 rec.dirty = true;
+                rec.write_gen = rec.write_gen.wrapping_add(1);
             }
         }
     }
@@ -993,6 +1031,7 @@ impl FuseState {
         if let Some(rec) = self.inodes.get_mut(&nodeid) {
             rec.verified_clean = None;
             rec.dirty = true;
+            rec.write_gen = rec.write_gen.wrapping_add(1);
         }
     }
 
@@ -1003,6 +1042,7 @@ impl FuseState {
         if let Some(rec) = self.inodes.get_mut(&nodeid) {
             rec.verified_clean = None;
             rec.mode = mode;
+            rec.write_gen = rec.write_gen.wrapping_add(1);
             rec.dirty = true;
         }
     }
@@ -1577,9 +1617,9 @@ impl FuseState {
                     && bytes.len() as u64 <= self.options.max_volatile_file_bytes
                     && !self.classifier.ring_excluded(&path)
                 {
-                    if let Err(e) = self.ring.insert(&path, &bytes) {
-                        warn!(errno = e.raw_os_error(), "volatile ring insert failed");
-                    }
+                    // Queue for off-mutex ring insertion (automatically
+                    // deduplicating rapid overwrites to the same path).
+                    self.ring_outbox.insert(path, bytes);
                 }
                 return;
             }
@@ -1598,6 +1638,7 @@ impl FuseState {
         // episode ends here and other sessions' episodes go stale. The
         // queued observation is retained until delivered, so a later save
         // by the same session already builds on this one.
+        let write_gen = self.inodes.get(&nodeid).map(|r| r.write_gen).unwrap_or(0);
         let session = meta.session.clone();
         self.outbox.push_back(OutboxItem {
             event: CaptureEvent::Upsert {
@@ -1607,17 +1648,24 @@ impl FuseState {
                 mode,
                 meta,
             },
-            commit: Some(CaptureCommit { nodeid, new_proj }),
+            commit: Some(CaptureCommit {
+                nodeid,
+                new_proj,
+                write_gen,
+            }),
         });
         self.end_saving_episode(session.as_deref(), &path);
     }
 
     /// Record an accepted capture: the projection moves to the delivered
-    /// image.
+    /// image. Only clears `dirty` when no newer write has incremented
+    /// `write_gen` while this capture was in flight.
     fn commit_capture(&mut self, c: CaptureCommit) {
         if let Some(rec) = self.inodes.get_mut(&c.nodeid) {
             rec.projection = Some(Box::new(c.new_proj));
-            rec.dirty = false;
+            if rec.write_gen == c.write_gen {
+                rec.dirty = false;
+            }
             rec.new_since_mount = false;
             rec.last_capture = Some(Instant::now());
         }
@@ -1628,21 +1676,41 @@ impl FuseState {
         self.outbox.pop_front()
     }
 
-    /// Drain the delivery FIFO: deliver every queued event through the
-    /// sink and commit the results. A single serialized delivery gate
-    /// covers taking the FIFO head, the sink callback and the commit or
-    /// restore, so concurrent drains can never interleave or reorder.
-    /// The state mutex is never held across the sink call. On the first
-    /// delivery error the failed item is restored to the head, the tail
-    /// keeps its original order and the drain stops: nothing is dropped
-    /// and nothing past the failure is acknowledged.
+    /// Take a bounded FIFO prefix of queued events for batched delivery.
+    fn take_outbox_batch(&mut self, max_items: usize, max_bytes: u64) -> Vec<OutboxItem> {
+        let mut batch = Vec::new();
+        let mut total_bytes = 0u64;
+        while batch.len() < max_items {
+            let Some(front) = self.outbox.front() else {
+                break;
+            };
+            let item_bytes = match &front.event {
+                CaptureEvent::Upsert { bytes, .. } => bytes.len() as u64,
+                _ => 256,
+            };
+            if !batch.is_empty() && total_bytes.saturating_add(item_bytes) > max_bytes {
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(item_bytes);
+            if let Some(item) = self.outbox.pop_front() {
+                batch.push(item);
+            }
+        }
+        batch
+    }
+
+    /// Drain the delivery FIFO: deliver queued events in bounded batches
+    /// through the sink and commit only the acknowledged prefix. A single
+    /// serialized delivery gate covers taking the FIFO prefix, the sink
+    /// callback and the commit or restore, so concurrent drains can never
+    /// interleave or reorder. The state mutex is never held across the sink
+    /// call. On partial or full delivery error, every unacknowledged item is
+    /// restored to the FIFO head in exact original order and the drain stops.
     pub fn drain(state: &Mutex<FuseState>) -> io::Result<()> {
-        // Clone the sink and the delivery gate OUTSIDE the state lock:
-        // the gate must be held across the sink call WITHOUT a state
-        // guard — borrowing it through a temporary state guard does not
-        // compile, and holding the state mutex across the sink would
-        // deadlock a blocking durable-store commit that needs filesystem
-        // responses to finish.
+        // Drain queued volatile ring updates outside the state lock first.
+        Self::flush_ring(state, false);
+        const MAX_DRAIN_BATCH_ITEMS: usize = 64;
+        const MAX_DRAIN_BATCH_BYTES: u64 = 4 * 1024 * 1024;
         let (sink, gate) = {
             let st = state_lock(state);
             (st.sink.clone(), st.delivery_gate.clone())
@@ -1651,49 +1719,70 @@ impl FuseState {
         loop {
             // The gate serialises take -> deliver -> commit/restore.
             let _gate = gate.lock().unwrap_or_else(|e| e.into_inner());
-            let item = { state_lock(state).outbox_head() };
-            let Some(item) = item else { break };
-            let result = {
-                let mut s = sink.lock().unwrap_or_else(|e| e.into_inner());
-                // Clone: the original must survive a failed delivery so it
-                // can be restored to the FIFO head with its exact bytes.
-                s.capture(item.event.clone())
+            let mut items = {
+                state_lock(state)
+                    .take_outbox_batch(MAX_DRAIN_BATCH_ITEMS, MAX_DRAIN_BATCH_BYTES)
             };
-            match result {
-                Ok(()) => {
-                    let mut st = state_lock(state);
-                    st.last_delivery_warn = None;
-                    st.suppressed_delivery_warns = 0;
+            if items.is_empty() {
+                break;
+            }
+            let events: Vec<CaptureEvent> = items.iter().map(|i| i.event.clone()).collect();
+            let res = {
+                let mut s = sink.lock().unwrap_or_else(|e| e.into_inner());
+                if events.len() == 1 {
+                    match s.capture(events[0].clone()) {
+                        Ok(()) => crate::BatchDeliveryResult::ok(1),
+                        Err(e) => crate::BatchDeliveryResult::partial(0, e),
+                    }
+                } else {
+                    s.capture_batch(&events)
+                }
+            };
+            let acked = res.acknowledged.min(items.len());
+            let rest = items.split_off(acked);
+            if acked > 0 {
+                let mut st = state_lock(state);
+                st.last_delivery_warn = None;
+                st.suppressed_delivery_warns = 0;
+                for item in items {
                     if let Some(c) = item.commit {
                         st.commit_capture(c);
                     }
                 }
-                Err(e) => {
-                    let mut st = state_lock(state);
+            }
+            if !rest.is_empty() || res.error.is_some() {
+                let err = res.error.unwrap_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::Other,
+                        "capture batch returned incomplete acknowledgement without error",
+                    )
+                });
+                let mut st = state_lock(state);
+                for item in rest.into_iter().rev() {
                     st.outbox.push_front(item);
-                    let now = Instant::now();
-                    let should_log = match st.last_delivery_warn {
-                        Some(prev) if now.duration_since(prev) < Duration::from_secs(30) => {
-                            st.suppressed_delivery_warns =
-                                st.suppressed_delivery_warns.saturating_add(1);
-                            false
-                        }
-                        _ => {
-                            st.last_delivery_warn = Some(now);
-                            true
-                        }
-                    };
-                    if should_log {
-                        let suppressed = std::mem::take(&mut st.suppressed_delivery_warns);
-                        warn!(
-                            errno = e.raw_os_error(),
-                            suppressed,
-                            "delivery failed; observation retained at FIFO head"
-                        );
-                    }
-                    last_err = Some(e);
-                    break;
                 }
+                let now = Instant::now();
+                let should_log = match st.last_delivery_warn {
+                    Some(prev) if now.duration_since(prev) < Duration::from_secs(30) => {
+                        st.suppressed_delivery_warns =
+                            st.suppressed_delivery_warns.saturating_add(1);
+                        false
+                    }
+                    _ => {
+                        st.last_delivery_warn = Some(now);
+                        true
+                    }
+                };
+                if should_log {
+                    let suppressed = std::mem::take(&mut st.suppressed_delivery_warns);
+                    warn!(
+                        errno = err.raw_os_error(),
+                        suppressed,
+                        "delivery failed; observation retained at FIFO head"
+                    );
+                }
+                last_err = Some(err);
+                break;
             }
         }
         match last_err {

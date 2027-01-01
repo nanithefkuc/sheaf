@@ -40,6 +40,7 @@ pub mod generation;
 pub mod highwater;
 pub mod import;
 pub mod materialize;
+pub mod metrics;
 pub mod observations;
 pub mod profile;
 pub mod purge;
@@ -64,6 +65,7 @@ pub use generation::{GenerationError, GenerationHeader};
 pub use highwater::{Highwater, WatermarkSlot};
 pub use import::ImportEntry;
 pub use materialize::{MaterializeError, Materializer, StepOutcome};
+pub use metrics::{StoreIoMetrics, StoreIoSnapshot};
 pub use observations::{Observation, ObservationLog};
 pub use purge::{PurgeOptions, PurgeReport, RedactionRule, RedactionRuleSet, purge_store};
 pub use record::{

@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use sheaf_core::blob::{BlobError, BlobHash, BlobSource, hash_bytes, hash_hex};
 
 use crate::fs::{Fs, PublishMode, PublishMove, ensure_dir_durable, publish_file};
+use crate::metrics::StoreIoMetrics;
 
 /// Default zstd level for blob compression (`[storage].zstd_level`, §6.2).
 pub const DEFAULT_ZSTD_LEVEL: i32 = 3;
@@ -54,6 +55,7 @@ pub struct BlobStore {
     root: PathBuf,
     zstd_level: i32,
     nonce: AtomicU64,
+    metrics: Arc<StoreIoMetrics>,
 }
 
 impl Clone for BlobStore {
@@ -63,6 +65,7 @@ impl Clone for BlobStore {
             root: self.root.clone(),
             zstd_level: self.zstd_level,
             nonce: AtomicU64::new(self.nonce.load(Ordering::Relaxed)),
+            metrics: Arc::clone(&self.metrics),
         }
     }
 }
@@ -74,7 +77,14 @@ impl BlobStore {
             root: root.into(),
             zstd_level,
             nonce: AtomicU64::new(0),
+            metrics: Arc::new(StoreIoMetrics::default()),
         }
+    }
+
+    /// Attaches shared store I/O metrics to this blob store.
+    pub fn with_metrics(mut self, metrics: Arc<StoreIoMetrics>) -> Self {
+        self.metrics = metrics;
+        self
     }
 
     /// Default-configured store at `root`.
@@ -102,21 +112,29 @@ impl BlobStore {
         let hash = hash_bytes(bytes);
         let path = self.path_for(&hash);
         if self.fs.exists(&path) {
+            self.metrics.record_blob_dedup();
             return Ok(hash);
         }
         let dir = path
             .parent()
             .expect("blob path always has a shard directory");
         ensure_dir_durable(&*self.fs, dir)?;
-        let compressed = zstd::bulk::compress(bytes, self.zstd_level)
+        let compressed = zstd::bulk::compress(bytes, self.store_zstd_level())
             .map_err(|err| BlobStoreError::Compression(err.to_string()))?;
         let hex = hash_hex(&hash);
         let nonce = self.nonce.fetch_add(1, Ordering::Relaxed);
         let tmp = dir.join(format!(".tmp-{hex}-{nonce}"));
         self.fs.write(&tmp, &compressed)?;
         self.fs.sync_file(&tmp)?;
+        self.metrics.record_blob_file_sync();
         publish_file(&*self.fs, &tmp, &path, PublishMode::ReplaceOwned)?;
+        self.metrics.record_blob_dir_sync();
+        self.metrics.record_blob_new(compressed.len() as u64);
         Ok(hash)
+    }
+
+    fn store_zstd_level(&self) -> i32 {
+        self.zstd_level
     }
 
     /// Starts a batched blob write that amortizes file/directory fsyncs across
@@ -189,11 +207,13 @@ impl<'a> BlobBatch<'a> {
     pub fn put(&mut self, bytes: &[u8]) -> Result<BlobHash, BlobStoreError> {
         let hash = hash_bytes(bytes);
         if self.queued_hashes.contains(&hash) {
+            self.store.metrics.record_blob_dedup();
             return Ok(hash);
         }
         let path = self.store.path_for(&hash);
         if self.store.fs.exists(&path) {
             self.queued_hashes.insert(hash);
+            self.store.metrics.record_blob_dedup();
             return Ok(hash);
         }
         let dir = path
@@ -209,6 +229,7 @@ impl<'a> BlobBatch<'a> {
         let nonce = self.store.nonce.fetch_add(1, Ordering::Relaxed);
         let tmp = dir.join(format!(".tmp-{hex}-{nonce}"));
         self.store.fs.write(&tmp, &compressed)?;
+        self.store.metrics.record_blob_new(compressed.len() as u64);
         self.queued_hashes.insert(hash);
         self.pending.push((tmp, path, dir));
         if self.pending.len() >= BLOB_BATCH_FLUSH_THRESHOLD {
@@ -226,6 +247,7 @@ impl<'a> BlobBatch<'a> {
         //    all temp files first lets the kernel coalesce dirty journal pages.
         for (tmp, _, _) in &self.pending {
             self.store.fs.sync_file(tmp)?;
+            self.store.metrics.record_blob_file_sync();
         }
         // 2. Atomically publish each synced temp file into its shard dir.
         let batch: Vec<(PathBuf, PathBuf, PathBuf)> = self.pending.drain(..).collect();
@@ -238,7 +260,11 @@ impl<'a> BlobBatch<'a> {
             })
             .collect();
         self.store.fs.publish_moves(&moves)?;
+        let mut synced_dirs = HashSet::new();
         for (_, _, dir) in batch {
+            if synced_dirs.insert(dir.clone()) {
+                self.store.metrics.record_blob_dir_sync();
+            }
             self.touched_shards.insert(dir);
         }
         Ok(())

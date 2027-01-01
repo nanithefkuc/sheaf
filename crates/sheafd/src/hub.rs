@@ -331,12 +331,25 @@ impl HubRuntime {
                 .set_external_stream_active(hub_subs_active || slot.compat_server.subscriber_count() > 0);
             let was_loaded = slot.runtime.is_store_loaded();
             let commits_before = slot.runtime.stats().commits;
-            if let Err(err) = slot.runtime.poll_capture_and_maintenance(Duration::ZERO) {
-                tracing::error!(
-                    root = %slot.canonical_root.display(),
-                    error = %err,
-                    "hub capture poll failed; events remain retained"
-                );
+            let now = Instant::now();
+            if slot.runtime.poll_retry.is_due(now) {
+                match slot.runtime.poll_capture_and_maintenance(Duration::ZERO) {
+                    Ok(()) => slot.runtime.poll_retry.on_success(),
+                    Err(err) => {
+                        let decision = slot.runtime.poll_retry.on_failure(Instant::now());
+                        if decision.should_log {
+                            tracing::error!(
+                                root = %slot.canonical_root.display(),
+                                error = %err,
+                                streak = decision.streak,
+                                backoff_ms = decision.backoff_ms,
+                                suppressed = decision.suppressed,
+                                retained = slot.runtime.pending.len(),
+                                "hub capture poll failed; events remain retained"
+                            );
+                        }
+                    }
+                }
             }
             let drained = slot.runtime.drain_stream_events();
             for ev in drained {
@@ -451,18 +464,24 @@ impl HubRuntime {
                     revents: 0,
                 });
             }
+            let backing_off = slot.runtime.poll_retry.is_backing_off(now);
             #[cfg(target_os = "linux")]
-            if let Some(inotify_fd) = slot.runtime.inotify_raw_fd() {
-                fds.push(libc::pollfd {
-                    fd: inotify_fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                });
+            if !backing_off {
+                if let Some(inotify_fd) = slot.runtime.inotify_raw_fd() {
+                    fds.push(libc::pollfd {
+                        fd: inotify_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    });
+                }
+            }
+            if let Some(retry_wait) = slot.runtime.poll_retry.remaining(now) {
+                wait = wait.min(retry_wait);
             }
             if let Some(compat_wait) = slot.compat_server.next_poll_timeout(now) {
                 wait = wait.min(compat_wait);
             }
-            if slot.runtime.watcher_pending_count() > 0 {
+            if !backing_off && slot.runtime.watcher_pending_count() > 0 {
                 wait = wait.min(WATCHER_ACTIVE_POLL);
             }
             if slot.runtime.is_store_loaded() {
@@ -2037,6 +2056,87 @@ mod tests {
         drop(sub);
         drop(client);
         hub.stop();
+    }
+
+    #[test]
+    fn hub_capture_poll_backs_off_on_commit_uncertain() {
+        let hub_dir = TempDir::new().unwrap();
+        let repo = init_repo(&[("a.txt", "v1
+")], 5);
+        let mut hub = HubRuntime::startup(HubConfig {
+            socket_path: hub_dir.path().join("hub-backoff.sock"),
+            initial_roots: vec![repo.path().to_path_buf()],
+            idle_unload_s: 60,
+        })
+        .unwrap();
+
+        let key = hub.roots.keys().next().unwrap().clone();
+        {
+            let slot = hub.roots.get_mut(&key).unwrap();
+            slot.runtime.stats_mut().commit_uncertain = true;
+        }
+
+        std::fs::write(repo.path().join("a.txt"), "v2
+").unwrap();
+        // Wait for the watcher settle window (5 ms) so the upsert is ready to fire.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            hub.step().unwrap();
+            if hub.roots.get(&key).unwrap().runtime.stats().events_deferred > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let deferred_after_first = hub.roots.get(&key).unwrap().runtime.stats().events_deferred;
+        assert_eq!(
+            deferred_after_first, 1,
+            "first failing capture should record one deferred attempt"
+        );
+        assert!(
+            hub.roots
+                .get(&key)
+                .unwrap()
+                .runtime
+                .poll_retry
+                .is_backing_off(Instant::now()),
+            "hub root should enter backoff after capture poll failure"
+        );
+
+        // Immediate repeated steps inside the 50 ms backoff window must skip
+        // polling the wedged root instead of spinning.
+        for _ in 0..10 {
+            hub.step().unwrap();
+        }
+        assert_eq!(
+            hub.roots.get(&key).unwrap().runtime.stats().events_deferred,
+            1,
+            "steps during backoff window must not re-poll failing root"
+        );
+
+        // Once the initial 50 ms backoff expires, the next step retries once
+        // and doubles the backoff window to 100 ms.
+        std::thread::sleep(Duration::from_millis(60));
+        hub.step().unwrap();
+        assert_eq!(
+            hub.roots.get(&key).unwrap().runtime.stats().events_deferred,
+            2,
+            "next step after backoff expires should attempt one retry"
+        );
+        let rem = hub
+            .roots
+            .get(&key)
+            .unwrap()
+            .runtime
+            .poll_retry
+            .remaining(Instant::now())
+            .expect("second failure should schedule a doubled backoff");
+        assert!(
+            rem > Duration::from_millis(50),
+            "second backoff should exceed initial 50 ms (got {rem:?})"
+        );
+
+        hub.finish();
     }
 }
 

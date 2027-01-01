@@ -29,11 +29,12 @@ use sheaf_core::blob::{BlobHash, hash_bytes};
 use sheaf_core::dirop::RelPath;
 use sheaf_core::ids::{Lsn, TxnId};
 use sheaf_core::sheet::{Sheet, SheetPayload};
-use sheaf_core::txn::{DirStep, TxnPlan};
+use sheaf_core::txn::{DirStep, TxnKind, TxnPlan};
 
 use crate::blobs::{BlobStore, BlobStoreError};
 use crate::fs::Fs;
 use crate::materialize::{Materializer, StepOutcome};
+use crate::metrics::StoreIoMetrics;
 use crate::observations::ObservationLog;
 use crate::record::Record;
 use crate::staging::{Staging, StagingError, StagingOwner};
@@ -113,6 +114,7 @@ pub struct Executor {
     store_id: u64,
     generation: u64,
     hook: Option<TestHook>,
+    metrics: Arc<StoreIoMetrics>,
 }
 
 impl fmt::Debug for Executor {
@@ -151,12 +153,84 @@ impl Executor {
             store_id,
             generation,
             hook: None,
+            metrics: Arc::new(StoreIoMetrics::default()),
         }
+    }
+
+    /// Attaches shared store I/O metrics to this executor.
+    pub fn set_metrics(&mut self, metrics: Arc<StoreIoMetrics>) {
+        self.wal.set_metrics(Arc::clone(&metrics));
+        self.metrics = metrics;
     }
 
     /// The Lsn (and therefore `TxnId`) the next `TxnBegin` will receive.
     pub fn next_lsn(&self) -> Lsn {
         self.wal.next_lsn()
+    }
+
+    /// True when the underlying WAL has staged batches awaiting `sync_wal`.
+    pub fn wal_has_pending_sync(&self) -> bool {
+        self.wal.has_pending_sync()
+    }
+
+    /// True when the underlying WAL writer is poisoned after an I/O failure.
+    pub fn wal_is_poisoned(&self) -> bool {
+        self.wal.is_poisoned()
+    }
+
+    /// Appends a single-frame non-materializing capture transaction into the
+    /// WAL **without** calling `wal.sync()` yet (for group commit). Returns
+    /// `Ok(None)` when the plan is ineligible or exceeds `max_batch_bytes`
+    /// when combined with `TxnCommit` (caller should flush any staged group
+    /// and execute normally).
+    pub fn append_single_frame_capture_unsynced(
+        &mut self,
+        plan: &TxnPlan,
+        records: &[Record],
+        new_blobs: &[(BlobHash, Vec<u8>)],
+    ) -> Result<Option<ExecReport>, ExecError> {
+        let needs_staging = !plan.writes.is_empty() || !plan.dirs.is_empty();
+        if plan.kind != TxnKind::Capture || needs_staging || self.hook.is_some() {
+            return Ok(None);
+        }
+        self.put_new_blobs(new_blobs)?;
+        if let Some((path, blob)) = missing_blob(&self.blobs, plan)? {
+            return Err(ExecError::MissingBlob { path, blob });
+        }
+        validate_record_blobs(&self.blobs, records)?;
+        self.validate_batch(plan, records)?;
+        let mut single = Vec::with_capacity(records.len() + 2);
+        single.push(Record::TxnBegin(plan.clone()));
+        single.extend_from_slice(records);
+        single.push(Record::TxnCommit {
+            txn: plan.id,
+            drift: Vec::new(),
+        });
+        match self.wal.append_batch(&single) {
+            Ok(_) => {
+                self.metrics.record_single_frame_txn();
+                Ok(Some(ExecReport {
+                    txn: plan.id,
+                    applied: Vec::new(),
+                    skipped: Vec::new(),
+                    drift: Vec::new(),
+                }))
+            }
+            Err(WalError::BatchTooLarge { .. }) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Flushes any staged group-commit WAL batches through one durability
+    /// barrier (one segment sync + one `HIGHWATER` acknowledgement).
+    pub fn sync_wal(&mut self, grouped_txns: u64) -> Result<(), ExecError> {
+        if self.wal.has_pending_sync() {
+            self.wal.sync()?;
+            if grouped_txns > 0 {
+                self.metrics.record_group_commit(grouped_txns);
+            }
+        }
+        Ok(())
     }
 
     /// Appends `records` as one batch and publishes it (the §6.1 durability
@@ -247,6 +321,39 @@ impl Executor {
             generation: self.generation,
             txn: plan.id,
         };
+        // Fast path for non-materializing capture transactions: encode
+        // `[TxnBegin, records..., TxnCommit]` into a single atomic WAL batch
+        // and publish with one durability barrier instead of two. Falls back
+        // to the two-frame path if adding `TxnCommit` would cross
+        // `max_batch_bytes`. Materializing transactions (including stale-write
+        // captures that carry `writes` or `dirs`) and hooked test plans always
+        // preserve the two-frame intent -> materialize -> commit protocol.
+        if plan.kind == TxnKind::Capture && !needs_staging && self.hook.is_none() {
+            let mut single = Vec::with_capacity(records.len() + 2);
+            single.push(Record::TxnBegin(plan.clone()));
+            single.extend_from_slice(records);
+            single.push(Record::TxnCommit {
+                txn: plan.id,
+                drift: Vec::new(),
+            });
+            match self.wal.append_batch(&single) {
+                Ok(_) => {
+                    self.wal.sync()?;
+                    self.metrics.record_single_frame_txn();
+                    return Ok(ExecReport {
+                        txn: plan.id,
+                        applied: Vec::new(),
+                        skipped: Vec::new(),
+                        drift: Vec::new(),
+                    });
+                }
+                Err(WalError::BatchTooLarge { .. }) => {
+                    // Fall through to two-frame protocol if intent alone fits.
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+
         if needs_staging {
             self.staging.reserve(&owner)?;
         }
@@ -276,6 +383,7 @@ impl Executor {
             drift: drift_paths,
         }])?;
         self.wal.sync()?;
+        self.metrics.record_two_frame_txn();
 
         // Post-commit cleanup (§3.9): remove the staging directory once empty.
         // Any parked drift entry still in a slot is retained untouched so
