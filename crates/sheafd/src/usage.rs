@@ -65,6 +65,7 @@ struct ScannedFile {
     file_id: FileIdentity,
     logical_bytes: u64,
     allocated_bytes: u64,
+    nlink: u64,
     spans: Vec<ExtentSpan>,
 }
 
@@ -97,6 +98,7 @@ struct ScanContext {
     any_file_scanned: bool,
     checked_main_paths: BTreeSet<PathBuf>,
     main_intervals: BTreeMap<u64, Vec<(u64, u64)>>,
+    main_inodes: BTreeSet<FileIdentity>,
     files: Vec<ScannedFile>,
     buckets: Vec<BucketRaw>,
 }
@@ -112,6 +114,7 @@ impl ScanContext {
             any_file_scanned: false,
             checked_main_paths: BTreeSet::new(),
             main_intervals: BTreeMap::new(),
+            main_inodes: BTreeSet::new(),
             files: Vec::new(),
             buckets: Vec::new(),
         }
@@ -208,6 +211,7 @@ impl ScanContext {
                     file_id,
                     logical_bytes: meta.len(),
                     allocated_bytes: 0,
+                    nlink: 1,
                     spans: Vec::new(),
                 });
                 continue;
@@ -246,14 +250,14 @@ impl ScanContext {
         self.any_file_scanned = true;
         let logical_bytes = meta.len();
         #[cfg(unix)]
-        let (allocated_bytes, dev, _ino) = {
+        let (allocated_bytes, dev, _ino, nlink) = {
             use std::os::unix::fs::MetadataExt;
-            (meta.blocks() * 512, meta.dev(), meta.ino())
+            (meta.blocks() * 512, meta.dev(), meta.ino(), meta.nlink())
         };
         #[cfg(not(unix))]
-        let (allocated_bytes, dev, _ino) = {
+        let (allocated_bytes, dev, _ino, nlink) = {
             self.block_accounting_unsupported = true;
-            (logical_bytes, 0u64, 0u64)
+            (logical_bytes, 0u64, 0u64, 1u64)
         };
         let file_id = file_identity_from_meta(path, meta);
 
@@ -318,7 +322,24 @@ impl ScanContext {
             }
             #[cfg(not(target_os = "linux"))]
             {
+                let _ = dev;
                 self.fiemap_unsupported = true;
+            }
+
+            #[cfg(unix)]
+            if nlink > 1 {
+                if let Some(v_root) = view_root_for_main_check {
+                    if let Ok(rel) = path.strip_prefix(v_root) {
+                        let same_main = self.main_root.join(rel);
+                        self.check_main_hardlink(&same_main, &file_id, &spans);
+                        if let Some(orig_rel) = view_renames.and_then(|map| map.get(rel)) {
+                            if orig_rel != rel {
+                                let orig_main = self.main_root.join(orig_rel);
+                                self.check_main_hardlink(&orig_main, &file_id, &spans);
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -327,8 +348,42 @@ impl ScanContext {
             file_id,
             logical_bytes,
             allocated_bytes,
+            nlink,
             spans,
         });
+    }
+
+    #[cfg(unix)]
+    fn check_main_hardlink(
+        &mut self,
+        main_file: &Path,
+        expected_id: &FileIdentity,
+        spans: &[ExtentSpan],
+    ) {
+        match fs::symlink_metadata(main_file) {
+            Ok(m_meta) => {
+                if !m_meta.file_type().is_symlink() && m_meta.is_file() {
+                    let main_id = file_identity_from_meta(main_file, &m_meta);
+                    if &main_id == expected_id {
+                        self.main_inodes.insert(expected_id.clone());
+                        if !spans.is_empty() {
+                            let list = match expected_id {
+                                FileIdentity::Inode { dev, .. } => {
+                                    self.main_intervals.entry(*dev).or_default()
+                                }
+                            };
+                            for sp in spans {
+                                if sp.end > sp.start {
+                                    list.push((sp.start, sp.end));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => self.record_inaccessible(main_file, &err),
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -453,7 +508,11 @@ impl ScanContext {
         // Map each file's physical extents to unique elementary segments on `dev`.
         let mut file_segments: Vec<Vec<(u64, usize)>> = Vec::with_capacity(self.files.len());
         let mut fallback_counts: BTreeMap<FileIdentity, usize> = BTreeMap::new();
+        let mut inode_counts: BTreeMap<FileIdentity, usize> = BTreeMap::new();
         for f in &self.files {
+            if f.allocated_bytes > 0 {
+                *inode_counts.entry(f.file_id.clone()).or_insert(0) += 1;
+            }
             if !f.spans.is_empty() {
                 let mut seen: BTreeSet<(u64, usize)> = BTreeSet::new();
                 for sp in &f.spans {
@@ -501,13 +560,18 @@ impl ScanContext {
             }
             let bucket = &mut per_bucket[f.bucket_id];
             if !file_segments[idx].is_empty() {
+                let inode_count = *inode_counts.get(&f.file_id).unwrap_or(&1);
+                let external_hardlink = f.nlink > inode_count as u64;
+                let in_main_inode = self.main_inodes.contains(&f.file_id);
                 for &(dev, seg_idx) in &file_segments[idx] {
                     let seg = &dev_segments[&dev][seg_idx];
                     let bytes = seg.len;
-                    let shared_any = seg.cover_count > 1 || seg.in_main || seg.flagged_shared;
+                    let in_main = seg.in_main || in_main_inode;
+                    let shared_any =
+                        seg.cover_count > 1 || in_main || seg.flagged_shared || external_hardlink;
                     if shared_any {
                         bucket.shared_allocated_bytes += bytes;
-                        if seg.in_main {
+                        if in_main {
                             bucket.shared_with_main_bytes += bytes;
                         }
                     } else {
@@ -516,7 +580,7 @@ impl ScanContext {
                     if claimed_segments.insert((dev, seg_idx)) {
                         bucket.deduped_allocated_bytes += bytes;
                         total_deduped += bytes;
-                        if seg.in_main {
+                        if in_main {
                             total_shared_main += bytes;
                         }
                         if shared_any {
@@ -528,15 +592,24 @@ impl ScanContext {
                 }
             } else if f.allocated_bytes > 0 {
                 let count = *fallback_counts.get(&f.file_id).unwrap_or(&1);
-                if count > 1 {
+                let in_main = self.main_inodes.contains(&f.file_id);
+                let external_hardlink = f.nlink > count as u64;
+                let shared_any = count > 1 || in_main || external_hardlink;
+                if shared_any {
                     bucket.shared_allocated_bytes += f.allocated_bytes;
+                    if in_main {
+                        bucket.shared_with_main_bytes += f.allocated_bytes;
+                    }
                 } else {
                     bucket.unique_allocated_bytes += f.allocated_bytes;
                 }
                 if claimed_fallback.insert(f.file_id.clone()) {
                     bucket.deduped_allocated_bytes += f.allocated_bytes;
                     total_deduped += f.allocated_bytes;
-                    if count > 1 {
+                    if in_main {
+                        total_shared_main += f.allocated_bytes;
+                    }
+                    if shared_any {
                         total_shared += f.allocated_bytes;
                     } else {
                         total_unique += f.allocated_bytes;
@@ -1279,6 +1352,7 @@ mod tests {
             file_id: FileIdentity::Path(PathBuf::from("a/f")),
             logical_bytes: 4096,
             allocated_bytes: 4096,
+            nlink: 1,
             spans: vec![ExtentSpan {
                 dev: 1,
                 start: 1000,
@@ -1294,6 +1368,7 @@ mod tests {
             file_id: FileIdentity::Path(PathBuf::from("b/f")),
             logical_bytes: 4096,
             allocated_bytes: 4096,
+            nlink: 1,
             spans: vec![ExtentSpan {
                 dev: 1,
                 start: 1000,
@@ -1352,6 +1427,7 @@ mod tests {
             file_id: FileIdentity::Path(PathBuf::from("ok")),
             logical_bytes: 512,
             allocated_bytes: 512,
+            nlink: 1,
             spans: vec![ExtentSpan {
                 dev: 1,
                 start: 42,
@@ -1387,6 +1463,7 @@ mod tests {
             file_id: FileIdentity::Path(PathBuf::from("a/f1")),
             logical_bytes: 8192,
             allocated_bytes: 8192,
+            nlink: 1,
             spans: vec![ExtentSpan {
                 dev: 1,
                 start: 1000,
@@ -1403,6 +1480,7 @@ mod tests {
             file_id: FileIdentity::Path(PathBuf::from("b/f2")),
             logical_bytes: 8192,
             allocated_bytes: 8192,
+            nlink: 1,
             spans: vec![
                 ExtentSpan {
                     dev: 1,
@@ -1427,6 +1505,7 @@ mod tests {
             file_id: FileIdentity::Path(PathBuf::from("b/renamed")),
             logical_bytes: 4096,
             allocated_bytes: 4096,
+            nlink: 1,
             spans: vec![ExtentSpan {
                 dev: 1,
                 start: 30000,
@@ -1503,5 +1582,82 @@ mod tests {
             !untracked.iter().any(|d| d["name"] == "escape-link"),
             "symlinked view dir must not be followed into main: {u}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardlinked_main_file_in_view_counts_as_shared_with_main() {
+        use std::sync::Arc;
+        use sheaf_store::fs::RealFs;
+        use sheaf_store::record::Record;
+        use sheaf_store::store::Store;
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let payload = vec![b'A'; 8192];
+        fs::write(root.join("shared.bin"), &payload).unwrap();
+        let mut store = Store::init(Arc::new(RealFs), &root).unwrap();
+
+        let view_root = root.join(".sheaf/views/hl-view");
+        fs::create_dir_all(&view_root).unwrap();
+        store
+            .publish_metadata(Record::ViewSpawn {
+                view: 1,
+                name: "hl-view".to_owned(),
+                parent: 0,
+                at_lsn: store.timeline().last_lsn(),
+                root: view_root.display().to_string(),
+            })
+            .unwrap();
+        fs::hard_link(root.join("shared.bin"), view_root.join("shared.bin")).unwrap();
+
+        let u = compute_usage_from_store(
+            &store,
+            &UsageOptions {
+                include_views: true,
+                include_history: false,
+                view: Some("hl-view".to_owned()),
+            },
+        )
+        .unwrap();
+        let view_entry = &u["views"]["active"][0];
+        assert_eq!(view_entry["unique_allocated_bytes"], json!(0), "{u}");
+        let shared = view_entry["shared_allocated_bytes"].as_u64().unwrap();
+        assert!(shared > 0, "expected shared_allocated_bytes > 0: {u}");
+        assert_eq!(view_entry["shared_with_main_bytes"], json!(shared), "{u}");
+    }
+
+    #[test]
+    fn hardlink_only_fallback_counts_main_hardlink_as_shared_with_main() {
+        let mut ctx = ScanContext::new(PathBuf::from("/tmp/repo"));
+        let b0 = ctx.alloc_bucket("view:hl", None);
+        ctx.any_file_scanned = true;
+        ctx.fiemap_unsupported = true;
+        ctx.buckets[b0].file_count = 1;
+        ctx.buckets[b0].logical_bytes = 4096;
+        ctx.buckets[b0].raw_allocated_bytes = 4096;
+        #[cfg(unix)]
+        let fid = FileIdentity::Inode { dev: 7, ino: 42 };
+        #[cfg(not(unix))]
+        let fid = FileIdentity::Path(PathBuf::from("hl/f"));
+        ctx.main_inodes.insert(fid.clone());
+        ctx.files.push(ScannedFile {
+            bucket_id: b0,
+            file_id: fid,
+            logical_bytes: 4096,
+            allocated_bytes: 4096,
+            nlink: 2,
+            spans: Vec::new(),
+        });
+
+        let (sums, totals) = ctx.summarize();
+        assert_eq!(totals.confidence, "estimate");
+        assert_eq!(totals.sharing_accounting, "hardlink_only_fiemap_unsupported");
+        assert_eq!(sums[b0].unique_allocated_bytes, 0);
+        assert_eq!(sums[b0].shared_allocated_bytes, 4096);
+        assert_eq!(sums[b0].shared_with_main_bytes, 4096);
+        assert_eq!(totals.unique_allocated_bytes, 0);
+        assert_eq!(totals.shared_allocated_bytes, 4096);
+        assert_eq!(totals.shared_with_main_bytes, 4096);
     }
 }

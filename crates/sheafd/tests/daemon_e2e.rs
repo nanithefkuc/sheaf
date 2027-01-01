@@ -1983,3 +1983,292 @@ fn astra_regression_guards_finish_retry_hunk_auth_verify_drift_drop_and_fifo() {
 
     drop(daemon2);
 }
+
+#[test]
+fn watcher_reconcile_flushes_recent_save_inside_settle_window() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::write(root.join("seed.txt"), "seed\n").unwrap();
+    init_store(&root);
+    // Long settle window (5s) & long periodic reconcile interval so ordinary `poll`
+    // would not flush an immediate save on its own.
+    std::fs::write(
+        root.join(".sheaf/config.toml"),
+        "[capture]\nsettle_ms = 5000\nreconcile_interval_s = 3600\n",
+    )
+    .unwrap();
+
+    let daemon = spawn_daemon(&root);
+    wait_daemon(&root);
+
+    let marker = "RECONCILE_IMMEDIATE_SETTLE_TOKEN_7429";
+    std::fs::write(root.join("notes.txt"), format!("{marker}\n")).unwrap();
+
+    // Wait briefly only so the daemon loop has processed or kernel queued the inotify event
+    // well inside the 5000ms settle window (actually even 0ms works because mutation_barrier
+    // drains inotify + runs reconcile_walk!). Let's invoke reconcile IMMEDIATELY.
+    let rec = call_ok(&root, "reconcile", json!({}));
+    assert_eq!(rec["backend"], json!("watcher"), "{rec}");
+    assert!(
+        rec["events"].as_u64().unwrap_or(0) > 0,
+        "expected reconcile to process the immediate save: {rec}"
+    );
+    assert!(
+        rec["commits"].as_u64().unwrap_or(0) > 0,
+        "expected reconcile to commit the immediate save: {rec}"
+    );
+    assert_eq!(
+        rec["pending_events"],
+        json!(0),
+        "expected no pending watcher items left unsettled: {rec}"
+    );
+
+    let grep_res = call_ok(
+        &root,
+        "grep",
+        json!({ "pattern": marker, "path": "notes.txt" }),
+    );
+    assert_eq!(
+        grep_res["count"],
+        json!(1),
+        "expected saved token to be immediately searchable via grep after reconcile: {grep_res}"
+    );
+
+    drop(daemon);
+}
+
+#[test]
+fn whole_path_and_view_apply_avoid_conflict_with_integrated_hunks() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let base_text: String = (0..=16).map(|i| format!("line-{i}\n")).collect();
+    std::fs::write(root.join("f1.txt"), &base_text).unwrap();
+    std::fs::write(root.join("f2.txt"), &base_text).unwrap();
+    std::fs::write(root.join("f3.txt"), &base_text).unwrap();
+    init_store(&root);
+
+    let daemon = spawn_daemon(&root);
+    wait_daemon(&root);
+
+    // 1. Spawn view v_paths, edit f1.txt in two separated hunks (line-2 and line-14).
+    let sp1 = call_ok(
+        &root,
+        "view",
+        json!({ "action": "spawn", "name": "v_paths", "no_git_worktree": true }),
+    );
+    let v1_root = Path::new(sp1["view"]["root"].as_str().unwrap()).to_path_buf();
+    let v1_text = base_text
+        .replace("line-2\n", "line-2-VIEW\n")
+        .replace("line-14\n", "line-14-VIEW\n");
+    std::fs::write(v1_root.join("f1.txt"), &v1_text).unwrap();
+
+    // Concurrent independent human edit in main on line-8.
+    let main1_text = base_text.replace("line-8\n", "line-8-HUMAN\n");
+    std::fs::write(root.join("f1.txt"), &main1_text).unwrap();
+    call_ok(&root, "reconcile", json!({}));
+
+    let diff1 = call_ok(&root, "view", json!({ "action": "diff", "name": "v_paths" }));
+    let hunks1 = diff1["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "f1.txt")
+        .unwrap()["hunks"]
+        .as_array()
+        .unwrap();
+    assert_eq!(hunks1.len(), 2, "{diff1}");
+    let h0_1 = hunks1[0]["id"].as_str().unwrap().to_owned();
+
+    // Cherry-pick only hunk 0 first.
+    let dry_h0 = call_ok(
+        &root,
+        "view",
+        json!({ "action": "apply", "name": "v_paths", "hunks": [&h0_1], "dry_run": true }),
+    );
+    let tok_h0 = dry_h0["plan_token"].as_str().unwrap().to_owned();
+    call_ok(
+        &root,
+        "view",
+        json!({ "action": "apply", "name": "v_paths", "hunks": [&h0_1], "plan_token": tok_h0 }),
+    );
+
+    // Now apply whole path `f1.txt`: must NOT conflict with already-integrated h0_1!
+    let dry_whole_path = call_ok(
+        &root,
+        "view",
+        json!({ "action": "apply", "name": "v_paths", "paths": ["f1.txt"], "dry_run": true }),
+    );
+    assert_eq!(dry_whole_path["hazards"], json!([]), "{dry_whole_path}");
+    let tok_whole_path = dry_whole_path["plan_token"].as_str().unwrap().to_owned();
+    let app_whole_path = call_ok(
+        &root,
+        "view",
+        json!({ "action": "apply", "name": "v_paths", "paths": ["f1.txt"], "plan_token": tok_whole_path }),
+    );
+    assert_eq!(app_whole_path["applied"], json!(["f1.txt"]), "{app_whole_path}");
+    assert_eq!(
+        app_whole_path["lifecycle_state"],
+        json!("applied_full"),
+        "{app_whole_path}"
+    );
+    assert_eq!(
+        call_ok(&root, "status", json!({}))["open_conflicts"],
+        json!(0)
+    );
+    let final_f1 = std::fs::read_to_string(root.join("f1.txt")).unwrap();
+    assert!(final_f1.contains("line-2-VIEW\n"), "{final_f1}");
+    assert!(final_f1.contains("line-8-HUMAN\n"), "{final_f1}");
+    assert!(final_f1.contains("line-14-VIEW\n"), "{final_f1}");
+    let fin1 = call_ok(&root, "view", json!({ "action": "finish", "name": "v_paths" }));
+    assert_eq!(fin1["finished"], json!(true));
+
+    // 2. Whole-View apply (no selectors) after partial hunk integration on f2.txt.
+    let sp2 = call_ok(
+        &root,
+        "view",
+        json!({ "action": "spawn", "name": "v_whole", "no_git_worktree": true }),
+    );
+    let v2_root = Path::new(sp2["view"]["root"].as_str().unwrap()).to_path_buf();
+    let v2_text = base_text
+        .replace("line-2\n", "line-2-V2\n")
+        .replace("line-14\n", "line-14-V2\n");
+    std::fs::write(v2_root.join("f2.txt"), &v2_text).unwrap();
+    std::fs::write(
+        root.join("f2.txt"),
+        base_text.replace("line-8\n", "line-8-MAIN2\n"),
+    )
+    .unwrap();
+    call_ok(&root, "reconcile", json!({}));
+
+    let diff2 = call_ok(&root, "view", json!({ "action": "diff", "name": "v_whole" }));
+    let h0_2 = diff2["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "f2.txt")
+        .unwrap()["hunks"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let dry2_h0 = call_ok(
+        &root,
+        "view",
+        json!({ "action": "apply", "name": "v_whole", "hunks": [&h0_2], "dry_run": true }),
+    );
+    call_ok(
+        &root,
+        "view",
+        json!({
+            "action": "apply",
+            "name": "v_whole",
+            "hunks": [&h0_2],
+            "plan_token": dry2_h0["plan_token"],
+        }),
+    );
+
+    let dry2_whole = call_ok(
+        &root,
+        "view",
+        json!({ "action": "apply", "name": "v_whole", "dry_run": true }),
+    );
+    assert_eq!(dry2_whole["hazards"], json!([]), "{dry2_whole}");
+    let app2_whole = call_ok(
+        &root,
+        "view",
+        json!({
+            "action": "apply",
+            "name": "v_whole",
+            "plan_token": dry2_whole["plan_token"],
+        }),
+    );
+    assert_eq!(app2_whole["applied"], json!(["f2.txt"]), "{app2_whole}");
+    assert_eq!(
+        app2_whole["lifecycle_state"],
+        json!("applied_full"),
+        "{app2_whole}"
+    );
+    assert_eq!(
+        call_ok(&root, "status", json!({}))["open_conflicts"],
+        json!(0)
+    );
+    let final_f2 = std::fs::read_to_string(root.join("f2.txt")).unwrap();
+    assert!(final_f2.contains("line-2-V2\n"), "{final_f2}");
+    assert!(final_f2.contains("line-8-MAIN2\n"), "{final_f2}");
+    assert!(final_f2.contains("line-14-V2\n"), "{final_f2}");
+    let fin2 = call_ok(&root, "view", json!({ "action": "finish", "name": "v_whole" }));
+    assert_eq!(fin2["finished"], json!(true));
+
+    // 3. Real conflict on hunk 1 STILL conflicts on hunk 1 without falsely conflicting on hunk 0.
+    let sp3 = call_ok(
+        &root,
+        "view",
+        json!({ "action": "spawn", "name": "v_conf", "no_git_worktree": true }),
+    );
+    let v3_root = Path::new(sp3["view"]["root"].as_str().unwrap()).to_path_buf();
+    let v3_text = base_text
+        .replace("line-2\n", "line-2-V3\n")
+        .replace("line-14\n", "line-14-V3\n");
+    std::fs::write(v3_root.join("f3.txt"), &v3_text).unwrap();
+    // Human conflicts specifically on line-14 (hunk 1).
+    std::fs::write(
+        root.join("f3.txt"),
+        base_text.replace("line-14\n", "line-14-HUMAN-CONFLICT\n"),
+    )
+    .unwrap();
+    call_ok(&root, "reconcile", json!({}));
+
+    let diff3 = call_ok(&root, "view", json!({ "action": "diff", "name": "v_conf" }));
+    let h0_3 = diff3["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "f3.txt")
+        .unwrap()["hunks"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let dry3_h0 = call_ok(
+        &root,
+        "view",
+        json!({ "action": "apply", "name": "v_conf", "hunks": [&h0_3], "dry_run": true }),
+    );
+    call_ok(
+        &root,
+        "view",
+        json!({
+            "action": "apply",
+            "name": "v_conf",
+            "hunks": [&h0_3],
+            "plan_token": dry3_h0["plan_token"],
+        }),
+    );
+
+    let dry3_err = call_err(
+        &root,
+        "view",
+        json!({ "action": "apply", "name": "v_conf", "paths": ["f3.txt"], "dry_run": true }),
+    );
+    assert_eq!(dry3_err.code, codes::REJECTED);
+    let data3 = dry3_err.data.expect("hazard data");
+    let hazards3 = data3["hazards"].as_array().unwrap();
+    assert_eq!(hazards3.len(), 1, "only hunk 1 must hazard: {data3}");
+    assert_eq!(hazards3[0]["lines"], json!([15, 15]), "{data3}");
+
+    let app3_err = call_err(
+        &root,
+        "view",
+        json!({ "action": "apply", "name": "v_conf", "paths": ["f3.txt"] }),
+    );
+    assert_eq!(app3_err.code, codes::REJECTED);
+    let f3_after = std::fs::read_to_string(root.join("f3.txt")).unwrap();
+    assert!(
+        f3_after.contains("line-2-V3\n"),
+        "hunk 0 must remain cleanly applied: {f3_after}"
+    );
+    assert!(
+        f3_after.contains("line-14-HUMAN-CONFLICT\n"),
+        "{f3_after}"
+    );
+
+    drop(daemon);
+}

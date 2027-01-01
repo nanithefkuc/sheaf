@@ -2103,6 +2103,20 @@ pub fn discover_with_readiness(
         })
         .collect();
 
+    let resolved_targets: Vec<_> = report
+        .resolved_targets
+        .into_iter()
+        .filter(|rt| {
+            pinned_canon_opt.as_ref().is_none_or(|pinned_canon| {
+                let owner = rt.store_root.as_ref().or(rt.resolved_root.as_ref());
+                owner.is_some_and(|p| {
+                    let c = p.canonicalize().unwrap_or_else(|_| p.clone());
+                    c.starts_with(pinned_canon)
+                })
+            })
+        })
+        .collect();
+
     Ok(json!({
         "read_only": true,
         "workspace": report.workspace.display().to_string(),
@@ -2113,6 +2127,7 @@ pub fn discover_with_readiness(
         "truncated": report.truncated,
         "repos": repos_json,
         "managed_views_targeted": managed_views_targeted,
+        "resolved_targets": resolved_targets,
         "inaccessible_paths": report.inaccessible_paths,
     }))
 }

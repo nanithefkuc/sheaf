@@ -107,6 +107,23 @@ pub struct InaccessibleEntry {
     pub error: String,
 }
 
+/// Resolution of an explicit discovery target (file, subdirectory, repo root, or managed View)
+/// back to its owning repository or managed View.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedTarget {
+    pub target: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_root: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<RepoKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub view_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub view_root: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub store_root: Option<PathBuf>,
+}
+
 /// Result of a bounded read-only workspace discovery scan.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoverReport {
@@ -118,6 +135,8 @@ pub struct DiscoverReport {
     pub truncated: bool,
     pub repos: Vec<DiscoveredRepo>,
     pub managed_views_targeted: Vec<ManagedViewTarget>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolved_targets: Vec<ResolvedTarget>,
     pub inaccessible_paths: Vec<InaccessibleEntry>,
 }
 
@@ -126,6 +145,11 @@ struct ManagedViewEntry {
     store_root: PathBuf,
     view_name: String,
     view_root: PathBuf,
+}
+
+enum AncestorResolution {
+    ManagedView(ManagedViewEntry),
+    Repo { root: PathBuf, kind: RepoKind },
 }
 
 /// Discover Sheaf repositories and Git worktrees in a workspace or explicit targets.
@@ -159,25 +183,160 @@ pub fn discover_repos(opts: &DiscoverOptions) -> Result<DiscoverReport, String> 
     let mut raw_candidates: Vec<(PathBuf, RepoKind, bool, Option<String>, Option<String>, usize)> =
         Vec::new();
     let mut managed_views_by_canon: BTreeMap<PathBuf, ManagedViewEntry> = BTreeMap::new();
+    let mut explicit_targeted_views: BTreeMap<PathBuf, ManagedViewTarget> = BTreeMap::new();
     let mut explicitly_targeted_canons: BTreeSet<PathBuf> = BTreeSet::new();
-
-    if explicit_mode {
-        for t in &opts.targets {
-            explicitly_targeted_canons.insert(canon_or_raw(t));
-        }
-    }
+    let mut resolved_targets: Vec<ResolvedTarget> = Vec::new();
+    let mut unenrolled_file_parents_added: BTreeSet<PathBuf> = BTreeSet::new();
 
     let mut queue: VecDeque<(PathBuf, usize, bool)> = VecDeque::new();
-    for root in scan_roots {
-        let canon = canon_or_raw(&root);
-        if !within_scope(&canon, scope_canon.as_deref()) {
-            inaccessible_paths.push(InaccessibleEntry {
-                path: root,
-                error: "path is outside discovery scope".to_owned(),
-            });
-            continue;
+    if explicit_mode {
+        for raw_target in &opts.targets {
+            if let Err(err) = fs::symlink_metadata(raw_target) {
+                inaccessible_paths.push(InaccessibleEntry {
+                    path: raw_target.clone(),
+                    error: err.to_string(),
+                });
+                continue;
+            }
+            let canon = canon_or_raw(raw_target);
+            if !within_scope(&canon, scope_canon.as_deref()) {
+                inaccessible_paths.push(InaccessibleEntry {
+                    path: raw_target.clone(),
+                    error: "path is outside discovery scope".to_owned(),
+                });
+                continue;
+            }
+            let meta = match fs::metadata(&canon) {
+                Ok(m) => m,
+                Err(err) => {
+                    inaccessible_paths.push(InaccessibleEntry {
+                        path: canon,
+                        error: err.to_string(),
+                    });
+                    continue;
+                }
+            };
+            let (start_dir, is_file_target) = if meta.is_dir() {
+                (canon.clone(), false)
+            } else if meta.is_file() {
+                let Some(parent) = canon.parent().map(Path::to_path_buf) else {
+                    inaccessible_paths.push(InaccessibleEntry {
+                        path: canon,
+                        error: "file has no parent directory".to_owned(),
+                    });
+                    continue;
+                };
+                (parent, true)
+            } else {
+                inaccessible_paths.push(InaccessibleEntry {
+                    path: canon,
+                    error: "not a file or directory".to_owned(),
+                });
+                continue;
+            };
+
+            if !within_scope(&start_dir, scope_canon.as_deref()) {
+                inaccessible_paths.push(InaccessibleEntry {
+                    path: canon,
+                    error: "path is outside discovery scope".to_owned(),
+                });
+                continue;
+            }
+
+            if let Some(resolution) = resolve_ancestor_owner(
+                &start_dir,
+                &workspace,
+                scope_canon.as_deref(),
+                &managed_views_by_canon,
+                max_depth,
+                max_entries,
+                &mut entries_scanned,
+                &mut truncated,
+            ) {
+                match resolution {
+                    AncestorResolution::ManagedView(mv) => {
+                        let view_canon = canon_or_raw(&mv.view_root);
+                        managed_views_by_canon
+                            .entry(view_canon)
+                            .or_insert_with(|| mv.clone());
+                        explicit_targeted_views.insert(
+                            canon.clone(),
+                            ManagedViewTarget {
+                                target: canon.clone(),
+                                view_root: mv.view_root.clone(),
+                                view_name: mv.view_name.clone(),
+                                store_root: mv.store_root.clone(),
+                            },
+                        );
+                        resolved_targets.push(ResolvedTarget {
+                            target: canon,
+                            resolved_root: Some(mv.store_root.clone()),
+                            kind: Some(RepoKind::V2),
+                            view_name: Some(mv.view_name),
+                            view_root: Some(mv.view_root),
+                            store_root: Some(mv.store_root),
+                        });
+                    }
+                    AncestorResolution::Repo { root: owner_root, kind } => {
+                        explicitly_targeted_canons.insert(owner_root.clone());
+                        queue.push_back((owner_root.clone(), 0, true));
+                        resolved_targets.push(ResolvedTarget {
+                            target: canon,
+                            resolved_root: Some(owner_root),
+                            kind: Some(kind),
+                            view_name: None,
+                            view_root: None,
+                            store_root: None,
+                        });
+                    }
+                }
+            } else if is_file_target {
+                let has_git = fs::symlink_metadata(start_dir.join(".git")).is_ok()
+                    && !is_stub_gitfile(&start_dir);
+                let kind = if has_git {
+                    RepoKind::UnenrolledGit
+                } else {
+                    RepoKind::Unenrolled
+                };
+                if !visited_paths.contains(&start_dir)
+                    && unenrolled_file_parents_added.insert(start_dir.clone())
+                {
+                    entries_scanned += 1;
+                    raw_candidates.push((start_dir.clone(), kind, has_git, None, None, 0));
+                }
+                resolved_targets.push(ResolvedTarget {
+                    target: canon,
+                    resolved_root: Some(start_dir),
+                    kind: Some(kind),
+                    view_name: None,
+                    view_root: None,
+                    store_root: None,
+                });
+            } else {
+                explicitly_targeted_canons.insert(canon.clone());
+                queue.push_back((canon.clone(), 0, true));
+                resolved_targets.push(ResolvedTarget {
+                    target: canon.clone(),
+                    resolved_root: Some(canon),
+                    kind: Some(RepoKind::Unenrolled),
+                    view_name: None,
+                    view_root: None,
+                    store_root: None,
+                });
+            }
         }
-        queue.push_back((canon, 0, explicit_mode));
+    } else {
+        for root in scan_roots {
+            let canon = canon_or_raw(&root);
+            if !within_scope(&canon, scope_canon.as_deref()) {
+                inaccessible_paths.push(InaccessibleEntry {
+                    path: root,
+                    error: "path is outside discovery scope".to_owned(),
+                });
+                continue;
+            }
+            queue.push_back((canon, 0, false));
+        }
     }
 
     while let Some((dir, depth, is_explicit_target)) = queue.pop_front() {
@@ -383,7 +542,8 @@ pub fn discover_repos(opts: &DiscoverOptions) -> Result<DiscoverReport, String> 
     // Second pass: exclude any discovered candidate that turned out to be an out-of-store
     // managed View of another v2 store discovered later in the BFS queue!
     let mut repos = Vec::new();
-    let mut targeted_views: BTreeMap<PathBuf, ManagedViewTarget> = BTreeMap::new();
+    let mut seen_repo_roots: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut targeted_views: BTreeMap<PathBuf, ManagedViewTarget> = explicit_targeted_views;
 
     for (root, kind, has_git, format_version, reason, active_views_count) in raw_candidates {
         let canon = canon_or_raw(&root);
@@ -407,6 +567,9 @@ pub fn discover_repos(opts: &DiscoverOptions) -> Result<DiscoverReport, String> 
                     },
                 );
             }
+            continue;
+        }
+        if !seen_repo_roots.insert(canon) {
             continue;
         }
         repos.push(DiscoveredRepo {
@@ -482,8 +645,79 @@ pub fn discover_repos(opts: &DiscoverOptions) -> Result<DiscoverReport, String> 
         truncated,
         repos,
         managed_views_targeted: targeted_views.into_values().collect(),
+        resolved_targets,
         inaccessible_paths,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_ancestor_owner(
+    start_dir: &Path,
+    workspace: &Path,
+    scope_canon: Option<&Path>,
+    known_views: &BTreeMap<PathBuf, ManagedViewEntry>,
+    max_depth: usize,
+    max_entries: usize,
+    entries_scanned: &mut usize,
+    truncated: &mut bool,
+) -> Option<AncestorResolution> {
+    let mut cur: Option<PathBuf> = Some(canon_or_raw(start_dir));
+    while let Some(anc) = cur {
+        if !within_scope(&anc, scope_canon) {
+            break;
+        }
+        if let Some(mv) = resolve_managed_view(&anc, known_views, scope_canon) {
+            return Some(AncestorResolution::ManagedView(mv));
+        }
+        let has_git_meta = fs::symlink_metadata(anc.join(".git")).ok();
+        if has_git_meta
+            .as_ref()
+            .is_some_and(|m| m.file_type().is_file())
+        {
+            if let Some(mv) = try_resolve_view_via_gitfile(
+                &anc,
+                Some(workspace),
+                scope_canon,
+                max_depth,
+                max_entries,
+                entries_scanned,
+                truncated,
+            ) {
+                return Some(AncestorResolution::ManagedView(mv));
+            }
+        }
+        match probe(&anc) {
+            Ok(StoreProbe::V2 { .. }) => {
+                return Some(AncestorResolution::Repo {
+                    root: anc,
+                    kind: RepoKind::V2,
+                });
+            }
+            Ok(StoreProbe::Legacy) => {
+                return Some(AncestorResolution::Repo {
+                    root: anc,
+                    kind: RepoKind::Legacy,
+                });
+            }
+            Ok(StoreProbe::Unrecognized { .. }) => {
+                return Some(AncestorResolution::Repo {
+                    root: anc,
+                    kind: RepoKind::Unrecognized,
+                });
+            }
+            Ok(StoreProbe::Absent) => {
+                if has_git_meta.is_some() && !is_stub_gitfile(&anc) {
+                    return Some(AncestorResolution::Repo {
+                        root: anc,
+                        kind: RepoKind::UnenrolledGit,
+                    });
+                }
+            }
+            Err(_) => {}
+        }
+        cur = anc.parent().map(Path::to_path_buf);
+    }
+    None
 }
 
 fn should_skip_dir_name(name: &str) -> bool {
@@ -992,6 +1226,174 @@ mod tests {
                 .any(|r| r.root.canonicalize().ok().as_ref() == Some(&ext_store)),
             "scoped discovery leaked external repo via symlink: {:?}",
             isolated.repos
+        );
+    }
+
+    #[test]
+    fn explicit_targets_resolve_nested_files_subdirs_views_and_worktrees() {
+        let ws = TempDir::new().unwrap();
+        let ws_root = ws.path().canonicalize().unwrap();
+
+        // 1. Enrolled v2 repo with nested directories and source files.
+        let repo_a = ws_root.join("alpha");
+        std::fs::create_dir_all(repo_a.join("src").join("nested")).unwrap();
+        let file_a1 = repo_a.join("src").join("lib.rs");
+        let file_a2 = repo_a.join("src").join("nested").join("mod.rs");
+        std::fs::write(&file_a1, b"pub fn a() {}\n").unwrap();
+        std::fs::write(&file_a2, b"pub fn b() {}\n").unwrap();
+        let mut store_a = Store::init(Arc::new(RealFs), &repo_a).unwrap();
+
+        // In-store View & out-of-store View with nested files/dirs.
+        let in_view = repo_a.join(".sheaf").join("views").join("v_in");
+        std::fs::create_dir_all(in_view.join("src")).unwrap();
+        let in_view_file = in_view.join("src").join("lib.rs");
+        std::fs::write(&in_view_file, b"pub fn v_in() {}\n").unwrap();
+
+        let ext_view = ws_root.join("ext_views").join("v_out");
+        std::fs::create_dir_all(ext_view.join("src")).unwrap();
+        std::fs::write(
+            ext_view.join(".git"),
+            "gitdir: /nonexistent-sheaf-view-boundary\n",
+        )
+        .unwrap();
+        let ext_view_file = ext_view.join("src").join("lib.rs");
+        std::fs::write(&ext_view_file, b"pub fn v_out() {}\n").unwrap();
+
+        store_a
+            .publish_metadata(Record::ViewSpawn {
+                view: 1,
+                name: "v_in".to_owned(),
+                parent: 0,
+                at_lsn: store_a.timeline().last_lsn(),
+                root: in_view.display().to_string(),
+            })
+            .unwrap();
+        store_a
+            .publish_metadata(Record::ViewSpawn {
+                view: 2,
+                name: "v_out".to_owned(),
+                parent: 0,
+                at_lsn: store_a.timeline().last_lsn(),
+                root: ext_view.display().to_string(),
+            })
+            .unwrap();
+        drop(store_a);
+
+        // 2. Unenrolled Git worktree with `.git` file pointing to an unenrolled Git repo.
+        let main_git = ws_root.join("main_git");
+        std::fs::create_dir_all(main_git.join(".git").join("worktrees").join("wt")).unwrap();
+        let wt_git = ws_root.join("wt_git");
+        std::fs::create_dir_all(wt_git.join("pkg")).unwrap();
+        std::fs::write(
+            wt_git.join(".git"),
+            format!("gitdir: {}/.git/worktrees/wt\n", main_git.display()),
+        )
+        .unwrap();
+        let wt_file = wt_git.join("pkg").join("main.rs");
+        std::fs::write(&wt_file, b"fn main() {}\n").unwrap();
+
+        // 3. Plain non-repo directory with a regular file.
+        let plain_dir = ws_root.join("plain");
+        std::fs::create_dir_all(&plain_dir).unwrap();
+        let plain_file = plain_dir.join("note.txt");
+        std::fs::write(&plain_file, b"hello\n").unwrap();
+
+        // Single regular source file inside v2 repo -> resolves to `repo_a` cleanly.
+        let r_file = discover_repos(&DiscoverOptions {
+            workspace: Some(ws_root.clone()),
+            targets: vec![file_a1.clone()],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(r_file.inaccessible_paths.is_empty(), "{r_file:?}");
+        assert_eq!(r_file.repos.len(), 1, "{r_file:?}");
+        assert_eq!(r_file.repos[0].root, repo_a);
+        assert_eq!(r_file.repos[0].kind, RepoKind::V2);
+        assert_eq!(r_file.resolved_targets.len(), 1);
+        assert_eq!(r_file.resolved_targets[0].resolved_root.as_ref(), Some(&repo_a));
+
+        // Ordinary nested subdirectory inside v2 repo -> resolves to `repo_a`, NOT Unenrolled.
+        let r_sub = discover_repos(&DiscoverOptions {
+            workspace: Some(ws_root.clone()),
+            targets: vec![repo_a.join("src").join("nested")],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(r_sub.inaccessible_paths.is_empty(), "{r_sub:?}");
+        assert_eq!(r_sub.repos.len(), 1, "{r_sub:?}");
+        assert_eq!(r_sub.repos[0].root, repo_a);
+        assert_eq!(r_sub.repos[0].kind, RepoKind::V2);
+
+        // Multiple targets inside the same v2 repo deduplicate to 1 DiscoveredRepo while listing both in resolved_targets.
+        let r_multi = discover_repos(&DiscoverOptions {
+            workspace: Some(ws_root.clone()),
+            targets: vec![file_a1.clone(), file_a2.clone(), repo_a.join("src")],
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(r_multi.repos.len(), 1, "{r_multi:?}");
+        assert_eq!(r_multi.resolved_targets.len(), 3, "{r_multi:?}");
+
+        // Files & subdirs inside both in-store and out-of-store managed Views resolve to ManagedViewTarget.
+        let r_views = discover_repos(&DiscoverOptions {
+            workspace: Some(ws_root.clone()),
+            targets: vec![
+                in_view_file.clone(),
+                in_view.join("src"),
+                ext_view_file.clone(),
+                ext_view.join("src"),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(r_views.repos.is_empty(), "views must not leak into repos: {r_views:?}");
+        assert_eq!(r_views.managed_views_targeted.len(), 4, "{r_views:?}");
+        assert!(r_views.managed_views_targeted.iter().all(|v| v.store_root == repo_a));
+        assert!(r_views
+            .managed_views_targeted
+            .iter()
+            .any(|v| v.target == in_view_file && v.view_name == "v_in"));
+        assert!(r_views
+            .managed_views_targeted
+            .iter()
+            .any(|v| v.target == ext_view_file && v.view_name == "v_out"));
+
+        // File inside unenrolled Git worktree resolves to wt_git (UnenrolledGit).
+        let r_wt = discover_repos(&DiscoverOptions {
+            workspace: Some(ws_root.clone()),
+            targets: vec![wt_file.clone()],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(r_wt.inaccessible_paths.is_empty(), "{r_wt:?}");
+        assert_eq!(r_wt.repos.len(), 1, "{r_wt:?}");
+        assert_eq!(r_wt.repos[0].root, wt_git);
+        assert_eq!(r_wt.repos[0].kind, RepoKind::UnenrolledGit);
+
+        // File in plain non-repo dir resolves parent as Unenrolled without "not a directory".
+        let r_plain = discover_repos(&DiscoverOptions {
+            workspace: Some(ws_root.clone()),
+            targets: vec![plain_file.clone(), plain_dir.clone()],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(r_plain.inaccessible_paths.is_empty(), "{r_plain:?}");
+        assert_eq!(r_plain.repos.len(), 1, "{r_plain:?}");
+        assert_eq!(r_plain.repos[0].root, plain_dir);
+        assert_eq!(r_plain.repos[0].kind, RepoKind::Unenrolled);
+
+        // scope_root stops upward walk from escaping the pinned subtree.
+        let sub_scope = repo_a.join("src");
+        let r_scoped = discover_repos(&DiscoverOptions {
+            workspace: Some(sub_scope.clone()),
+            scope_root: Some(sub_scope.clone()),
+            targets: vec![file_a2.clone()],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            !r_scoped.repos.iter().any(|r| r.root == repo_a),
+            "upward walk escaped scope_root: {r_scoped:?}"
         );
     }
 }

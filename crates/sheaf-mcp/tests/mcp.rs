@@ -1446,6 +1446,44 @@ fn mcp_discover_multi_repo_readiness_view_exclusion_and_pinned_isolation() {
     assert_eq!(mvs[0]["view_name"], json!("v1"));
     assert_eq!(mvs[0]["store_root"], json!(repo1.to_str().unwrap()));
 
+    // Targeting nested source files and subdirectories resolves to their owning v2 repo or managed View.
+    std::fs::create_dir_all(repo1.join("src").join("sub")).unwrap();
+    let nested_src = repo1.join("src").join("sub").join("mod.rs");
+    std::fs::write(&nested_src, "pub fn nested() {}\n").unwrap();
+    std::fs::create_dir_all(ext_view.join("src")).unwrap();
+    let nested_view_file = ext_view.join("src").join("edit.rs");
+    std::fs::write(&nested_view_file, "pub fn v() {}\n").unwrap();
+
+    send(&mut dyn_srv, &json!({
+        "jsonrpc": "2.0", "id": 41, "method": "tools/call",
+        "params": {
+            "name": "sheaf_v2_discover",
+            "arguments": {
+                "targets": [
+                    nested_src.to_str().unwrap(),
+                    repo1.join("src").to_str().unwrap(),
+                    nested_view_file.to_str().unwrap()
+                ]
+            }
+        }
+    }));
+    let nested_res = recv(&dyn_srv);
+    assert_eq!(nested_res["result"]["isError"], json!(false), "{nested_res}");
+    let nsc = &nested_res["result"]["structuredContent"];
+    assert!(
+        nsc["inaccessible_paths"].as_array().unwrap().is_empty(),
+        "{nested_res}"
+    );
+    let nrepos = nsc["repos"].as_array().unwrap();
+    assert_eq!(nrepos.len(), 1, "{nested_res}");
+    assert_eq!(nrepos[0]["root"], json!(repo1.to_str().unwrap()));
+    assert_eq!(nrepos[0]["readiness"], json!("healthy"));
+    let nmvs = nsc["managed_views_targeted"].as_array().unwrap();
+    assert_eq!(nmvs.len(), 1, "{nested_res}");
+    assert_eq!(nmvs[0]["store_root"], json!(repo1.to_str().unwrap()));
+    assert_eq!(nmvs[0]["view_name"], json!("v1"));
+    assert_eq!(nsc["resolved_targets"].as_array().unwrap().len(), 3, "{nested_res}");
+
     // Pinned-server isolation refuses workspace outside pinned root.
     let mut pinned = spawn_server(&repo1);
     send(&mut pinned, &json!({

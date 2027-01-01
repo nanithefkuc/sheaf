@@ -1660,7 +1660,8 @@ fn plan_apply_selective_synthesized_hunk_preserves_concurrent_main_edits() {
             base_mask,
             text: "L0_agent\nL1\nL2\nL3\nL4\nL5\nL6\nL7\nL8\n".to_owned(),
             actor: 2,
-            include_create_link: false,
+            include_dirops: false,
+            mode: None,
         },
     );
     let apply = world
