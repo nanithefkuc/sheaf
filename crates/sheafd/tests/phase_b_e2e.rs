@@ -1826,3 +1826,219 @@ fn p9_hub_subscribe_and_undo_batch_e2e() {
     assert!(!sheaf_protocol::socket_path(repo_b.path()).exists());
     assert!(sheaf_protocol::probe_endpoint_absent(repo_b.path()));
 }
+
+#[test]
+fn wave4_worker_leases_and_dirty_health_subscribe_events() {
+    let repo = init_git_sheaf_repo(&[("a.txt", "a0\n")], 20, "");
+    let root = repo.path();
+    let guard = DaemonGuard::spawn_watcher(root);
+    let mut client = connect_daemon_ready(root);
+    wait_watching(&mut client, 1);
+
+    // Subscribe WITH since_lsn > 0 to prove lsn: None bypasses since_lsn filtering.
+    let st_before = client.status(&StatusParams::default()).unwrap();
+    let sub_client = connect_daemon_ready(root);
+    let (_resp, mut sub) = sub_client
+        .subscribe(&SubscribeParams {
+            events: Some(vec![
+                "dirty_buffer_changed".into(),
+                "store_health_changed".into(),
+            ]),
+            since_lsn: Some(st_before.last_lsn.max(1)),
+            ..Default::default()
+        })
+        .expect("subscribe dirty+health");
+
+    // dirty_buffers triggers dirty_buffer_changed with lsn: None.
+    let _: Value = client
+        .call_method(
+            "dirty_buffers",
+            &DirtyBuffersParams::new("ed-1", vec!["a.txt".into()]),
+        )
+        .expect("dirty_buffers");
+    let ev1 = sub
+        .next_event(Some(Duration::from_secs(3)))
+        .expect("read dirty event")
+        .expect("dirty_buffer_changed event received");
+    assert_eq!(ev1.event, "dirty_buffer_changed", "{ev1:?}");
+    assert_eq!(ev1.lsn, None, "{ev1:?}");
+    assert_eq!(ev1.data["kind"], json!("dirty_buffers"));
+
+    // draft put/clear also emit dirty_buffer_changed with lsn: None.
+    let _: Value = client
+        .call_method(
+            "draft",
+            &json!({ "action": "put", "session": "ed-1", "path": "a.txt", "text": "unsaved\n" }),
+        )
+        .expect("draft put");
+    let ev2 = sub
+        .next_event(Some(Duration::from_secs(3)))
+        .expect("read draft put event")
+        .expect("draft put event");
+    assert_eq!(ev2.event, "dirty_buffer_changed");
+    assert_eq!(ev2.lsn, None);
+    assert_eq!(ev2.data["kind"], json!("draft_put"));
+
+    let _: Value = client
+        .call_method(
+            "draft",
+            &json!({ "action": "clear", "session": "ed-1", "path": "a.txt" }),
+        )
+        .expect("draft clear");
+    let ev3 = sub
+        .next_event(Some(Duration::from_secs(3)))
+        .expect("read draft clear event")
+        .expect("draft clear event");
+    assert_eq!(ev3.event, "dirty_buffer_changed");
+    assert_eq!(ev3.lsn, None);
+    assert_eq!(ev3.data["kind"], json!("draft_clear"));
+
+    // Clear dirty buffer so orphan inspection only evaluates worker lease.
+    let _: Value = client
+        .call_method("dirty_buffers", &DirtyBuffersParams::new("ed-1", vec![]))
+        .expect("clear dirty_buffers");
+
+    // Worker lease lifecycle: attach (pid: None, TTL 1s, bind_connection: true) -> renew -> disconnect-grace expire -> detach.
+    let sp: Value = client
+        .call_method(
+            "view",
+            &json!({
+                "action": "spawn",
+                "name": "wl-v",
+                "policy": "temporary",
+                "owner_pid": 999999,
+                "no_git_worktree": true,
+            }),
+        )
+        .expect("spawn temporary view");
+    assert_eq!(sp["view"]["name"], json!("wl-v"));
+
+    let mut worker_conn = connect_daemon_ready(root);
+    let att: Value = worker_conn
+        .call_method(
+            "view",
+            &json!({
+                "action": "attach_worker",
+                "name": "wl-v",
+                "worker_id": "w1",
+                "lease_id": "wl-1",
+                "lease_ttl_s": 2,
+                "disconnect_grace_s": 0,
+                "bind_connection": true,
+            }),
+        )
+        .expect("attach_worker with lease");
+    assert_eq!(att["lease_id"], json!("wl-1"), "{att}");
+    let workers = att["view"]["delegated_workers"].as_array().unwrap();
+    assert_eq!(workers[0]["worker_id"], json!("w1"));
+    assert_eq!(workers[0]["lease"]["lease_id"], json!("wl-1"));
+    assert_eq!(workers[0]["lease"]["expired"], json!(false));
+
+    // Active worker lease protects view from orphan reaping even when worker pid is None.
+    let orphans_active: Value = client
+        .call_method("view", &json!({ "action": "orphans" }))
+        .expect("orphans active worker lease");
+    let entry_active = orphans_active["blocked"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"] == "wl-v")
+        .expect("wl-v in orphans.blocked");
+    assert_eq!(entry_active["active_workers_count"], json!(1), "{entry_active}");
+    assert!(
+        entry_active["block_reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("active_delegated_workers")),
+        "{entry_active}"
+    );
+    assert!(
+        !entry_active["block_reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("worker_liveness_unknown")),
+        "{entry_active}"
+    );
+
+    // Renew worker lease explicitly.
+    let ren: Value = worker_conn
+        .call_method(
+            "view",
+            &json!({
+                "action": "renew_lease",
+                "name": "wl-v",
+                "worker_id": "w1",
+                "lease_id": "wl-1",
+                "lease_ttl_s": 5,
+            }),
+        )
+        .expect("renew worker lease");
+    assert_eq!(ren["worker_id"], json!("w1"));
+    assert_eq!(ren["lease"]["ttl_s"], json!(5));
+
+    // Dropping the bound connection with disconnect_grace_s=0 expires the worker lease immediately
+    // without triggering `worker_liveness_unknown`.
+    drop(worker_conn);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let orphans_after: Value = client
+            .call_method("view", &json!({ "action": "orphans" }))
+            .unwrap();
+        let entry_opt = orphans_after["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == "wl-v")
+            .or_else(|| {
+                orphans_after["blocked"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|v| v["name"] == "wl-v")
+            })
+            .cloned();
+        let entry = entry_opt.expect("wl-v present in orphans candidates or blocked");
+        if entry["active_workers_count"] == json!(0) {
+            assert_eq!(entry["safe_to_reap"], json!(true), "{entry}");
+            assert_eq!(
+                entry["delegated_workers"][0]["lease"]["expired"],
+                json!(true),
+                "{entry}"
+            );
+            assert!(
+                !entry["block_reasons"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("worker_liveness_unknown")),
+                "{entry}"
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "worker lease did not expire: {entry}");
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    // Re-attach lease and detach_worker removes it cleanly.
+    let _: Value = client
+        .call_method(
+            "view",
+            &json!({
+                "action": "renew_lease",
+                "name": "wl-v",
+                "worker_id": "w1",
+                "lease_ttl_s": 30,
+            }),
+        )
+        .expect("re-attach worker lease");
+    let det: Value = client
+        .call_method(
+            "view",
+            &json!({ "action": "detach_worker", "name": "wl-v", "worker_id": "w1" }),
+        )
+        .expect("detach_worker");
+    assert_eq!(det["view"]["delegated_workers"][0]["active"], json!(false));
+    assert!(det["view"]["delegated_workers"][0].get("lease").is_none());
+
+    drop(sub);
+    shutdown_daemon(client, guard);
+}

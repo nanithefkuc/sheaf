@@ -5,6 +5,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -14,10 +15,11 @@ use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::dto::{
     AttributionLeaseParams, AttributionLeaseResult, ChapterParams, ChapterResult, EmptyParams,
-    LogParams, LogResult, ReconcileAndAttributeParams, ReconcileAndAttributeResult,
-    ReconcileResult, RegisterSessionParams, RegisterSessionResult, RewindParams, RewindResult,
-    StatusCompactResult, StatusParams, ToggleParams, ToggleResult, UndoBatchParams,
-    UndoBatchResult, ViewActionResult, ViewParams,
+    LogParams, LogResult, LsnSnapshotParams, LsnSnapshotResult, ReconcileAndAttributeParams,
+    ReconcileAndAttributeResult, ReconcileBatchParams, ReconcileBatchResult, ReconcileResult,
+    RegisterSessionParams, RegisterSessionResult, RewindParams, RewindResult, StatusCompactResult,
+    StatusParams, ToggleParams, ToggleResult, UndoBatchParams, UndoBatchResult, ViewActionResult,
+    ViewParams,
 };
 use crate::{
     ClientError, DEADLINE, MAX_FRAME_BYTES, Request, Response, decode_response_line,
@@ -204,6 +206,22 @@ impl AsyncClient {
         params: &UndoBatchParams,
     ) -> Result<UndoBatchResult, ClientError> {
         self.call_method("undo_batch", params).await
+    }
+
+    /// Calls hub `lsn_snapshot` without waking idle armed stores.
+    pub async fn lsn_snapshot(
+        &mut self,
+        params: &LsnSnapshotParams,
+    ) -> Result<LsnSnapshotResult, ClientError> {
+        self.call_method("lsn_snapshot", params).await
+    }
+
+    /// Calls hub `reconcile_batch` across enrolled roots.
+    pub async fn reconcile_batch(
+        &mut self,
+        params: &ReconcileBatchParams,
+    ) -> Result<ReconcileBatchResult, ClientError> {
+        self.call_method("reconcile_batch", params).await
     }
 }
 
@@ -476,6 +494,38 @@ mod tests {
                                 "results": []
                             }),
                         ),
+                        "lsn_snapshot" => Response::ok(
+                            req.id,
+                            serde_json::json!({
+                                "roots": [{
+                                    "root": "/a",
+                                    "state": "armed",
+                                    "last_lsn": 7,
+                                    "backend": "watcher",
+                                    "pending_events": 0,
+                                    "open_conflicts": 0,
+                                    "dirty_buffers_count": 1,
+                                    "commit_uncertain": false
+                                }]
+                            }),
+                        ),
+                        "reconcile_batch" => Response::ok(
+                            req.id,
+                            serde_json::json!({
+                                "roots": [{
+                                    "root": "/a",
+                                    "result": {
+                                        "root": "/a",
+                                        "backend": "watcher",
+                                        "lsn_before": 7,
+                                        "last_lsn": 9,
+                                        "events": 1,
+                                        "commits": 1,
+                                        "committed_sheets": [9]
+                                    }
+                                }]
+                            }),
+                        ),
                         other => Response::err(req.id, crate::codes::METHOD_NOT_FOUND, other, None),
                     };
                     let mut wire = serde_json::to_vec(&resp).unwrap();
@@ -506,6 +556,21 @@ mod tests {
                 .await
                 .unwrap();
             assert!(batch.dry_run);
+
+            let snap = client
+                .lsn_snapshot(&LsnSnapshotParams::default())
+                .await
+                .unwrap();
+            assert_eq!(snap.roots.len(), 1);
+            assert_eq!(snap.roots[0].state, "armed");
+            assert_eq!(snap.roots[0].last_lsn, 7);
+
+            let rec_batch = client
+                .reconcile_batch(&ReconcileBatchParams::default())
+                .await
+                .unwrap();
+            assert_eq!(rec_batch.roots.len(), 1);
+            assert_eq!(rec_batch.roots[0].result.as_ref().unwrap().last_lsn, 9);
 
             drop(client);
             server.await.unwrap();

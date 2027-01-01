@@ -23,8 +23,10 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sheaf_protocol::dto::{
-    HubDetachParams, HubEnrollParams, HubStatusParams, SubscribeParams, ToggleParams,
-    UndoBatchParams, UndoBatchResult,
+    EmptyParams, HubDetachParams, HubEnrollParams, HubStatusParams, LsnSnapshotEntry,
+    LsnSnapshotParams, LsnSnapshotResult, ReconcileBatchEntry, ReconcileBatchParams,
+    ReconcileBatchResult, ReconcileResult, SubscribeParams, ToggleParams, UndoBatchParams,
+    UndoBatchResult,
 };
 use sheaf_protocol::{PROTOCOL_VERSION, Request, Response, RpcError, StreamEvent, codes};
 
@@ -584,6 +586,8 @@ impl HubRuntime {
             "hub_detach" => self.method_hub_detach(&raw_params),
             "subscribe" => self.method_hub_subscribe(&raw_params),
             "undo_batch" => self.method_undo_batch(req.id, &raw_params, conn_id, fanout),
+            "lsn_snapshot" => self.method_lsn_snapshot(&raw_params),
+            "reconcile_batch" => self.method_reconcile_batch(req.id, &raw_params, fanout),
             "shutdown" => self.method_hub_shutdown(&raw_params),
             _ => self.dispatch_hub_forwarded(req, &raw_params, conn_id, fanout),
         };
@@ -970,6 +974,132 @@ impl HubRuntime {
             message: err.to_string(),
             data: None,
         })
+    }
+
+    fn resolve_batch_roots(&self, requested: Option<&[String]>) -> Result<Vec<PathBuf>, RpcError> {
+        let Some(raw_roots) = requested else {
+            return Ok(self.roots.keys().cloned().collect());
+        };
+        let mut keys = Vec::with_capacity(raw_roots.len());
+        let mut seen = std::collections::BTreeSet::new();
+        for raw in raw_roots {
+            if raw.trim().is_empty() {
+                return Err(invalid_params("root must not be empty", None));
+            }
+            let key = self.lookup_enrolled_key(raw).ok_or_else(|| RpcError {
+                code: codes::NOT_ENROLLED.to_owned(),
+                message: format!("root {raw:?} is not enrolled with this hub"),
+                data: None,
+            })?;
+            if !seen.insert(key.clone()) {
+                return Err(invalid_params(
+                    format!("duplicate root {raw:?} in batch request"),
+                    None,
+                ));
+            }
+            keys.push(key);
+        }
+        Ok(keys)
+    }
+
+    /// Returns a strictly read-only snapshot across enrolled roots WITHOUT
+    /// waking armed stores or bumping `slot.last_activity`.
+    fn method_lsn_snapshot(&self, params: &Value) -> Result<Value, RpcError> {
+        let params: LsnSnapshotParams = parse_dto(params)?;
+        let keys = self.resolve_batch_roots(params.roots.as_deref())?;
+        let mut roots = Vec::with_capacity(keys.len());
+        for key in keys {
+            let slot = self.roots.get(&key).expect("validated root key");
+            let state = if slot.runtime.is_store_loaded() {
+                "loaded"
+            } else {
+                "armed"
+            };
+            roots.push(LsnSnapshotEntry {
+                root: slot.root_str(),
+                state: state.to_owned(),
+                last_lsn: slot.runtime.cached_last_lsn(),
+                backend: slot.runtime.backend_name().to_owned(),
+                pending_events: slot.runtime.pending_events_count(),
+                open_conflicts: slot.runtime.cached_open_conflicts(),
+                dirty_buffers_count: slot.runtime.dirty_buffers_count(),
+                commit_uncertain: slot.runtime.commit_uncertain(),
+            });
+        }
+        serde_json::to_value(LsnSnapshotResult { roots })
+            .map_err(|err| invalid_params(err.to_string(), None))
+    }
+
+    /// Reconciles one or more enrolled roots in sequence without aborting
+    /// remaining roots on per-root failure.
+    fn method_reconcile_batch(
+        &mut self,
+        req_id: u64,
+        params: &Value,
+        fanout: &mut Vec<(PathBuf, StreamEvent)>,
+    ) -> Result<Value, RpcError> {
+        let params: ReconcileBatchParams = parse_dto(params)?;
+        let keys = self.resolve_batch_roots(params.roots.as_deref())?;
+        let mut roots = Vec::with_capacity(keys.len());
+        for key in keys {
+            let slot = self.roots.get_mut(&key).expect("validated root key");
+            let root_str = slot.root_str();
+            if let Err(err) = slot.runtime.ensure_store_loaded() {
+                roots.push(ReconcileBatchEntry {
+                    root: root_str,
+                    result: None,
+                    error: Some(daemon_error_to_rpc(err)),
+                });
+                continue;
+            }
+            slot.last_activity = Instant::now();
+            let rec_req = match Request::typed(req_id, "reconcile", &EmptyParams {}) {
+                Ok(r) => r,
+                Err(err) => {
+                    roots.push(ReconcileBatchEntry {
+                        root: root_str,
+                        result: None,
+                        error: Some(invalid_params(err.to_string(), None)),
+                    });
+                    continue;
+                }
+            };
+            let resp = slot.runtime.dispatch_with_conn(&rec_req, None);
+            slot.runtime.refresh_cached_store_summary();
+            for ev in slot.runtime.drain_stream_events() {
+                fanout.push((key.clone(), ev));
+            }
+            match (resp.result, resp.error) {
+                (Some(val), None) => match serde_json::from_value::<ReconcileResult>(val) {
+                    Ok(rec) => roots.push(ReconcileBatchEntry {
+                        root: root_str,
+                        result: Some(rec),
+                        error: None,
+                    }),
+                    Err(err) => roots.push(ReconcileBatchEntry {
+                        root: root_str,
+                        result: None,
+                        error: Some(invalid_params(format!("invalid reconcile result: {err}"), None)),
+                    }),
+                },
+                (_, Some(err)) => roots.push(ReconcileBatchEntry {
+                    root: root_str,
+                    result: None,
+                    error: Some(err),
+                }),
+                (None, None) => roots.push(ReconcileBatchEntry {
+                    root: root_str,
+                    result: None,
+                    error: Some(RpcError {
+                        code: codes::INTERNAL.to_owned(),
+                        message: "reconcile returned empty response".to_owned(),
+                        data: None,
+                    }),
+                }),
+            }
+        }
+        serde_json::to_value(ReconcileBatchResult { roots })
+            .map_err(|err| invalid_params(err.to_string(), None))
     }
 
     fn dispatch_hub_forwarded(
@@ -2141,6 +2271,106 @@ mod tests {
             rem > Duration::from_millis(50),
             "second backoff should exceed initial 50 ms (got {rem:?})"
         );
+
+        hub.finish();
+    }
+
+    #[test]
+    fn hub_lsn_snapshot_keeps_armed_idle_and_reconcile_batch_and_health_event() {
+        let hub_dir = TempDir::new().unwrap();
+        let repo_a = init_repo(&[("a.txt", "a0\n")], 5);
+        let repo_b = init_repo(&[("b.txt", "b0\n")], 5);
+        let sock = hub_dir.path().join("hub-wave4.sock");
+        let mut hub = HubRuntime::startup(HubConfig {
+            socket_path: sock.clone(),
+            initial_roots: vec![repo_a.path().to_path_buf(), repo_b.path().to_path_buf()],
+            idle_unload_s: 60,
+        })
+        .unwrap();
+
+        let key_a = repo_a.path().canonicalize().unwrap();
+        let key_b = repo_b.path().canonicalize().unwrap();
+
+        // Unload repo_a into `armed` and backdate last_activity.
+        let old_ts = Instant::now() - Duration::from_secs(30);
+        {
+            let slot_a = hub.roots.get_mut(&key_a).unwrap();
+            assert!(slot_a.runtime.unload_store_for_idle());
+            assert!(!slot_a.runtime.is_store_loaded());
+            slot_a.last_activity = old_ts;
+        }
+
+        // lsn_snapshot must NOT wake armed repo_a or bump slot.last_activity.
+        let mut fanout = Vec::new();
+        let snap_req = Request::typed(1, "lsn_snapshot", &LsnSnapshotParams::default()).unwrap();
+        let snap_resp = hub.dispatch_hub_request(&snap_req, 1, &sock, &mut fanout);
+        assert!(snap_resp.error.is_none(), "{snap_resp:?}");
+        let snap: LsnSnapshotResult = serde_json::from_value(snap_resp.result.unwrap()).unwrap();
+        assert_eq!(snap.roots.len(), 2);
+        let entry_a = snap.roots.iter().find(|r| r.root == key_a.display().to_string()).unwrap();
+        assert_eq!(entry_a.state, "armed");
+        assert_eq!(entry_a.backend, "watcher");
+        assert!(!hub.roots.get(&key_a).unwrap().runtime.is_store_loaded());
+        assert_eq!(hub.roots.get(&key_a).unwrap().last_activity, old_ts);
+
+        // Validation: unknown, empty, duplicate roots rejected cleanly.
+        for bad in [
+            json!({ "roots": [""] }),
+            json!({ "roots": [key_a.display().to_string(), key_a.display().to_string()] }),
+            json!({ "roots": ["/nonexistent-hub-root-xyz"] }),
+        ] {
+            let req = Request {
+                version: PROTOCOL_VERSION,
+                id: 2,
+                method: "lsn_snapshot".to_owned(),
+                params: bad,
+            };
+            let resp = hub.dispatch_hub_request(&req, 1, &sock, &mut fanout);
+            assert!(resp.error.is_some(), "expected error for {resp:?}");
+        }
+
+        // store_health_changed event fires with lsn: None when commit_uncertain toggles.
+        {
+            let slot_b = hub.roots.get_mut(&key_b).unwrap();
+            slot_b.runtime.external_stream_active = true;
+            slot_b.runtime.stats_mut().commit_uncertain = true;
+            slot_b.runtime.maybe_emit_health_change();
+            let evs = slot_b.runtime.drain_stream_events();
+            assert_eq!(evs.len(), 1, "{evs:?}");
+            assert_eq!(evs[0].event, "store_health_changed");
+            assert_eq!(evs[0].lsn, None);
+            assert_eq!(evs[0].data["commit_uncertain"], json!(true));
+            assert_eq!(evs[0].data["previous_commit_uncertain"], json!(false));
+            slot_b.runtime.stats_mut().commit_uncertain = false;
+            slot_b.runtime.maybe_emit_health_change();
+            slot_b.runtime.external_stream_active = false;
+            let _ = slot_b.runtime.drain_stream_events();
+        }
+
+        // reconcile_batch loads armed repo_a, reconciles both roots, and fans out events.
+        std::fs::write(repo_a.path().join("a.txt"), "a1\n").unwrap();
+        std::fs::write(repo_b.path().join("b.txt"), "b1\n").unwrap();
+        hub.roots.get_mut(&key_a).unwrap().runtime.external_stream_active = true;
+        let rec_req = Request::typed(
+            3,
+            "reconcile_batch",
+            &ReconcileBatchParams {
+                roots: Some(vec![
+                    key_a.display().to_string(),
+                    key_b.display().to_string(),
+                ]),
+            },
+        )
+        .unwrap();
+        let rec_resp = hub.dispatch_hub_request(&rec_req, 1, &sock, &mut fanout);
+        assert!(rec_resp.error.is_none(), "{rec_resp:?}");
+        let rec_batch: ReconcileBatchResult =
+            serde_json::from_value(rec_resp.result.unwrap()).unwrap();
+        assert_eq!(rec_batch.roots.len(), 2);
+        assert!(rec_batch.roots.iter().all(|r| r.error.is_none() && r.result.is_some()));
+        assert!(hub.roots.get(&key_a).unwrap().runtime.is_store_loaded());
+        assert!(hub.roots.get(&key_a).unwrap().last_activity > old_ts);
+        assert!(!fanout.is_empty(), "expected reconcile_batch event fanout");
 
         hub.finish();
     }

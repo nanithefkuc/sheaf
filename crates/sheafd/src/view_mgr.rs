@@ -3787,12 +3787,141 @@ impl LeaseInspection {
 #[derive(Clone, Debug, Default)]
 pub struct ViewLeaseRegistry {
     entries: BTreeMap<String, LeaseEntry>,
+    worker_leases: BTreeMap<(String, String), LeaseEntry>,
 }
 
 impl ViewLeaseRegistry {
     /// Registers or replaces the active lease entry for `entry.view_name`.
     pub fn register(&mut self, entry: LeaseEntry) {
         self.entries.insert(entry.view_name.clone(), entry);
+    }
+
+    /// Registers or replaces the active lease entry for `(view_name, worker_id)`.
+    pub fn register_worker(&mut self, entry: LeaseEntry) {
+        let Some(wid) = entry.worker_id.clone() else {
+            return;
+        };
+        self.worker_leases
+            .insert((entry.view_name.clone(), wid), entry);
+    }
+
+    /// Renews an active worker lease (or attaches one if `ttl_override` is provided).
+    #[allow(clippy::too_many_arguments)]
+    pub fn renew_worker(
+        &mut self,
+        view_name: &str,
+        worker_id: &str,
+        lease_id: Option<&str>,
+        ttl_override: Option<Duration>,
+        bind_connection: Option<bool>,
+        conn_id: Option<u64>,
+        disconnect_grace_override: Option<Duration>,
+        now: Instant,
+    ) -> Result<LeaseEntry, RpcError> {
+        if worker_id.trim().is_empty() {
+            return Err(rpc_invalid("`worker_id` must not be empty", None));
+        }
+        if let Some(lid) = lease_id {
+            if lid.trim().is_empty() {
+                return Err(rpc_invalid("`lease_id` must not be empty", None));
+            }
+        }
+        let key = (view_name.to_owned(), worker_id.to_owned());
+        if let Some(entry) = self.worker_leases.get_mut(&key) {
+            if let Some(expected) = lease_id {
+                if entry.lease_id != expected {
+                    return Err(rpc_invalid(
+                        format!(
+                            "lease_id mismatch for worker {worker_id:?} on view {view_name:?}: expected {:?}, got {expected:?}",
+                            entry.lease_id
+                        ),
+                        Some(json!({
+                            "view": view_name,
+                            "worker_id": worker_id,
+                            "expected_lease_id": entry.lease_id,
+                            "provided_lease_id": expected,
+                        })),
+                    ));
+                }
+            }
+            if let Some(ttl) = ttl_override {
+                entry.ttl = ttl;
+            }
+            if let Some(grace) = disconnect_grace_override {
+                entry.disconnect_grace = grace;
+            }
+            entry.expires_at = add_duration_clamped(now, entry.ttl);
+            match bind_connection {
+                Some(true) => entry.conn_id = conn_id,
+                Some(false) => entry.conn_id = None,
+                None => {
+                    if entry.disconnected_at.is_some() && entry.conn_id.is_some() {
+                        entry.conn_id = conn_id;
+                    }
+                }
+            }
+            entry.disconnected_at = None;
+            return Ok(entry.clone());
+        }
+
+        let Some(ttl) = ttl_override else {
+            return Err(rpc_invalid(
+                format!(
+                    "worker {worker_id:?} on view {view_name:?} has no active lease (provide `lease_ttl_s` to attach one)"
+                ),
+                None,
+            ));
+        };
+        let entry = LeaseEntry {
+            lease_id: lease_id
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("wlease-{view_name}-{worker_id}")),
+            view_name: view_name.to_owned(),
+            worker_id: Some(worker_id.to_owned()),
+            ttl,
+            expires_at: add_duration_clamped(now, ttl),
+            conn_id: if bind_connection == Some(true) {
+                conn_id
+            } else {
+                None
+            },
+            disconnect_grace: disconnect_grace_override.unwrap_or(Duration::ZERO),
+            disconnected_at: None,
+        };
+        self.worker_leases.insert(key, entry.clone());
+        Ok(entry)
+    }
+
+    /// Removes the worker lease entry for `(view_name, worker_id)`, if any.
+    pub fn remove_worker(&mut self, view_name: &str, worker_id: &str) -> Option<LeaseEntry> {
+        self.worker_leases
+            .remove(&(view_name.to_owned(), worker_id.to_owned()))
+    }
+
+    /// Returns the raw worker `LeaseEntry` for `(view_name, worker_id)`, if registered.
+    pub fn get_worker(&self, view_name: &str, worker_id: &str) -> Option<&LeaseEntry> {
+        self.worker_leases
+            .get(&(view_name.to_owned(), worker_id.to_owned()))
+    }
+
+    /// Inspects the worker lease for `(view_name, worker_id)` against `now`.
+    pub fn inspect_worker(
+        &self,
+        view_name: &str,
+        worker_id: &str,
+        now: Instant,
+    ) -> Option<LeaseInspection> {
+        let entry = self
+            .worker_leases
+            .get(&(view_name.to_owned(), worker_id.to_owned()))?;
+        Some(inspect_lease_entry(entry, now))
+    }
+
+    /// Returns `true` if any worker on `view_name` holds a non-expired lease at `now`.
+    pub fn has_active_worker_lease(&self, view_name: &str, now: Instant) -> bool {
+        self.worker_leases
+            .iter()
+            .any(|((vn, _), entry)| vn == view_name && now < entry.expires_at)
     }
 
     /// Renews an active lease (or attaches one if `ttl_override` is provided).
@@ -3875,8 +4004,9 @@ impl ViewLeaseRegistry {
         Ok(entry)
     }
 
-    /// Removes the lease entry for `view_name`, if any.
+    /// Removes the lease entry for `view_name` and all of its worker leases.
     pub fn remove(&mut self, view_name: &str) -> Option<LeaseEntry> {
+        self.worker_leases.retain(|(vn, _), _| vn != view_name);
         self.entries.remove(view_name)
     }
 
@@ -3884,7 +4014,7 @@ impl ViewLeaseRegistry {
     /// its deadline to `now + disconnect_grace` (`0` expires immediately).
     pub fn on_connection_closed(&mut self, conn_id: u64, now: Instant) -> usize {
         let mut count = 0usize;
-        for entry in self.entries.values_mut() {
+        for entry in self.entries.values_mut().chain(self.worker_leases.values_mut()) {
             if entry.conn_id == Some(conn_id) {
                 entry.disconnected_at = Some(now);
                 let grace_deadline = add_duration_clamped(now, entry.disconnect_grace);
@@ -3896,7 +4026,7 @@ impl ViewLeaseRegistry {
     }
 
     /// Seeds restart grace leases from durable `AnnotationTarget::View` metadata
-    /// for active Views carrying `"lease_ttl_s"`.
+    /// for active Views carrying `"lease_ttl_s"` or `"worker_lease.<id>.ttl_s"`.
     pub fn seed_from_annotations(
         &mut self,
         tl: &Timeline,
@@ -3904,71 +4034,119 @@ impl ViewLeaseRegistry {
         now: Instant,
     ) {
         for (view_name, meta) in active {
-            if self.entries.contains_key(view_name) {
-                continue;
-            }
             let Some(ann) = tl.view_annotation(meta.id) else {
                 continue;
             };
-            let Some(ttl_s) = ann
-                .metadata
-                .get("lease_ttl_s")
-                .and_then(|s| s.parse::<u64>().ok())
-            else {
-                continue;
-            };
-            let lease_id = ann
-                .metadata
-                .get("lease_id")
-                .cloned()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| format!("lease-{}", meta.view_uid));
-            let grace_s = ann
-                .metadata
-                .get("disconnect_grace_s")
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
-            let ttl = Duration::from_secs(ttl_s);
-            self.entries.insert(
-                view_name.clone(),
-                LeaseEntry {
-                    lease_id,
-                    view_name: view_name.clone(),
-                    worker_id: None,
-                    ttl,
-                    expires_at: add_duration_clamped(now, ttl),
-                    conn_id: None,
-                    disconnect_grace: Duration::from_secs(grace_s),
-                    disconnected_at: None,
-                },
-            );
+            if !self.entries.contains_key(view_name) {
+                if let Some(ttl_s) = ann
+                    .metadata
+                    .get("lease_ttl_s")
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    let lease_id = ann
+                        .metadata
+                        .get("lease_id")
+                        .cloned()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| format!("lease-{}", meta.view_uid));
+                    let grace_s = ann
+                        .metadata
+                        .get("disconnect_grace_s")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    let ttl = Duration::from_secs(ttl_s);
+                    self.entries.insert(
+                        view_name.clone(),
+                        LeaseEntry {
+                            lease_id,
+                            view_name: view_name.clone(),
+                            worker_id: None,
+                            ttl,
+                            expires_at: add_duration_clamped(now, ttl),
+                            conn_id: None,
+                            disconnect_grace: Duration::from_secs(grace_s),
+                            disconnected_at: None,
+                        },
+                    );
+                }
+            }
+            for (k, v) in &ann.metadata {
+                let Some(rest) = k.strip_prefix("worker_lease.") else {
+                    continue;
+                };
+                let Some(wid) = rest.strip_suffix(".ttl_s") else {
+                    continue;
+                };
+                if wid.is_empty() {
+                    continue;
+                }
+                let key = (view_name.clone(), wid.to_owned());
+                if self.worker_leases.contains_key(&key) {
+                    continue;
+                }
+                let Some(ttl_s) = v.parse::<u64>().ok() else {
+                    continue;
+                };
+                if ttl_s == 0 {
+                    continue;
+                }
+                let lease_id = ann
+                    .metadata
+                    .get(&format!("worker_lease.{wid}.lease_id"))
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| format!("wlease-{}-{wid}", meta.view_uid));
+                let grace_s = ann
+                    .metadata
+                    .get(&format!("worker_lease.{wid}.disconnect_grace_s"))
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let ttl = Duration::from_secs(ttl_s);
+                self.worker_leases.insert(
+                    key,
+                    LeaseEntry {
+                        lease_id,
+                        view_name: view_name.clone(),
+                        worker_id: Some(wid.to_owned()),
+                        ttl,
+                        expires_at: add_duration_clamped(now, ttl),
+                        conn_id: None,
+                        disconnect_grace: Duration::from_secs(grace_s),
+                        disconnected_at: None,
+                    },
+                );
+            }
         }
     }
 
     /// Inspects the lease for `view_name` against `now` (`expired` iff `now >= expires_at`).
     pub fn inspect(&self, view_name: &str, now: Instant) -> Option<LeaseInspection> {
         let entry = self.entries.get(view_name)?;
-        let expired = now >= entry.expires_at;
-        let expires_in_ms = if expired {
-            0
-        } else {
-            u64::try_from(entry.expires_at.saturating_duration_since(now).as_millis())
-                .unwrap_or(u64::MAX)
-        };
-        Some(LeaseInspection {
-            lease_id: entry.lease_id.clone(),
-            worker_id: entry.worker_id.clone(),
-            ttl_s: entry.ttl.as_secs(),
-            expires_in_ms,
-            expired,
-            disconnected: entry.disconnected_at.is_some(),
-            bound_connection: entry.conn_id.is_some(),
-        })
+        Some(inspect_lease_entry(entry, now))
     }
 
     /// Returns the raw `LeaseEntry` for `view_name`, if registered.
     pub fn get(&self, view_name: &str) -> Option<&LeaseEntry> {
         self.entries.get(view_name)
+    }
+}
+
+fn inspect_lease_entry(entry: &LeaseEntry, now: Instant) -> LeaseInspection {
+    let expired = now >= entry.expires_at;
+    let expires_in_ms = if expired {
+        0
+    } else {
+        u64::try_from(entry.expires_at.saturating_duration_since(now).as_millis())
+            .unwrap_or(u64::MAX)
+    };
+    LeaseInspection {
+        lease_id: entry.lease_id.clone(),
+        worker_id: entry.worker_id.clone(),
+        ttl_s: entry.ttl.as_secs(),
+        expires_in_ms,
+        expired,
+        disconnected: entry.disconnected_at.is_some(),
+        bound_connection: entry.conn_id.is_some(),
     }
 }
 
@@ -3995,6 +4173,7 @@ pub struct ViewRuntimeInspection {
     pub expired: bool,
     pub external_ref: Option<String>,
     pub lease: Option<LeaseInspection>,
+    pub worker_leases: BTreeMap<String, LeaseInspection>,
     pub orphan_block_reasons: Vec<String>,
 }
 
@@ -4051,7 +4230,13 @@ impl ViewRuntimeInspection {
             "main_diverged_paths": self.disk.main_diverged_paths,
             "unintegrated_paths": self.disk.unintegrated_paths,
             "view_only_sheets": self.disk.view_only_sheets,
-            "delegated_workers": self.meta.delegated_workers.iter().map(worker_to_json).collect::<Vec<_>>(),
+            "delegated_workers": self.meta.delegated_workers.iter().map(|w| {
+                let mut item = worker_to_json(w);
+                if let Some(wl) = self.worker_leases.get(&w.worker_id) {
+                    item["lease"] = wl.to_json();
+                }
+                item
+            }).collect::<Vec<_>>(),
             "active_workers_count": self.active_workers_count,
             "active_workers_known": self.active_workers_known,
             "holders": self.holders,
@@ -4083,8 +4268,17 @@ pub fn inspect_view_runtime(
 
     let mut active_workers_count = 0usize;
     let mut active_workers_known = true;
+    let mut worker_leases_map = BTreeMap::new();
     for w in &meta.delegated_workers {
         if !w.active {
+            continue;
+        }
+        if let Some(wl) = leases.inspect_worker(&meta.name, &w.worker_id, now_mono) {
+            let expired = wl.expired;
+            worker_leases_map.insert(w.worker_id.clone(), wl);
+            if !expired {
+                active_workers_count += 1;
+            }
             continue;
         }
         match check_pid_liveness(w.pid) {
@@ -4228,8 +4422,32 @@ pub fn inspect_view_runtime(
         expired,
         external_ref,
         lease,
+        worker_leases: worker_leases_map,
         orphan_block_reasons: block_reasons,
     }
+}
+
+/// Merges key-value metadata updates into `AnnotationTarget::View(view_id)`,
+/// preserving any existing `external_ref` and unrelated metadata keys.
+pub fn persist_view_annotation_updates(
+    store: &mut Store,
+    view_id: ViewId,
+    updates: BTreeMap<String, String>,
+) -> Result<(), String> {
+    let existing = store.timeline().view_annotation(view_id);
+    let external_ref = existing.and_then(|a| a.external_ref.clone());
+    let mut metadata = existing
+        .map(|a| a.metadata.clone())
+        .unwrap_or_default();
+    metadata.extend(updates);
+    store
+        .publish_metadata(Record::Annotation(AnnotationRecord {
+            target: AnnotationTarget::View(view_id),
+            external_ref,
+            metadata,
+        }))
+        .map(|_| ())
+        .map_err(|err| format!("failed to persist view annotation: {err}"))
 }
 
 /// Persists an updated `ViewMeta` record durably in the WAL.

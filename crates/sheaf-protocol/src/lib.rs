@@ -758,6 +758,22 @@ impl PersistentClient {
         self.call_method("undo_batch", params)
     }
 
+    /// Calls hub `lsn_snapshot` without waking idle armed stores.
+    pub fn lsn_snapshot(
+        &mut self,
+        params: &LsnSnapshotParams,
+    ) -> Result<LsnSnapshotResult, ClientError> {
+        self.call_method("lsn_snapshot", params)
+    }
+
+    /// Calls hub `reconcile_batch` across enrolled roots.
+    pub fn reconcile_batch(
+        &mut self,
+        params: &ReconcileBatchParams,
+    ) -> Result<ReconcileBatchResult, ClientError> {
+        self.call_method("reconcile_batch", params)
+    }
+
     /// Sends a `subscribe` request, verifies the initial [`Response`], and
     /// transitions this connection into a streaming [`Subscriber`].
     ///

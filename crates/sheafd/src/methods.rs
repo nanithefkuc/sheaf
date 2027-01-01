@@ -1205,6 +1205,16 @@ impl Runtime {
             }
         }
         let count = self.dirty_buffers.set_session(params.session.clone(), set);
+        let session_name = params.session.clone();
+        let total_dirty = self.dirty_buffers.len();
+        self.emit_stream_event("dirty_buffer_changed", None, || {
+            json!({
+                "kind": "dirty_buffers",
+                "session": session_name,
+                "dirty_count": count,
+                "total_dirty": total_dirty,
+            })
+        });
         Ok(json!({
             "root": root_json(self.root()),
             "session": params.session,
@@ -1243,6 +1253,17 @@ impl Runtime {
                     crate::capture::now_ns(),
                 )
                 .map_err(|err| io_error_to_rpc("draft put failed", err))?;
+                let session_owned = session.to_owned();
+                let path_owned = rel.as_str().to_owned();
+                let version = params.version;
+                self.emit_stream_event("dirty_buffer_changed", None, || {
+                    json!({
+                        "kind": "draft_put",
+                        "session": session_owned,
+                        "path": path_owned,
+                        "version": version,
+                    })
+                });
                 Ok(json!({
                     "root": root_json(&root),
                     "draft": summary,
@@ -1308,6 +1329,16 @@ impl Runtime {
                     filter_path.as_ref(),
                 )
                 .map_err(|err| io_error_to_rpc("draft clear failed", err))?;
+                let session_owned = session.to_owned();
+                let path_owned = filter_path.as_ref().map(|p| p.as_str().to_owned());
+                self.emit_stream_event("dirty_buffer_changed", None, || {
+                    json!({
+                        "kind": "draft_clear",
+                        "session": session_owned,
+                        "path": path_owned,
+                        "removed": removed,
+                    })
+                });
                 Ok(json!({
                     "root": root_json(&root),
                     "removed": removed,
@@ -2229,6 +2260,134 @@ impl Runtime {
                 let mut grace_override = params.disconnect_grace_s.map(Duration::from_secs);
                 let mut effective_lease_id = params.lease_id.clone();
 
+                if let Some(worker_id) = params.worker_id.as_deref() {
+                    if worker_id.trim().is_empty() {
+                        return Err(invalid_params("worker_id must not be empty", None));
+                    }
+                    if !meta
+                        .delegated_workers
+                        .iter()
+                        .any(|w| w.worker_id == worker_id && w.active)
+                    {
+                        return Err(invalid_params(
+                            format!("unknown or inactive worker {worker_id:?} on view {name:?}"),
+                            None,
+                        ));
+                    }
+                    if self.view_leases.get_worker(name, worker_id).is_none() {
+                        let ann = self.store().timeline().view_annotation(meta.id);
+                        let persisted_ttl = ann.and_then(|a| {
+                            a.metadata
+                                .get(&format!("worker_lease.{worker_id}.ttl_s"))
+                                .and_then(|s| s.parse::<u64>().ok())
+                        });
+                        let persisted_lease_id = ann.and_then(|a| {
+                            a.metadata
+                                .get(&format!("worker_lease.{worker_id}.lease_id"))
+                                .filter(|s| !s.trim().is_empty())
+                                .cloned()
+                        });
+                        let persisted_grace = ann.and_then(|a| {
+                            a.metadata
+                                .get(&format!("worker_lease.{worker_id}.disconnect_grace_s"))
+                                .and_then(|s| s.parse::<u64>().ok())
+                        });
+                        let has_lease_args = params.bind_connection.is_some()
+                            || params.lease_id.is_some()
+                            || params.lease_ttl_s.is_some();
+                        if persisted_ttl.is_none() && !has_lease_args {
+                            return Err(invalid_params(
+                                format!(
+                                    "worker {worker_id:?} on view {name:?} has no active lease; pass `lease_ttl_s` to attach one"
+                                ),
+                                None,
+                            ));
+                        }
+                        if let Some(pttl) = persisted_ttl {
+                            let p_lid = persisted_lease_id
+                                .unwrap_or_else(|| format!("wlease-{}-{worker_id}", meta.view_uid));
+                            let p_ttl = Duration::from_secs(pttl);
+                            let p_grace = Duration::from_secs(persisted_grace.unwrap_or(0));
+                            let expires_at = now
+                                .checked_add(p_ttl)
+                                .unwrap_or_else(|| now + Duration::from_secs(10 * 365 * 86_400));
+                            self.view_leases.register_worker(crate::view_mgr::LeaseEntry {
+                                lease_id: p_lid,
+                                view_name: meta.name.clone(),
+                                worker_id: Some(worker_id.to_owned()),
+                                ttl: p_ttl,
+                                expires_at,
+                                conn_id: None,
+                                disconnect_grace: p_grace,
+                                disconnected_at: None,
+                            });
+                        } else {
+                            if ttl_override.is_none() {
+                                ttl_override = Some(Duration::from_secs(300));
+                            }
+                            if grace_override.is_none() {
+                                grace_override =
+                                    Some(Duration::from_secs(persisted_grace.unwrap_or(10)));
+                            }
+                            if effective_lease_id.is_none() {
+                                effective_lease_id = Some(persisted_lease_id.unwrap_or_else(
+                                    || format!("wlease-{}-{worker_id}", meta.view_uid),
+                                ));
+                            }
+                        }
+                    }
+                    let renew_conn = if params.bind_connection == Some(true) {
+                        conn_id
+                    } else {
+                        None
+                    };
+                    let entry = self.view_leases.renew_worker(
+                        name,
+                        worker_id,
+                        effective_lease_id.as_deref(),
+                        ttl_override,
+                        params.bind_connection,
+                        renew_conn,
+                        grace_override,
+                        now,
+                    )?;
+                    if params.lease_ttl_s.is_some()
+                        || params.disconnect_grace_s.is_some()
+                        || params.lease_id.is_some()
+                    {
+                        let mut updates = std::collections::BTreeMap::new();
+                        updates.insert(
+                            format!("worker_lease.{worker_id}.lease_id"),
+                            entry.lease_id.clone(),
+                        );
+                        updates.insert(
+                            format!("worker_lease.{worker_id}.ttl_s"),
+                            entry.ttl.as_secs().to_string(),
+                        );
+                        updates.insert(
+                            format!("worker_lease.{worker_id}.disconnect_grace_s"),
+                            entry.disconnect_grace.as_secs().to_string(),
+                        );
+                        let _ = crate::view_mgr::persist_view_annotation_updates(
+                            self.store_mut(),
+                            meta.id,
+                            updates,
+                        );
+                    }
+                    let insp = self
+                        .view_leases
+                        .inspect_worker(name, worker_id, now)
+                        .expect("renewed worker lease exists");
+                    return Ok(json!({
+                        "root": root_json(self.root()),
+                        "action": "renew_lease",
+                        "name": meta.name,
+                        "worker_id": worker_id,
+                        "lease_id": entry.lease_id,
+                        "lease": insp.to_json(),
+                    }));
+                }
+
                 if self.view_leases.get(name).is_none() {
                     let ann = self.store().timeline().view_annotation(meta.id);
                     let persisted_ttl = ann.and_then(|a| {
@@ -2334,6 +2493,14 @@ impl Runtime {
                     params.session.as_deref(),
                     params.allow_foreign_owner.unwrap_or(false),
                 )?;
+                if params.lease_ttl_s == Some(0) {
+                    return Err(invalid_params("lease_ttl_s must be at least 1 second", None));
+                }
+                if let Some(ref lid) = params.lease_id {
+                    if lid.trim().is_empty() {
+                        return Err(invalid_params("lease_id must not be empty", None));
+                    }
+                }
                 let updated = crate::view_mgr::attach_worker(
                     self.store_mut(),
                     &meta,
@@ -2344,11 +2511,75 @@ impl Runtime {
                     params.role.clone(),
                 )
                 .map_err(|msg| invalid_params(msg, None))?;
-                Ok(json!({
+                let now_mono = Instant::now();
+                let mut registered_lease_id = None;
+                if params.lease_id.is_some()
+                    || params.lease_ttl_s.is_some()
+                    || params.bind_connection == Some(true)
+                {
+                    let ttl_s = params.lease_ttl_s.unwrap_or(300);
+                    let ttl = Duration::from_secs(ttl_s);
+                    let lease_id = params
+                        .lease_id
+                        .clone()
+                        .unwrap_or_else(|| format!("wlease-{}-{worker_id}", meta.view_uid));
+                    let bound_conn = if params.bind_connection == Some(true) {
+                        conn_id
+                    } else {
+                        None
+                    };
+                    let grace_s = params.disconnect_grace_s.unwrap_or(10);
+                    let grace = Duration::from_secs(grace_s);
+                    let expires_at = now_mono
+                        .checked_add(ttl)
+                        .unwrap_or_else(|| now_mono + Duration::from_secs(10 * 365 * 86_400));
+                    self.view_leases.register_worker(crate::view_mgr::LeaseEntry {
+                        lease_id: lease_id.clone(),
+                        view_name: meta.name.clone(),
+                        worker_id: Some(worker_id.to_owned()),
+                        ttl,
+                        expires_at,
+                        conn_id: bound_conn,
+                        disconnect_grace: grace,
+                        disconnected_at: None,
+                    });
+                    let mut updates = std::collections::BTreeMap::new();
+                    updates.insert(
+                        format!("worker_lease.{worker_id}.lease_id"),
+                        lease_id.clone(),
+                    );
+                    updates.insert(
+                        format!("worker_lease.{worker_id}.ttl_s"),
+                        ttl_s.to_string(),
+                    );
+                    updates.insert(
+                        format!("worker_lease.{worker_id}.disconnect_grace_s"),
+                        grace_s.to_string(),
+                    );
+                    let _ = crate::view_mgr::persist_view_annotation_updates(
+                        self.store_mut(),
+                        meta.id,
+                        updates,
+                    );
+                    registered_lease_id = Some(lease_id);
+                }
+                let mut view_json = updated.to_json();
+                enrich_view_json(
+                    self.store().timeline(),
+                    &self.view_leases,
+                    &updated,
+                    &mut view_json,
+                    now_mono,
+                );
+                let mut resp = json!({
                     "root": root_json(self.root()),
                     "action": "attach_worker",
-                    "view": updated.to_json(),
-                }))
+                    "view": view_json,
+                });
+                if let Some(lid) = registered_lease_id {
+                    resp["lease_id"] = json!(lid);
+                }
+                Ok(resp)
             }
             "detach_worker" => {
                 let name = params
@@ -2371,10 +2602,19 @@ impl Runtime {
                 )?;
                 let updated = crate::view_mgr::detach_worker(self.store_mut(), &meta, worker_id)
                     .map_err(|msg| invalid_params(msg, None))?;
+                self.view_leases.remove_worker(&meta.name, worker_id);
+                let mut view_json = updated.to_json();
+                enrich_view_json(
+                    self.store().timeline(),
+                    &self.view_leases,
+                    &updated,
+                    &mut view_json,
+                    Instant::now(),
+                );
                 Ok(json!({
                     "root": root_json(self.root()),
                     "action": "detach_worker",
-                    "view": updated.to_json(),
+                    "view": view_json,
                 }))
             }
             "finish" => {
@@ -3680,6 +3920,7 @@ impl Runtime {
         if !discarded.is_empty() {
             self.poll_retry.on_success();
         }
+        self.maybe_emit_health_change();
         let events: Vec<Value> = discarded
             .iter()
             .map(|retained| {
@@ -3970,6 +4211,7 @@ impl Runtime {
             Err(err) => {
                 if classify_commit_uncertain(&err) {
                     self.stats_mut().commit_uncertain = true;
+                    self.maybe_emit_health_change();
                     tracing::error!(
                         error = %err,
                         "mutation commit left the store in an uncertain state; mutations halted under the lock"
@@ -4076,6 +4318,15 @@ fn enrich_view_json(
     }
     if let Some(lease) = leases.inspect(&meta.name, now) {
         view_json["lease"] = lease.to_json();
+    }
+    if let Some(workers) = view_json["delegated_workers"].as_array_mut() {
+        for w in workers {
+            if let Some(wid) = w["worker_id"].as_str() {
+                if let Some(wl) = leases.inspect_worker(&meta.name, wid, now) {
+                    w["lease"] = wl.to_json();
+                }
+            }
+        }
     }
 }
 

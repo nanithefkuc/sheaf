@@ -1258,6 +1258,57 @@ pub struct UndoBatchResult {
     pub extra: BTreeMap<String, Value>,
 }
 
+/// Parameters for hub `lsn_snapshot`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LsnSnapshotParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub roots: Option<Vec<String>>,
+}
+
+/// Per-root snapshot entry returned by hub `lsn_snapshot`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LsnSnapshotEntry {
+    pub root: String,
+    pub state: String,
+    pub last_lsn: u64,
+    pub backend: String,
+    pub pending_events: usize,
+    pub open_conflicts: usize,
+    pub dirty_buffers_count: usize,
+    pub commit_uncertain: bool,
+}
+
+/// Result payload returned by hub `lsn_snapshot`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LsnSnapshotResult {
+    pub roots: Vec<LsnSnapshotEntry>,
+}
+
+/// Parameters for hub `reconcile_batch`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReconcileBatchParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub roots: Option<Vec<String>>,
+}
+
+/// Per-root result entry returned by hub `reconcile_batch`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconcileBatchEntry {
+    pub root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<ReconcileResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<crate::RpcError>,
+}
+
+/// Result payload returned by hub `reconcile_batch`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconcileBatchResult {
+    pub roots: Vec<ReconcileBatchEntry>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

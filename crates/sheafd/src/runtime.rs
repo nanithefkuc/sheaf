@@ -471,6 +471,7 @@ pub struct Runtime {
     /// External stream subscriber presence flag (used while `server` is detached or under `hub.rs`).
     pub(crate) external_stream_active: bool,
     pending_stream_events: Vec<StreamEvent>,
+    last_health: StoreHealthSnapshot,
     cached_last_lsn: u64,
     cached_open_conflicts: usize,
     cached_active_views: Vec<String>,
@@ -486,6 +487,14 @@ pub struct Runtime {
     #[cfg(target_os = "linux")]
     marker: PathBuf,
     started: Instant,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StoreHealthSnapshot {
+    backend: &'static str,
+    commit_uncertain: bool,
+    pending_events: usize,
+    poll_backing_off: bool,
 }
 
 #[derive(Default)]
@@ -776,6 +785,12 @@ impl Runtime {
             attribution_lease,
             external_stream_active: false,
             pending_stream_events: Vec::new(),
+            last_health: StoreHealthSnapshot {
+                backend: "watcher",
+                commit_uncertain: false,
+                pending_events: 0,
+                poll_backing_off: false,
+            },
             cached_last_lsn: 0,
             cached_open_conflicts: 0,
             cached_active_views: Vec::new(),
@@ -881,7 +896,67 @@ impl Runtime {
         }
     }
 
-    /// Returns `true` if any active View currently holds a non-expired lease.
+    /// Returns the active capture backend name (safe on both loaded and armed stores).
+    pub fn backend_name(&self) -> &'static str {
+        match self.backend {
+            Backend::Watcher(_) => "watcher",
+            #[cfg(target_os = "linux")]
+            Backend::Fuse(_) => "fuse",
+            #[cfg(windows)]
+            Backend::WinFsp(_) => "winfsp",
+            #[cfg(windows)]
+            Backend::Transitioning => "transitioning",
+        }
+    }
+
+    /// Number of retained uncommitted capture events (safe on loaded and armed stores).
+    pub fn pending_events_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Total number of dirty editor buffer paths currently registered.
+    pub fn dirty_buffers_count(&self) -> usize {
+        self.dirty_buffers.len()
+    }
+
+    /// Whether the fatal `commit_uncertain` latch is set.
+    pub fn commit_uncertain(&self) -> bool {
+        self.stats.commit_uncertain
+    }
+
+    fn current_health_snapshot(&self, now: Instant) -> StoreHealthSnapshot {
+        StoreHealthSnapshot {
+            backend: self.backend_name(),
+            commit_uncertain: self.stats.commit_uncertain,
+            pending_events: self.pending.len(),
+            poll_backing_off: self.poll_retry.is_backing_off(now),
+        }
+    }
+
+    /// Emits a `store_health_changed` stream event (`lsn: None`) whenever the
+    /// daemon's store health snapshot transitions.
+    pub(crate) fn maybe_emit_health_change(&mut self) {
+        let now = Instant::now();
+        let next = self.current_health_snapshot(now);
+        if next == self.last_health {
+            return;
+        }
+        let prev = std::mem::replace(&mut self.last_health, next.clone());
+        self.emit_stream_event("store_health_changed", None, || {
+            serde_json::json!({
+                "backend": next.backend,
+                "commit_uncertain": next.commit_uncertain,
+                "pending_events": next.pending_events,
+                "poll_backing_off": next.poll_backing_off,
+                "previous_backend": prev.backend,
+                "previous_commit_uncertain": prev.commit_uncertain,
+                "previous_pending_events": prev.pending_events,
+                "previous_poll_backing_off": prev.poll_backing_off,
+            })
+        });
+    }
+
+    /// Returns `true` if any active View currently holds a non-expired owner or worker lease.
     pub fn has_active_view_leases(&self) -> bool {
         let now = Instant::now();
         match &self.store {
@@ -891,11 +966,13 @@ impl Runtime {
                     self.view_leases
                         .inspect(name, now)
                         .is_some_and(|lease| !lease.expired)
+                        || self.view_leases.has_active_worker_lease(name, now)
                 }),
             None => self.cached_active_views.iter().any(|name| {
                 self.view_leases
                     .inspect(name, now)
                     .is_some_and(|lease| !lease.expired)
+                    || self.view_leases.has_active_worker_lease(name, now)
             }),
         }
     }
@@ -1495,6 +1572,7 @@ impl Runtime {
                 tracing::debug!(evicted, "evicted cold fugue trees and trimmed heap");
             }
         }
+        self.maybe_emit_health_change();
         Ok(())
     }
 
@@ -1711,6 +1789,7 @@ impl Runtime {
             }
             #[cfg(target_os = "linux")]
             self.check_unmount_complete();
+            self.maybe_emit_health_change();
             // Flush any stream events emitted during capture/maintenance before sleeping.
             #[cfg(unix)]
             {
@@ -2169,6 +2248,7 @@ impl Runtime {
         self.backend = Backend::Watcher(backend);
         self.with_watcher_bridge(|backend, bridge| backend.reconcile(bridge))
             .map_err(|err| DaemonError::Backend(format!("watcher reconciliation failed: {err}")))?;
+        self.maybe_emit_health_change();
         Ok(())
     }
 
@@ -2410,6 +2490,7 @@ impl Runtime {
         // §4.6: the mount starts from the committed state: seed projection
         // tracking with exact typed fingerprints (fail closed on failure).
         self.seed_projection_tracking()?;
+        self.maybe_emit_health_change();
         Ok(watchdog_pid)
     }
 
