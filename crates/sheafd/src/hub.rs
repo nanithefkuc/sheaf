@@ -1784,14 +1784,14 @@ mod tests {
             .unwrap();
 
         // Stamp chapters and capture edits on both enrolled roots.
-        client
-            .call_method::<_, Value>(
+        let chap_a: sheaf_protocol::dto::ChapterResult = client
+            .call_method(
                 "chapter",
                 &json!({ "root": repo_a.path().display().to_string(), "label": "work-a" }),
             )
             .unwrap();
-        client
-            .call_method::<_, Value>(
+        let chap_b: sheaf_protocol::dto::ChapterResult = client
+            .call_method(
                 "chapter",
                 &json!({ "root": repo_b.path().display().to_string(), "label": "work-b" }),
             )
@@ -1810,8 +1810,22 @@ mod tests {
                 &json!({ "root": repo_b.path().display().to_string() }),
             )
             .unwrap();
-        assert!(!rec_a.committed_sheets.is_empty());
-        assert!(!rec_b.committed_sheets.is_empty());
+        // The background watcher (10ms settle) may auto-commit one root while
+        // the other root's reconcile is in flight (especially under emulation),
+        // so assert each root advanced past its stamped chapter LSN rather than
+        // requiring `reconcile` itself to have been the committing pass.
+        assert!(
+            rec_a.last_lsn > chap_a.chapter.lsn,
+            "expected repo_a LSN ({}) to advance past work-a chapter ({})",
+            rec_a.last_lsn,
+            chap_a.chapter.lsn
+        );
+        assert!(
+            rec_b.last_lsn > chap_b.chapter.lsn,
+            "expected repo_b LSN ({}) to advance past work-b chapter ({})",
+            rec_b.last_lsn,
+            chap_b.chapter.lsn
+        );
         let lsn_a_before = rec_a.last_lsn;
         let lsn_b_before = rec_b.last_lsn;
 
