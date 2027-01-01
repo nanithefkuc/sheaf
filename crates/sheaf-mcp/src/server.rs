@@ -54,13 +54,28 @@ struct ServerConfig {
 impl ServerConfig {
     fn from_env(dynamic_root: bool) -> Self {
         let allow_write = std::env::var("SHEAF_MCP_ALLOW_WRITE").as_deref() == Ok("1");
+        let explicit_session = std::env::var("SHEAF_SESSION")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let per_session_actor =
+            std::env::var("SHEAF_MCP_PER_SESSION_ACTOR").as_deref() == Ok("1");
         let actor = std::env::var("SHEAF_ACTOR")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "agent/mcp".to_owned());
-        let session = std::env::var("SHEAF_SESSION")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if let Some(ref s) = explicit_session {
+                    if s.starts_with("agent/") {
+                        s.clone()
+                    } else {
+                        format!("agent/{s}")
+                    }
+                } else if per_session_actor {
+                    format!("agent/mcp-{}", std::process::id())
+                } else {
+                    "agent/mcp".to_owned()
+                }
+            });
+        let session = explicit_session
             .unwrap_or_else(|| format!("agent/mcp-{}", std::process::id()));
         ServerConfig {
             allow_write,
@@ -258,6 +273,12 @@ fn read_only_tools() -> Vec<Tool> {
                     kind: ArgType::StringArray,
                     required: false,
                     description: "Optional filter restricting returned entry kinds to any subset of `sheet`, `dirop`, `chapter`, `branch`, `commit_frame`.",
+                },
+                ArgSpec {
+                    name: "actor",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Optional actor filter matching exact actor or dotted child actors (e.g. `agent/s1` matches `agent/s1.w1`).",
                 },
             ],
             enforce_policy: false,
@@ -723,6 +744,12 @@ fn write_tools() -> Vec<Tool> {
                     description: "Widen chapter undo to include all actors in the span (still subject to `[agents].may_undo_actors`).",
                 },
                 ArgSpec {
+                    name: "actor",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Narrow undo to Sheets/DirOps authored by this actor or its dotted child actors.",
+                },
+                ArgSpec {
                     name: "force",
                     kind: ArgType::Boolean,
                     required: false,
@@ -778,6 +805,12 @@ fn write_tools() -> Vec<Tool> {
                     kind: ArgType::Boolean,
                     required: false,
                     description: "Widen chapter redo to all actors (still subject to authorization).",
+                },
+                ArgSpec {
+                    name: "actor",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Narrow redo to Sheets/DirOps authored by this actor or its dotted child actors.",
                 },
                 ArgSpec {
                     name: "force",
@@ -1026,6 +1059,18 @@ fn write_tools() -> Vec<Tool> {
                     description: "For `spawn`: optional owning process PID for crash/orphan detection (defaults to the MCP server PID).",
                 },
                 ArgSpec {
+                    name: "actor",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "For `spawn`: optional immutable actor bound to edits synced from this View (must match caller hierarchy when policy-enforced).",
+                },
+                ArgSpec {
+                    name: "child",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "For `spawn`: optional child label deriving `<owner_actor>.<child>` as this View's immutable actor.",
+                },
+                ArgSpec {
                     name: "worker_id",
                     kind: ArgType::String,
                     required: false,
@@ -1119,7 +1164,7 @@ fn write_tools() -> Vec<Tool> {
                     name: "dry_run",
                     kind: ArgType::Boolean,
                     required: false,
-                    description: "For `refresh`, `apply`, `finish`, `abandon`, `cleanup`: preview without modifying disk, main, or dropping the View.",
+                    description: "For `spawn`, `refresh`, `apply`, `finish`, `abandon`, `cleanup`: preview without modifying disk, main, or creating/dropping the View.",
                 },
                 ArgSpec {
                     name: "force",

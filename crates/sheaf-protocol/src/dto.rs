@@ -34,6 +34,8 @@ pub struct LogParams {
     pub kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kinds: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
 }
 
 /// Parameters for `diff`.
@@ -127,6 +129,8 @@ pub struct ToggleParams {
     pub path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub all_actors: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub force: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -439,6 +443,10 @@ pub struct ViewParams {
     pub reset_paths: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keep_diverged: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub child: Option<String>,
 }
 
 impl ViewParams {
@@ -484,6 +492,8 @@ impl ViewParams {
             from: None,
             reset_paths: None,
             keep_diverged: None,
+            actor: None,
+            child: None,
         }
     }
 }

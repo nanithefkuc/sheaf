@@ -708,14 +708,28 @@ fn view_stub_boundary_and_linked_worktree_modes() {
     assert_eq!(git_stdout(&root, &["branch", "--list"]), branches_before);
     assert_eq!(std::fs::read(root.join(".git/index")).unwrap(), index_before);
 
-    // Git commands inside the stub View must NOT discover the parent repo.
-    let git_inside_stub = Command::new("git")
-        .arg("-C")
-        .arg(&stub_root)
-        .args(["rev-parse", "--show-toplevel"])
-        .output()
-        .unwrap();
-    assert!(!git_inside_stub.status.success(), "git inside stub view unexpectedly succeeded");
+    // Stub View `.git/` is an isolated boundary: `git` succeeds inside it without
+    // touching or resolving the parent repo's `.git`.
+    let stub_toplevel = git_stdout(&stub_root, &["rev-parse", "--show-toplevel"]);
+    assert_eq!(
+        Path::new(stub_toplevel.trim()).canonicalize().unwrap(),
+        stub_root.canonicalize().unwrap()
+    );
+    let stub_common = git_stdout(&stub_root, &["rev-parse", "--git-common-dir"]);
+    assert_eq!(
+        stub_root.join(stub_common.trim()).canonicalize().unwrap(),
+        stub_root.join(".git").canonicalize().unwrap()
+    );
+    assert!(stub_root.join(".git/SHEAF_VIEW_BOUNDARY").is_file());
+    let nested_dir = stub_root.join("nested/sub");
+    std::fs::create_dir_all(&nested_dir).unwrap();
+    let nested_toplevel = git_stdout(&nested_dir, &["rev-parse", "--show-toplevel"]);
+    assert_eq!(
+        Path::new(nested_toplevel.trim()).canonicalize().unwrap(),
+        stub_root.canonicalize().unwrap()
+    );
+    assert_eq!(git_stdout(&root, &["worktree", "list", "--porcelain"]), worktrees_before);
+    assert_eq!(std::fs::read(root.join(".git/index")).unwrap(), index_before);
 
     std::fs::write(stub_root.join("alpha.txt"), "base\nstub edit\n").unwrap();
     let stub_diff = call_ok(&root, "view", json!({ "action": "diff", "name": "stub-v" }));
@@ -782,13 +796,18 @@ fn view_stub_boundary_and_linked_worktree_modes() {
         "expected non-empty fallback reason: {fb_spawn}"
     );
     let fb_root = Path::new(fb_spawn["view"]["root"].as_str().unwrap()).to_path_buf();
-    let git_inside_fb = Command::new("git")
-        .arg("-C")
-        .arg(&fb_root)
-        .args(["status"])
-        .output()
-        .unwrap();
-    assert!(!git_inside_fb.status.success());
+    let fb_toplevel = git_stdout(&fb_root, &["rev-parse", "--show-toplevel"]);
+    assert_eq!(
+        Path::new(fb_toplevel.trim()).canonicalize().unwrap(),
+        fb_root.canonicalize().unwrap()
+    );
+    let fb_common = git_stdout(&fb_root, &["rev-parse", "--git-common-dir"]);
+    assert_eq!(
+        fb_root.join(fb_common.trim()).canonicalize().unwrap(),
+        fb_root.join(".git").canonicalize().unwrap()
+    );
+    assert!(fb_root.join(".git/SHEAF_VIEW_BOUNDARY").is_file());
+    assert_eq!(std::fs::read(root2.join(".git/index")).unwrap(), index2_before);
 
     std::fs::write(fb_root.join("alpha.txt"), "base\nunborn edit\n").unwrap();
     let fb_diff = call_ok(&root2, "view", json!({ "action": "diff", "name": "unborn-v" }));
@@ -1944,7 +1963,11 @@ fn astra_regression_guards_finish_retry_hunk_auth_verify_drift_drop_and_fifo() {
         json!({ "action": "spawn", "name": "v_fifo", "no_git_worktree": true }),
     );
     let fifo_git = Path::new(sp_fifo["view"]["root"].as_str().unwrap()).join(".git");
-    std::fs::remove_file(&fifo_git).unwrap();
+    if fifo_git.is_dir() {
+        std::fs::remove_dir_all(&fifo_git).unwrap();
+    } else {
+        std::fs::remove_file(&fifo_git).unwrap();
+    }
     let c_fifo = CString::new(fifo_git.as_os_str().as_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o644) }, 0);
     let st_c = call_ok(&root, "status", json!({ "compact": true }));
@@ -3084,5 +3107,193 @@ fn reconcile_uniform_result_and_persistent_client_pipelining() {
     }
 
     drop(client);
+    drop(daemon);
+}
+
+#[test]
+fn wave3_spawn_dry_run_apply_paths_view_actor_and_hierarchy() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::write(root.join("edit_me.txt"), "base\n").unwrap();
+    std::fs::write(root.join("drop_me.txt"), "gone soon\n").unwrap();
+    std::fs::write(root.join("rename_me.txt"), "move me\n").unwrap();
+    std::fs::write(root.join("other.txt"), "untouched\n").unwrap();
+
+    init_store(&root);
+    // Restrict agents strictly to `self` so View actor propagation & hierarchy are tested end-to-end.
+    std::fs::write(
+        root.join(".sheaf/config.toml"),
+        "[agents]\nmay_undo_actors = [\"self\"]\n",
+    )
+    .unwrap();
+    let daemon = spawn_daemon(&root);
+    wait_daemon(&root);
+    wait_until(|| watching(&root) >= 4, SETTLE, "initial import wave3");
+
+    // #39: view spawn --dry-run creates no directory, no view list entry, and no WAL ViewSpawn.
+    let dry_spawn = call_ok(
+        &root,
+        "view",
+        json!({
+            "action": "spawn",
+            "name": "ghost-v",
+            "dry_run": true,
+            "no_git_worktree": true,
+            "caller_actor": "agent/s1",
+            "child": "w1",
+            "session": "agent/s1",
+            "enforce_agent_policy": true
+        }),
+    );
+    assert_eq!(dry_spawn["dry_run"], json!(true), "{dry_spawn}");
+    assert_eq!(dry_spawn["preview"]["name"], json!("ghost-v"));
+    assert_eq!(dry_spawn["preview"]["actor"], json!("agent/s1.w1"));
+    assert_eq!(dry_spawn["preview"]["git_mode"], json!("stub_boundary"));
+    assert_eq!(dry_spawn["preview"]["file_count"], json!(4));
+    let ghost_root = Path::new(dry_spawn["preview"]["view_root"].as_str().unwrap());
+    assert!(!ghost_root.exists(), "dry-run spawn must not create dir");
+    let listed = call_ok(&root, "view", json!({ "action": "list" }));
+    assert!(listed["views"].as_array().unwrap().is_empty(), "{listed}");
+
+    // #43: spawn real child View under parent `agent/s1` with `child: "w1"`.
+    let ch = call_ok(
+        &root,
+        "chapter",
+        json!({
+            "label": "s1-turn",
+            "scope": "actor:agent/s1"
+        }),
+    );
+    assert!(ch["chapter"]["label"] == "s1-turn", "{ch}");
+
+    let sp = call_ok(
+        &root,
+        "view",
+        json!({
+            "action": "spawn",
+            "name": "worker-v",
+            "no_git_worktree": true,
+            "caller_actor": "agent/s1",
+            "child": "w1",
+            "session": "agent/s1",
+            "enforce_agent_policy": true
+        }),
+    );
+    assert_eq!(sp["view"]["actor"], json!("agent/s1.w1"), "{sp}");
+    let v_root = Path::new(sp["view"]["root"].as_str().unwrap()).to_path_buf();
+
+    // Perform modify + unlink + rename + create inside the View.
+    std::fs::write(v_root.join("edit_me.txt"), "base\nchild edit\n").unwrap();
+    std::fs::remove_file(v_root.join("drop_me.txt")).unwrap();
+    std::fs::rename(v_root.join("rename_me.txt"), v_root.join("renamed.txt")).unwrap();
+    std::fs::write(v_root.join("created.txt"), "brand new token_w3\n").unwrap();
+
+    // #42: verify --view preserves the View's immutable actor when syncing.
+    let ver = call_ok(
+        &root,
+        "verify",
+        json!({ "view": "worker-v", "command": "true" }),
+    );
+    assert_eq!(ver["result"]["passed"], json!(true), "{ver}");
+
+    // #40: view apply --dry-run populates files[].path for newly created files matching writes[].
+    let dry_apply = call_ok(
+        &root,
+        "view",
+        json!({
+            "action": "apply",
+            "name": "worker-v",
+            "dry_run": true,
+            "caller_actor": "agent/s1",
+            "session": "agent/s1",
+            "enforce_agent_policy": true
+        }),
+    );
+    assert_eq!(dry_apply["dry_run"], json!(true), "{dry_apply}");
+    let files = dry_apply["files"].as_array().expect("dry-run files array");
+    assert!(
+        files.iter().any(|f| f["path"] == json!("created.txt")),
+        "expected created.txt in dry-run files[]: {dry_apply}"
+    );
+    let writes = dry_apply["writes"].as_array().expect("dry-run writes array");
+    assert!(
+        writes.iter().any(|w| w["path"] == json!("created.txt")),
+        "expected created.txt in dry-run writes[]: {dry_apply}"
+    );
+
+    // #42 & #43: unrelated actor cannot apply `agent/s1.w1`'s View under `may_undo_actors=["self"]`.
+    let denied = call_err(
+        &root,
+        "view",
+        json!({
+            "action": "apply",
+            "name": "worker-v",
+            "caller_actor": "agent/other",
+            "session": "agent/other",
+            "enforce_agent_policy": true
+        }),
+    );
+    assert!(
+        denied.message.to_lowercase().contains("authoriz")
+            || denied.message.to_lowercase().contains("actor")
+            || denied.code.to_lowercase().contains("authoriz"),
+        "expected auth refusal, got: {denied:?}"
+    );
+
+    // Parent `agent/s1` CAN apply modify + unlink + rename + create under `self`.
+    call_ok(
+        &root,
+        "view",
+        json!({
+            "action": "apply",
+            "name": "worker-v",
+            "caller_actor": "agent/s1",
+            "session": "agent/s1",
+            "enforce_agent_policy": true
+        }),
+    );
+    assert_eq!(std::fs::read_to_string(root.join("edit_me.txt")).unwrap(), "base\nchild edit\n");
+    assert!(!root.join("drop_me.txt").exists());
+    assert!(!root.join("rename_me.txt").exists());
+    assert_eq!(std::fs::read_to_string(root.join("renamed.txt")).unwrap(), "move me\n");
+    assert_eq!(std::fs::read_to_string(root.join("created.txt")).unwrap(), "brand new token_w3\n");
+
+    // #43: log --actor agent/s1 matches child `agent/s1.w1` sheets and dirops.
+    let lg = call_ok(&root, "log", json!({ "actor": "agent/s1" }));
+    let entries = lg["entries"].as_array().unwrap();
+    assert!(
+        entries.iter().any(|e| e["kind"] == "sheet" && e["actor"] == "agent/s1.w1"),
+        "expected child sheet in parent actor log: {lg}"
+    );
+    assert!(
+        entries.iter().any(|e| e["kind"] == "dirop" && e["actor"] == "agent/s1.w1"),
+        "expected child dirop in parent actor log: {lg}"
+    );
+    let lg_other = call_ok(&root, "log", json!({ "actor": "agent/other" }));
+    assert!(lg_other["entries"].as_array().unwrap().is_empty(), "{lg_other}");
+
+    // #43: grep --actor agent/s1 matches child `agent/s1.w1` content.
+    let gr = call_ok(&root, "grep", json!({ "pattern": "token_w3", "actor": "agent/s1" }));
+    assert!(!gr["matches"].as_array().unwrap().is_empty(), "{gr}");
+    let gr_other = call_ok(&root, "grep", json!({ "pattern": "token_w3", "actor": "agent/other" }));
+    assert!(gr_other["matches"].as_array().unwrap().is_empty(), "{gr_other}");
+
+    // #43: parent chapter undo with --actor agent/s1 rolls back child edits while preserving unrelated edits.
+    call_ok(
+        &root,
+        "undo",
+        json!({
+            "chapter": "s1-turn",
+            "actor": "agent/s1",
+            "caller_actor": "agent/s1",
+            "session": "agent/s1",
+            "enforce_agent_policy": true
+        }),
+    );
+    assert_eq!(std::fs::read_to_string(root.join("edit_me.txt")).unwrap(), "base\n");
+    assert!(root.join("drop_me.txt").exists());
+    assert!(root.join("rename_me.txt").exists());
+    assert!(!root.join("created.txt").exists());
+
     drop(daemon);
 }

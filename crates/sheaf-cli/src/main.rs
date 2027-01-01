@@ -112,6 +112,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             external_ref,
             expand,
             kind,
+            actor,
         } => {
             let mut params = serde_json::Map::new();
             if let Some(path) = path {
@@ -131,6 +132,9 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             }
             if *expand {
                 params.insert("expand".to_owned(), json!(true));
+            }
+            if let Some(actor) = actor {
+                params.insert("actor".to_owned(), json!(actor));
             }
             if !kind.is_empty() {
                 let mut kinds = Vec::new();
@@ -242,6 +246,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             op_group,
             path,
             all_actors,
+            actor,
             force,
             dry_run,
             plan_token,
@@ -254,6 +259,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 op_group,
                 path,
                 *all_actors,
+                actor,
                 *force,
                 *dry_run,
                 plan_token,
@@ -268,6 +274,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             op_group,
             path,
             all_actors,
+            actor,
             force,
             dry_run,
             plan_token,
@@ -280,6 +287,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 op_group,
                 path,
                 *all_actors,
+                actor,
                 *force,
                 *dry_run,
                 plan_token,
@@ -519,12 +527,24 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 lease_ttl_s,
                 disconnect_grace_s,
                 from,
+                dry_run,
+                actor,
+                child,
             } => {
                 let mut params = serde_json::Map::new();
                 params.insert("action".to_owned(), json!("spawn"));
                 params.insert("name".to_owned(), json!(name));
                 if *no_git_worktree {
                     params.insert("no_git_worktree".to_owned(), json!(true));
+                }
+                if *dry_run {
+                    params.insert("dry_run".to_owned(), json!(true));
+                }
+                if let Some(a) = actor {
+                    params.insert("actor".to_owned(), json!(a));
+                }
+                if let Some(c) = child {
+                    params.insert("child".to_owned(), json!(c));
                 }
                 if let Some(p) = policy {
                     params.insert("policy".to_owned(), json!(p));
@@ -1454,6 +1474,7 @@ fn undo_redo_params(
     op_group: &Option<u64>,
     path: &Option<String>,
     all_actors: bool,
+    actor: &Option<String>,
     force: bool,
     dry_run: bool,
     plan_token: &Option<String>,
@@ -1473,6 +1494,9 @@ fn undo_redo_params(
     }
     if all_actors {
         params.insert("all_actors".to_owned(), json!(true));
+    }
+    if let Some(actor) = actor {
+        params.insert("actor".to_owned(), json!(actor));
     }
     if force {
         params.insert("force".to_owned(), json!(true));

@@ -1810,7 +1810,21 @@ impl Timeline {
         ctx: &PlanCtx<'_>,
     ) -> Result<Planned, PlanError> {
         self.with_drift(ctx, |timeline, ctx| {
-            timeline.plan_toggle_once(view, target, true, None, ctx)
+            timeline.plan_toggle_once(view, target, true, None, None, ctx)
+        })
+    }
+
+    /// Plan a path- and/or actor-scoped non-linear undo (§5.1).
+    pub fn plan_undo_filtered(
+        &self,
+        view: ViewId,
+        target: &Target,
+        path_prefix: Option<&RelPath>,
+        actor_filter: Option<&str>,
+        ctx: &PlanCtx<'_>,
+    ) -> Result<Planned, PlanError> {
+        self.with_drift(ctx, |timeline, ctx| {
+            timeline.plan_toggle_once(view, target, true, path_prefix, actor_filter, ctx)
         })
     }
 
@@ -1824,7 +1838,7 @@ impl Timeline {
         ctx: &PlanCtx<'_>,
     ) -> Result<Planned, PlanError> {
         self.with_drift(ctx, |timeline, ctx| {
-            timeline.plan_toggle_once(view, target, true, Some(prefix), ctx)
+            timeline.plan_toggle_once(view, target, true, Some(prefix), None, ctx)
         })
     }
 
@@ -1836,7 +1850,21 @@ impl Timeline {
         ctx: &PlanCtx<'_>,
     ) -> Result<Planned, PlanError> {
         self.with_drift(ctx, |timeline, ctx| {
-            timeline.plan_toggle_once(view, target, false, None, ctx)
+            timeline.plan_toggle_once(view, target, false, None, None, ctx)
+        })
+    }
+
+    /// Plan a path- and/or actor-scoped non-linear redo (§5.1).
+    pub fn plan_redo_filtered(
+        &self,
+        view: ViewId,
+        target: &Target,
+        path_prefix: Option<&RelPath>,
+        actor_filter: Option<&str>,
+        ctx: &PlanCtx<'_>,
+    ) -> Result<Planned, PlanError> {
+        self.with_drift(ctx, |timeline, ctx| {
+            timeline.plan_toggle_once(view, target, false, path_prefix, actor_filter, ctx)
         })
     }
 
@@ -1849,7 +1877,7 @@ impl Timeline {
         ctx: &PlanCtx<'_>,
     ) -> Result<Planned, PlanError> {
         self.with_drift(ctx, |timeline, ctx| {
-            timeline.plan_toggle_once(view, target, false, Some(prefix), ctx)
+            timeline.plan_toggle_once(view, target, false, Some(prefix), None, ctx)
         })
     }
 
@@ -2882,6 +2910,7 @@ impl Timeline {
         target: &Target,
         undo: bool,
         path_prefix: Option<&RelPath>,
+        actor_filter: Option<&str>,
         ctx: &PlanCtx<'_>,
     ) -> Result<Planned, PlanError> {
         let view_state = self.view_state(view)?;
@@ -2915,6 +2944,40 @@ impl Timeline {
                 self.dir_log
                     .get(*id)
                     .is_some_and(|op| matching_files.contains(&op.file_id))
+            });
+        }
+        if let Some(req_actor) = actor_filter {
+            sheets.retain(|id| {
+                let Some(&file) = self.sheet_file.get(id) else {
+                    return false;
+                };
+                let Some(state) = self.files.get(&file) else {
+                    return false;
+                };
+                let Some(sheet) = state.dag.get(*id) else {
+                    return false;
+                };
+                let eff = self.sheet_effective_actor(sheet);
+                self.actors
+                    .name(eff)
+                    .is_some_and(|name| crate::chapter::actor_matches_hierarchy(req_actor, name))
+            });
+            let kept_sheet_files: std::collections::BTreeSet<FileId> = sheets
+                .iter()
+                .filter_map(|id| self.sheet_file.get(id).copied())
+                .collect();
+            dirops.retain(|id| {
+                let actor_ok = self
+                    .dir_op_actor(*id)
+                    .and_then(|aid| self.actors.name(aid))
+                    .is_some_and(|name| crate::chapter::actor_matches_hierarchy(req_actor, name));
+                if actor_ok {
+                    return true;
+                }
+                self.dir_log.get(*id).is_some_and(|op| {
+                    matches!(op.kind, crate::dirop::DirOpKind::Link { .. })
+                        && kept_sheet_files.contains(&op.file_id)
+                })
             });
         }
         let mut draft = self.empty_draft(view, if undo { TxnKind::Undo } else { TxnKind::Redo })?;
@@ -3103,11 +3166,22 @@ impl Timeline {
         if dst_path == Some(src_path) {
             return Ok(());
         }
-        let has_on = self
-            .dir_log
-            .ops_for(file)
+        let file_ops = self.dir_log.ops_for(file);
+        let dst_is_prefix = file_ops
             .iter()
-            .any(|op| dst_state.dir.contains(op.id));
+            .all(|op| !dst_state.dir.contains(op.id) || src_state.dir.contains(op.id));
+        let src_has_extra = file_ops
+            .iter()
+            .any(|op| src_state.dir.contains(op.id) && !dst_state.dir.contains(op.id));
+        if dst_is_prefix && src_has_extra {
+            for op in file_ops {
+                if src_state.dir.contains(op.id) && !dst_state.dir.contains(op.id) {
+                    draft.dir_new.insert(op.id);
+                }
+            }
+            return Ok(());
+        }
+        let has_on = file_ops.iter().any(|op| dst_state.dir.contains(op.id));
         let op = match dst_path {
             None if !has_on => {
                 for op in self.dir_log.ops_for(file) {
@@ -3752,19 +3826,41 @@ impl Timeline {
             .filter(|other| {
                 other.view_id == view
                     && other.lsn > start
-                    && scopes_overlap(&other.scope, &chapter.scope)
+                    && scopes_overlap(&other.scope, &chapter.scope, &self.actors)
             })
             .map(|other| other.lsn)
             .min()
             .unwrap_or(u64::MAX);
-        let actor = if all_actors {
-            None
-        } else {
+        let actor_matches_id = |target_id: ActorId| -> bool {
+            if all_actors {
+                return true;
+            }
             match &chapter.scope {
-                ActorScope::All => None,
-                ActorScope::Actor(actor) => Some(*actor),
+                ActorScope::All => true,
+                ActorScope::Actor(wanted) => {
+                    if target_id == *wanted {
+                        return true;
+                    }
+                    match (self.actors.name(*wanted), self.actors.name(target_id)) {
+                        (Some(parent), Some(target)) => {
+                            crate::chapter::actor_matches_hierarchy(parent, target)
+                        }
+                        _ => false,
+                    }
+                }
                 ActorScope::Session(session) => {
-                    Some(self.sessions.get(session).copied().unwrap_or(ActorId::MAX))
+                    let Some(&sess_actor) = self.sessions.get(session) else {
+                        return false;
+                    };
+                    if target_id == sess_actor {
+                        return true;
+                    }
+                    match (self.actors.name(sess_actor), self.actors.name(target_id)) {
+                        (Some(parent), Some(target)) => {
+                            crate::chapter::actor_matches_hierarchy(parent, target)
+                        }
+                        _ => false,
+                    }
                 }
             }
         };
@@ -3774,7 +3870,7 @@ impl Timeline {
                 if sheet.id <= start || sheet.id > end {
                     continue;
                 }
-                if actor.is_some_and(|actor| self.sheet_effective_actor(sheet) != actor) {
+                if !actor_matches_id(self.sheet_effective_actor(sheet)) {
                     continue;
                 }
                 sheets.push(sheet.id);
@@ -3789,9 +3885,10 @@ impl Timeline {
             if op.id <= start || op.id > end {
                 continue;
             }
-            let actor_matches = match actor {
-                None => true,
-                Some(a) => self.dir_op_actor(op.id) == Some(a),
+            let actor_matches = if all_actors || matches!(chapter.scope, ActorScope::All) {
+                true
+            } else {
+                self.dir_op_actor(op.id).is_some_and(actor_matches_id)
             };
             let creation_link_matches = !actor_matches
                 && matches!(op.kind, crate::dirop::DirOpKind::Link { .. })
@@ -5794,10 +5891,21 @@ fn compose_planned(
 /// actor/session. [`Sheet`] carries no session, so a session-scoped Chapter
 /// filters through the session→actor registry (§4.6); an unregistered
 /// session matches no Sheets.
-fn scopes_overlap(a: &ActorScope, b: &ActorScope) -> bool {
+fn scopes_overlap(a: &ActorScope, b: &ActorScope, actors: &ActorRegistry) -> bool {
     match (a, b) {
         (ActorScope::All, _) | (_, ActorScope::All) => true,
-        (ActorScope::Actor(a), ActorScope::Actor(b)) => a == b,
+        (ActorScope::Actor(a), ActorScope::Actor(b)) => {
+            if a == b {
+                return true;
+            }
+            match (actors.name(*a), actors.name(*b)) {
+                (Some(na), Some(nb)) => {
+                    crate::chapter::actor_matches_hierarchy(na, nb)
+                        || crate::chapter::actor_matches_hierarchy(nb, na)
+                }
+                _ => false,
+            }
+        }
         (ActorScope::Session(a), ActorScope::Session(b)) => a == b,
         _ => false,
     }

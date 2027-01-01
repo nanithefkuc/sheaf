@@ -104,6 +104,10 @@ pub enum Command {
         /// Filter entries to one or more record kinds (`sheet`, `dirop`, `chapter`, `branch`, `commit_frame`). Repeatable or comma-separated.
         #[arg(long = "kind", value_name = "KIND")]
         kind: Vec<String>,
+
+        /// Filter sheet and dirop entries to this actor or its dotted child actors (e.g. `agent/s1` matches `agent/s1.w1`).
+        #[arg(long, value_name = "ACTOR")]
+        actor: Option<String>,
     },
 
     /// Delta between two references, or a reference and the live state
@@ -194,6 +198,10 @@ pub enum Command {
         #[arg(long = "all-actors")]
         all_actors: bool,
 
+        /// Narrow undo to Sheets/DirOps authored by this actor or its dotted children.
+        #[arg(long, value_name = "ACTOR")]
+        actor: Option<String>,
+
         /// Authorize cascade replacement of untracked occupants only.
         /// --force never bypasses actor authorization.
         #[arg(long)]
@@ -234,6 +242,10 @@ pub enum Command {
         /// Widen chapter redo to include all actors in the span.
         #[arg(long = "all-actors")]
         all_actors: bool,
+
+        /// Narrow redo to Sheets/DirOps authored by this actor or its dotted children.
+        #[arg(long, value_name = "ACTOR")]
+        actor: Option<String>,
 
         /// Authorize cascade replacement of untracked occupants only.
         /// --force never bypasses actor authorization.
@@ -788,6 +800,18 @@ pub enum ViewCommand {
         /// Optional timeline reference (`chapter:<label>`, `branch:<name>`, `@~N`, numeric LSN, or timestamp) to spawn from instead of live state.
         #[arg(long, value_name = "REF")]
         from: Option<String>,
+
+        /// Preview spawn settings (paths, git mode, backing, actor, file count) without creating the View or writing to the WAL.
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+
+        /// Optional explicit immutable actor bound to edits synced from this View.
+        #[arg(long, value_name = "ACTOR")]
+        actor: Option<String>,
+
+        /// Optional child suffix deriving `<owner_actor>.<child>` as this View's immutable actor.
+        #[arg(long, value_name = "CHILD")]
+        child: Option<String>,
     },
 
     /// Refresh an existing View in-place against the live workspace (`main`).

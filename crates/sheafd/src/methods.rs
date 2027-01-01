@@ -451,6 +451,7 @@ impl Runtime {
         }
         if want_dirops {
             for op in timeline.dir_log().ops() {
+                let actor_name = timeline.dir_op_actor(op.id).and_then(|a| actors.name(a));
                 let mut entry = json!({
                     "lsn": op.id,
                     "kind": "dirop",
@@ -458,6 +459,7 @@ impl Runtime {
                     "path": views::dirop_path(op),
                     "op": views::dirop_kind_name(op),
                     "on": dir_mask.contains(op.id),
+                    "actor": actor_name,
                 });
                 attach_annotation(&mut entry, timeline.dirop_annotation(op.id));
                 entries.push(entry);
@@ -617,6 +619,18 @@ impl Runtime {
                 }
                 let lsn = entry["lsn"].as_u64().unwrap_or(0);
                 spans.iter().any(|&(s, e)| lsn >= s && lsn <= e)
+            });
+        }
+        if let Some(ref req_actor) = params.actor {
+            let req_actor = req_actor.trim();
+            if req_actor.is_empty() {
+                return Err(invalid_params("log actor filter must not be empty", None));
+            }
+            entries.retain(|entry| match entry["kind"].as_str() {
+                Some("sheet") | Some("dirop") => entry["actor"]
+                    .as_str()
+                    .is_some_and(|a| sheaf_core::chapter::actor_matches_hierarchy(req_actor, a)),
+                _ => false,
             });
         }
         if let Some(ref set) = followed_files {
@@ -1371,11 +1385,20 @@ impl Runtime {
                 check_tplan_timeline_fresh(timeline, provided)?;
             }
         }
-        let planned = match (undo, path_prefix.as_ref()) {
-            (true, None) => timeline.plan_undo(0, &target, &ctx),
-            (true, Some(prefix)) => timeline.plan_undo_path(0, &target, prefix, &ctx),
-            (false, None) => timeline.plan_redo(0, &target, &ctx),
-            (false, Some(prefix)) => timeline.plan_redo_path(0, &target, prefix, &ctx),
+        let actor_filter = match params.actor.as_deref() {
+            Some(a) => {
+                let trimmed = a.trim();
+                if trimmed.is_empty() {
+                    return Err(invalid_params("actor filter must not be empty", None));
+                }
+                Some(trimmed)
+            }
+            None => None,
+        };
+        let planned = if undo {
+            timeline.plan_undo_filtered(0, &target, path_prefix.as_ref(), actor_filter, &ctx)
+        } else {
+            timeline.plan_redo_filtered(0, &target, path_prefix.as_ref(), actor_filter, &ctx)
         }
         .map_err(|err| plan_error_to_rpc_with_timeline(err, timeline))?;
 
@@ -2025,7 +2048,8 @@ impl Runtime {
                 params.stale_after_s,
             ),
             "spawn" => {
-                if self.stats().commit_uncertain {
+                let dry_run = params.dry_run.unwrap_or(false);
+                if !dry_run && self.stats().commit_uncertain {
                     return Err(store_uncertain_error());
                 }
                 let name = params
@@ -2056,7 +2080,6 @@ impl Runtime {
                         ));
                     }
                 };
-                self.mutation_barrier()?;
                 let opts = crate::view_mgr::SpawnViewOpts {
                     no_git_worktree: params.no_git_worktree.unwrap_or(false),
                     no_git_worktree_explicit: params.no_git_worktree,
@@ -2064,6 +2087,9 @@ impl Runtime {
                     purpose: params.purpose.clone(),
                     owner_session: params.session.clone(),
                     owner_actor: resolved_actor,
+                    actor: params.actor.clone(),
+                    child: params.child.clone(),
+                    enforce_agent_policy: params.enforce_agent_policy.unwrap_or(false),
                     owner_pid: params.owner_pid,
                     external_ref: params.external_ref.clone(),
                     lease_id: params.lease_id.clone(),
@@ -2071,6 +2097,18 @@ impl Runtime {
                     disconnect_grace_s: params.disconnect_grace_s,
                     from: params.from.clone(),
                 };
+                if dry_run {
+                    let preview =
+                        crate::view_mgr::preview_spawn_view(self.store(), name, &opts)
+                            .map_err(|msg| invalid_params(msg, None))?;
+                    return Ok(json!({
+                        "root": root_json(self.root()),
+                        "action": "spawn",
+                        "dry_run": true,
+                        "preview": preview,
+                    }));
+                }
+                self.mutation_barrier()?;
                 let meta = crate::view_mgr::spawn_view(self.store_mut(), name, opts)
                     .map_err(|msg| invalid_params(msg, None))?;
                 let now_mono = Instant::now();
@@ -2619,6 +2657,11 @@ impl Runtime {
                     plan_token: params.plan_token.clone(),
                 };
                 let force = params.force.unwrap_or(false);
+                if !dry_run {
+                    if let Some(va) = meta.effective_actor() {
+                        let _ = self.store_mut().intern_actor(va);
+                    }
+                }
                 let prepared = crate::view_mgr::prepare_view_apply(
                     self.store(),
                     &meta,
@@ -2727,11 +2770,31 @@ impl Runtime {
                     self.check_dirty_buffer_hazards(&prepared.planned, force)?;
                 }
 
+                let applied_new_dirops: Mask =
+                    prepared.planned.dirops.iter().map(|op| op.id).collect();
                 let mut resp = self.commit_mutation(
                     prepared.planned,
                     "view has no changes to apply",
                     true,
                 )?;
+                if resp["applied"] == json!(true) && !applied_new_dirops.is_empty() {
+                    let mut md = std::collections::BTreeMap::new();
+                    md.insert(
+                        "actor".to_owned(),
+                        meta.effective_actor()
+                            .unwrap_or(&caller_actor)
+                            .to_owned(),
+                    );
+                    let _ = self.store_mut().publish_metadata(
+                        sheaf_store::record::Record::Annotation(
+                            sheaf_core::metadata::AnnotationRecord {
+                                target: AnnotationTarget::DirOps(applied_new_dirops),
+                                external_ref: None,
+                                metadata: md,
+                            },
+                        ),
+                    );
+                }
                 let post_disk = crate::view_mgr::inspect_view_disk_state(self.store(), &meta);
                 let mut latest_meta = meta.clone();
                 if let Some(ref vres) = verify_result {
@@ -2922,7 +2985,8 @@ impl Runtime {
                 });
             }
             if meta.capture_policy != "deferred" {
-                crate::view_mgr::sync_view(self.store_mut(), &meta, "human")
+                let verify_actor = meta.effective_actor().unwrap_or("human");
+                crate::view_mgr::sync_view(self.store_mut(), &meta, verify_actor)
                     .map_err(|msg| internal(msg))?;
             }
             let refreshed = crate::view_mgr::active_views(self.store().records())

@@ -574,7 +574,10 @@ pub fn execute_grep(
 
             // Apply actor / chapter filters if specified.
             if let Some(ref req_actor) = query.actor {
-                if sheet_actor.as_deref() != Some(req_actor.as_str()) {
+                let matched = sheet_actor.as_deref().is_some_and(|a| {
+                    sheaf_core::chapter::actor_matches_hierarchy(req_actor, a)
+                });
+                if !matched {
                     continue;
                 }
             }
@@ -678,7 +681,10 @@ pub fn execute_grep(
                 .name(timeline.sheet_effective_actor(sheet))
                 .map(str::to_owned);
             if let Some(ref req_actor) = query.actor {
-                if sheet_actor.as_deref() != Some(req_actor.as_str()) {
+                let matched = sheet_actor.as_deref().is_some_and(|a| {
+                    sheaf_core::chapter::actor_matches_hierarchy(req_actor, a)
+                });
+                if !matched {
                     continue;
                 }
             }

@@ -673,6 +673,7 @@ fn resolve_ancestor_owner(
         if has_git_meta
             .as_ref()
             .is_some_and(|m| m.file_type().is_file())
+            || is_stub_gitfile(&anc)
         {
             if let Some(mv) = try_resolve_view_via_gitfile(
                 &anc,
@@ -881,6 +882,9 @@ fn is_stub_gitfile(dir: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(&dot_git) else {
         return false;
     };
+    if meta.file_type().is_dir() {
+        return dot_git.join("SHEAF_VIEW_BOUNDARY").is_file();
+    }
     if !meta.file_type().is_file() {
         return false;
     }
@@ -902,12 +906,26 @@ fn try_resolve_view_via_gitfile(
     let Ok(dot_meta) = fs::symlink_metadata(&dot_git) else {
         return None;
     };
+    let canon_dir = canon_or_raw(dir);
+    if is_stub_gitfile(dir) {
+        if let Some(scope) = search_scope {
+            return find_stub_view_owner_bfs(
+                &canon_dir,
+                scope,
+                scope_canon,
+                max_depth,
+                max_entries,
+                entries_scanned,
+                truncated,
+            );
+        }
+        return None;
+    }
     if !dot_meta.file_type().is_file() {
         return None;
     }
     let content = fs::read_to_string(&dot_git).ok()?;
     let gitdir = content.trim().strip_prefix("gitdir:")?.trim();
-    let canon_dir = canon_or_raw(dir);
     if let Some(idx) = gitdir
         .find("/.git/worktrees/")
         .or_else(|| gitdir.find("\\.git\\worktrees\\"))
@@ -926,21 +944,6 @@ fn try_resolve_view_via_gitfile(
                     return Some(m);
                 }
             }
-        }
-    }
-    // Stub `.git` View residing outside its parent repo: search `search_scope` with
-    // a strictly bounded BFS sharing `entries_scanned`, ignoring symlinks, and honoring `scope_canon`.
-    if gitdir == "/nonexistent-sheaf-view-boundary" {
-        if let Some(scope) = search_scope {
-            return find_stub_view_owner_bfs(
-                &canon_dir,
-                scope,
-                scope_canon,
-                max_depth,
-                max_entries,
-                entries_scanned,
-                truncated,
-            );
         }
     }
     None
@@ -1394,6 +1397,56 @@ mod tests {
         assert!(
             !r_scoped.repos.iter().any(|r| r.root == repo_a),
             "upward walk escaped scope_root: {r_scoped:?}"
+        );
+    }
+
+    #[test]
+    fn discover_excludes_isolated_stub_git_boundary_views() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        // Real unenrolled git repo (must still be discovered).
+        let real_git = ws.join("real-repo");
+        fs::create_dir_all(real_git.join(".git")).unwrap();
+
+        // Isolated stub View `.git/` directory containing SHEAF_VIEW_BOUNDARY marker.
+        let stub_dir = ws.join("sheaf-stub-view");
+        fs::create_dir_all(stub_dir.join(".git/objects")).unwrap();
+        fs::create_dir_all(stub_dir.join(".git/refs")).unwrap();
+        fs::write(stub_dir.join(".git/SHEAF_VIEW_BOUNDARY"), "sheaf view\n").unwrap();
+        assert!(is_stub_gitfile(&stub_dir));
+
+        let scanned = discover_repos(&DiscoverOptions {
+            workspace: Some(ws.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            scanned.repos.iter().any(|r| r.root == real_git && r.kind == RepoKind::UnenrolledGit),
+            "{scanned:?}"
+        );
+        assert!(
+            !scanned.repos.iter().any(|r| r.root == stub_dir),
+            "stub boundary view leaked into discover repos: {scanned:?}"
+        );
+
+        // Out-of-store explicit target pointing into a stub View must NOT be classified as UnenrolledGit.
+        let out_stub = tmp.path().join("external-stub-view");
+        fs::create_dir_all(out_stub.join(".git")).unwrap();
+        fs::write(out_stub.join(".git/SHEAF_VIEW_BOUNDARY"), "sheaf view\n").unwrap();
+        let targeted = discover_repos(&DiscoverOptions {
+            workspace: Some(ws),
+            targets: vec![out_stub.clone()],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            !targeted
+                .repos
+                .iter()
+                .any(|r| r.root == out_stub && r.kind == RepoKind::UnenrolledGit),
+            "out-of-store stub view misclassified as git repo: {targeted:?}"
         );
     }
 }

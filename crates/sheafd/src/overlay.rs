@@ -181,6 +181,7 @@ pub fn mount_overlay(
     );
 
     // 1. Try unprivileged host-namespace `fuse-overlayfs`.
+    let mut fuse_failure: Option<String> = None;
     match Command::new("fuse-overlayfs")
         .arg("-o")
         .arg(&opts)
@@ -194,14 +195,26 @@ pub fn mount_overlay(
             return Ok(OverlayDriver::FuseOverlayfs);
         }
         Ok(out) => {
-            let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-            tracing::debug!(detail = %detail, "fuse-overlayfs failed; probing kernel overlayfs");
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            let detail = if !stderr.is_empty() {
+                stderr
+            } else if !stdout.is_empty() {
+                stdout
+            } else {
+                "no stderr output".to_owned()
+            };
+            let msg = format!("exit {}: {detail}", out.status);
+            tracing::warn!(detail = %msg, "fuse-overlayfs failed; probing kernel overlayfs");
+            fuse_failure = Some(msg);
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            // Fall through to kernel overlay probe.
+            // Binary absent; fall through to kernel overlay probe.
         }
         Err(err) => {
-            tracing::debug!(error = %err, "fuse-overlayfs spawn failed; probing kernel overlayfs");
+            let msg = format!("spawn error: {err}");
+            tracing::warn!(error = %err, "fuse-overlayfs spawn failed; probing kernel overlayfs");
+            fuse_failure = Some(msg);
         }
     }
 
@@ -227,9 +240,19 @@ pub fn mount_overlay(
         return Ok(OverlayDriver::KernelOverlay);
     }
     let err = io::Error::last_os_error();
-    Err(format!(
-        "views.backing = \"overlayfs\" requires `fuse-overlayfs` on PATH (unprivileged) or CAP_SYS_ADMIN for kernel overlayfs (kernel mount failed: {err}); install fuse-overlayfs or use views.backing = \"tmpfs\""
-    ))
+    Err(format_overlay_mount_failure(fuse_failure.as_deref(), &err))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn format_overlay_mount_failure(fuse_failure: Option<&str>, kernel_err: &io::Error) -> String {
+    match fuse_failure {
+        Some(detail) => format!(
+            "views.backing = \"overlayfs\" failed: fuse-overlayfs failed ({detail}); kernel overlayfs fallback also failed ({kernel_err})"
+        ),
+        None => format!(
+            "views.backing = \"overlayfs\" requires `fuse-overlayfs` on PATH (unprivileged) or CAP_SYS_ADMIN for kernel overlayfs (kernel mount failed: {kernel_err}); install fuse-overlayfs or use views.backing = \"tmpfs\""
+        ),
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -255,17 +278,31 @@ pub fn unmount_overlay(mountpoint: &Path, driver: Option<OverlayDriver>) -> Resu
             ("fusermount3", vec!["-uz"]),
             ("fusermount", vec!["-uz"]),
         ] {
-            if let Ok(st) = Command::new(cmd)
+            match Command::new(cmd)
                 .args(&args)
                 .arg(mountpoint)
                 .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
             {
-                if st.success() && !is_overlay_mounted(mountpoint) {
+                Ok(out) if out.status.success() && !is_overlay_mounted(mountpoint) => {
                     return Ok(());
                 }
+                Ok(out) => {
+                    let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                    if !detail.is_empty() {
+                        tracing::warn!(
+                            cmd,
+                            ?args,
+                            mountpoint = %mountpoint.display(),
+                            status = %out.status,
+                            stderr = %detail,
+                            "overlay unmount command failed"
+                        );
+                    }
+                }
+                Err(_) => {}
             }
         }
     }
@@ -291,4 +328,24 @@ pub fn unmount_overlay(mountpoint: &Path, driver: Option<OverlayDriver>) -> Resu
 #[cfg(not(target_os = "linux"))]
 pub fn unmount_overlay(_mountpoint: &Path, _driver: Option<OverlayDriver>) -> Result<(), String> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_overlay_mount_failure_preserves_stderr_without_missing_binary_text() {
+        let kernel_err = io::Error::from_raw_os_error(libc::EPERM);
+        let ran = format_overlay_mount_failure(
+            Some("exit exit status: 1: fusermount3: mount failed: Operation not permitted"),
+            &kernel_err,
+        );
+        assert!(ran.contains("fusermount3: mount failed: Operation not permitted"), "{ran}");
+        assert!(!ran.contains("install fuse-overlayfs"), "{ran}");
+        assert!(ran.contains("kernel overlayfs fallback also failed"), "{ran}");
+
+        let missing = format_overlay_mount_failure(None, &kernel_err);
+        assert!(missing.contains("install fuse-overlayfs"), "{missing}");
+    }
 }

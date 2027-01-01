@@ -1319,10 +1319,25 @@ fn git_mode_for_resolved(resolved: &Resolved) -> &'static str {
     }
 }
 
-fn scopes_overlap(a: &ActorScope, b: &ActorScope) -> bool {
+fn scopes_overlap(
+    a: &ActorScope,
+    b: &ActorScope,
+    actors: &sheaf_core::timeline::ActorRegistry,
+) -> bool {
     match (a, b) {
         (ActorScope::All, _) | (_, ActorScope::All) => true,
-        (ActorScope::Actor(a), ActorScope::Actor(b)) => a == b,
+        (ActorScope::Actor(a), ActorScope::Actor(b)) => {
+            if a == b {
+                return true;
+            }
+            match (actors.name(*a), actors.name(*b)) {
+                (Some(na), Some(nb)) => {
+                    sheaf_core::chapter::actor_matches_hierarchy(na, nb)
+                        || sheaf_core::chapter::actor_matches_hierarchy(nb, na)
+                }
+                _ => false,
+            }
+        }
         (ActorScope::Session(a), ActorScope::Session(b)) => a == b,
         _ => false,
     }
@@ -1335,7 +1350,7 @@ fn chapter_span_end_bound(timeline: &Timeline, chapter: &Chapter) -> Lsn {
         .filter(|other| {
             other.view_id == 0
                 && other.lsn > chapter.lsn
-                && scopes_overlap(&other.scope, &chapter.scope)
+                && scopes_overlap(&other.scope, &chapter.scope, timeline.actors())
         })
         .map(|other| other.lsn)
         .min()
@@ -2450,7 +2465,7 @@ fn materialize_scratch_commit_tree(
 
     let stub = guard.path().join(".git");
     if !stub.exists() {
-        fs::write(&stub, crate::view_mgr::STUB_GIT_FILE_CONTENT)
+        crate::view_mgr::write_stub_git_boundary(guard.path())
             .map_err(|err| format!("write scratch .git stub: {err}"))?;
     }
 

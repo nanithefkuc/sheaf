@@ -471,6 +471,7 @@ fn log(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, CliE
     }
     if want_dirops {
         for op in timeline.dir_log().ops() {
+            let actor_name = timeline.dir_op_actor(op.id).and_then(|a| actors.name(a));
             let mut entry = json!({
                 "lsn": op.id,
                 "kind": "dirop",
@@ -478,6 +479,7 @@ fn log(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, CliE
                 "path": views::dirop_path(op),
                 "op": views::dirop_kind_name(op),
                 "on": dir_mask.contains(op.id),
+                "actor": actor_name,
             });
             attach_annotation(&mut entry, timeline.dirop_annotation(op.id));
             entries.push(entry);
@@ -633,6 +635,21 @@ fn log(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, CliE
             }
             let lsn = entry["lsn"].as_u64().unwrap_or(0);
             spans.iter().any(|&(s, e)| lsn >= s && lsn <= e)
+        });
+    }
+    if let Some(req_actor) = params.get("actor").and_then(Value::as_str) {
+        let req_actor = req_actor.trim();
+        if req_actor.is_empty() {
+            return Err(CliError::new(
+                "invalid_params",
+                "log actor filter must not be empty",
+            ));
+        }
+        entries.retain(|entry| match entry["kind"].as_str() {
+            Some("sheet") | Some("dirop") => entry["actor"]
+                .as_str()
+                .is_some_and(|a| sheaf_core::chapter::actor_matches_hierarchy(req_actor, a)),
+            _ => false,
         });
     }
     if let Some(ref set) = followed_files {

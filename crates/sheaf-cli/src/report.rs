@@ -922,6 +922,42 @@ fn format_view(value: &Value) -> String {
                 .join("\n")
         }
         Some("spawn") => {
+            if value.get("dry_run").and_then(Value::as_bool) == Some(true) {
+                let p = value.get("preview");
+                let name = p.and_then(|v| get_str(v, "name")).unwrap_or("?");
+                let root = p.and_then(|v| get_str(v, "view_root")).unwrap_or("?");
+                let git_mode = p
+                    .and_then(|v| get_str(v, "git_mode"))
+                    .unwrap_or("stub_boundary");
+                let policy = p.and_then(|v| get_str(v, "policy")).unwrap_or("persistent");
+                let backing = p.and_then(|v| get_str(v, "backing")).unwrap_or("copy");
+                let file_count = p
+                    .and_then(|v| v.get("file_count"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let mut out = format!(
+                    "view {name:?} spawn (dry-run): {root} (policy: {policy}, backing: {backing}, git: {git_mode}, files: {file_count})"
+                );
+                if let Some(actor) = p
+                    .and_then(|v| get_str(v, "actor"))
+                    .filter(|s| !s.is_empty())
+                {
+                    out.push_str(&format!("\n  actor: {actor}"));
+                }
+                if let Some(from_ref) = p
+                    .and_then(|v| get_str(v, "from_ref"))
+                    .filter(|s| !s.is_empty())
+                {
+                    out.push_str(&format!("\n  from: {from_ref}"));
+                }
+                if let Some(reason) = p
+                    .and_then(|v| get_str(v, "git_fallback_reason"))
+                    .filter(|s| !s.is_empty())
+                {
+                    out.push_str(&format!("\n  git fallback: {reason}"));
+                }
+                return out;
+            }
             let view = value.get("view");
             let name = view.and_then(|v| get_str(v, "name")).unwrap_or("?");
             let root = view.and_then(|v| get_str(v, "root")).unwrap_or("?");

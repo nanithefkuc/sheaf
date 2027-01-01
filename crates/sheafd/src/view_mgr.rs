@@ -50,8 +50,43 @@ use crate::editor::{DirtyBufferRegistry, DirtyHazard};
 use crate::error::{plan_error_to_rpc_with_timeline, root_json};
 use crate::views::{self, DiffHunk};
 
-/// Stub `.git` file content placed in non-worktree Views to stop upward Git discovery (§5.2).
+/// Legacy stub `.git` file content (still recognized on existing Views).
 pub const STUB_GIT_FILE_CONTENT: &str = "gitdir: /nonexistent-sheaf-view-boundary\n";
+
+/// Marker file placed inside isolated minimal `.git/` boundary directories so
+/// Sheaf discovery and runtime logic distinguish managed Views from standalone
+/// Git repositories.
+pub const STUB_GIT_BOUNDARY_MARKER: &str = "SHEAF_VIEW_BOUNDARY";
+
+/// Creates an isolated minimal `.git/` directory (`bare = false`) at
+/// `<view_root>/.git` so `git rev-parse --show-toplevel` resolves to
+/// `<view_root>` while remaining completely isolated from the parent repository.
+pub fn write_stub_git_boundary(view_root: &Path) -> std::io::Result<()> {
+    let dot_git = view_root.join(".git");
+    if let Ok(meta) = fs::symlink_metadata(&dot_git) {
+        if meta.file_type().is_file() || meta.file_type().is_symlink() {
+            fs::remove_file(&dot_git)?;
+        }
+    }
+    fs::create_dir_all(dot_git.join("objects"))?;
+    fs::create_dir_all(dot_git.join("refs"))?;
+    let head = dot_git.join("HEAD");
+    if !head.exists() {
+        fs::write(&head, "ref: refs/heads/sheaf-view-isolated\n")?;
+    }
+    let config = dot_git.join("config");
+    if !config.exists() {
+        fs::write(
+            &config,
+            "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+        )?;
+    }
+    fs::write(
+        dot_git.join(STUB_GIT_BOUNDARY_MARKER),
+        "sheaf-stub-boundary\n",
+    )?;
+    Ok(())
+}
 
 /// Snapshot of view materialization and verification scratch I/O volume.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -88,6 +123,9 @@ pub struct ViewMeta {
     pub root: PathBuf,
     pub owner_session: Option<String>,
     pub owner_actor: Option<String>,
+    /// Immutable actor bound to this View via `AnnotationTarget::View` (`"view_actor"`).
+    /// When `None`, falls back to `owner_actor`.
+    pub actor: Option<String>,
     pub owner_pid: Option<u32>,
     pub policy: ViewPolicy,
     pub purpose: Option<String>,
@@ -117,6 +155,11 @@ pub struct ViewMeta {
 }
 
 impl ViewMeta {
+    /// Returns the View's bound actor (explicit `actor`, else `owner_actor`).
+    pub fn effective_actor(&self) -> Option<&str> {
+        self.actor.as_deref().or(self.owner_actor.as_deref())
+    }
+
     pub fn to_record(&self) -> ViewMetaRecord {
         ViewMetaRecord {
             view: self.id,
@@ -179,6 +222,7 @@ impl ViewMeta {
             "root": self.root.display().to_string(),
             "owner_session": self.owner_session,
             "owner_actor": self.owner_actor,
+            "actor": self.effective_actor(),
             "owner_pid": self.owner_pid,
             "policy": self.policy.as_str(),
             "purpose": self.purpose,
@@ -238,6 +282,11 @@ pub struct SpawnViewOpts {
     pub purpose: Option<String>,
     pub owner_session: Option<String>,
     pub owner_actor: Option<String>,
+    /// Optional explicit immutable View actor (must satisfy hierarchy under `owner_actor` when policy-enforced).
+    pub actor: Option<String>,
+    /// Optional child label creating `<owner_actor>.<child>` immutable View actor.
+    pub child: Option<String>,
+    pub enforce_agent_policy: bool,
     pub owner_pid: Option<u32>,
     pub external_ref: Option<String>,
     pub lease_id: Option<String>,
@@ -408,6 +457,7 @@ pub fn all_views_history(records: &[WalRecord]) -> Vec<ViewHistoryEntry> {
                     root: root_path,
                     owner_session: None,
                     owner_actor: None,
+                    actor: None,
                     owner_pid: None,
                     policy: ViewPolicy::Persistent,
                     purpose: None,
@@ -491,6 +541,11 @@ pub fn all_views_history(records: &[WalRecord]) -> Vec<ViewHistoryEntry> {
                         }
                         if let Some(drv) = ann.metadata.get("overlay_driver") {
                             entries[idx].meta.overlay_driver = Some(drv.clone());
+                        }
+                        if let Some(vactor) = ann.metadata.get("view_actor") {
+                            if !vactor.trim().is_empty() {
+                                entries[idx].meta.actor = Some(vactor.clone());
+                            }
                         }
                     }
                 }
@@ -635,6 +690,7 @@ fn read_worktree_admin_dir(repo_root: &Path, view_root: &Path) -> Option<PathBuf
     }
 }
 
+#[derive(Clone, Debug)]
 struct SpawnSource {
     at_lsn: Lsn,
     masks: BTreeMap<FileId, Mask>,
@@ -763,24 +819,88 @@ fn resolve_spawn_source(store: &Store, from_val: &Value) -> Result<SpawnSource, 
     })
 }
 
-/// Spawns a new View from View 0 (or from an explicit Branch / historical ref
-/// when `opts.from` is set), writes the boundary `.git` file/worktree,
-/// publishes durable ownership/policy metadata, and materializes its
-/// projections into `view_root` (no hardlinks).
-pub fn spawn_view(
-    store: &mut Store,
+/// Resolved, validated, read-only preflight information for spawning a View.
+#[derive(Clone, Debug)]
+struct SpawnPreflight {
+    view_root: PathBuf,
+    views_cfg: sheaf_store::config::ViewsConfig,
+    spawn_source: Option<SpawnSource>,
+    at_lsn: Lsn,
+    file_count: usize,
+    git_worktree_requested: bool,
+    git_mode_preview: ViewGitMode,
+    git_fallback_reason_preview: Option<String>,
+    resolved_view_actor: Option<String>,
+}
+
+fn resolve_spawn_view_actor(opts: &SpawnViewOpts) -> Result<Option<String>, String> {
+    let owner = opts
+        .owner_actor
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let explicit = opts.actor.as_deref().map(str::trim);
+    let child = opts.child.as_deref().map(str::trim);
+    if explicit.is_some() && child.is_some() {
+        return Err("view spawn `actor` and `child` are mutually exclusive".to_owned());
+    }
+    if let Some(raw_actor) = explicit {
+        if raw_actor.is_empty() {
+            return Err("view spawn `actor` must not be empty".to_owned());
+        }
+        if raw_actor.chars().any(char::is_whitespace)
+            || raw_actor.starts_with('.')
+            || raw_actor.ends_with('.')
+            || raw_actor.contains("..")
+        {
+            return Err(format!("invalid view actor {raw_actor:?}"));
+        }
+        if opts.enforce_agent_policy {
+            if let Some(owner_name) = owner {
+                if !sheaf_core::chapter::actor_matches_hierarchy(owner_name, raw_actor) {
+                    return Err(format!(
+                        "forbidden: caller {owner_name:?} cannot bind view actor {raw_actor:?} outside its hierarchy"
+                    ));
+                }
+            }
+        }
+        return Ok(Some(raw_actor.to_owned()));
+    }
+    if let Some(raw_child) = child {
+        if raw_child.is_empty()
+            || raw_child.chars().any(char::is_whitespace)
+            || raw_child.starts_with('.')
+            || raw_child.ends_with('.')
+            || raw_child.contains("..")
+        {
+            return Err(format!("invalid view child label {raw_child:?}"));
+        }
+        return Ok(Some(match owner {
+            Some(owner_name) => format!("{owner_name}.{raw_child}"),
+            None => raw_child.to_owned(),
+        }));
+    }
+    Ok(owner.map(str::to_owned))
+}
+
+/// Validates and computes a read-only preflight plan for `view spawn` with zero
+/// disk or WAL mutations (shared by `preview_spawn_view` and `spawn_view`).
+fn prepare_spawn_preflight(
+    store: &Store,
     name: &str,
-    opts: SpawnViewOpts,
-) -> Result<ViewMeta, String> {
+    opts: &SpawnViewOpts,
+) -> Result<SpawnPreflight, String> {
     validate_view_name(name)?;
     let existing = active_views(store.records());
     if existing.contains_key(name) {
         return Err(format!("view {name:?} already exists"));
     }
+    let resolved_view_actor = resolve_spawn_view_actor(opts)?;
     let repo_root = store.root().to_path_buf();
     let views_cfg = store.config().views.clone();
     let template = views_cfg.root.clone();
-    let view_root = resolve_view_root_with_store(&repo_root, Some(store.store_id()), &template, name);
+    let view_root =
+        resolve_view_root_with_store(&repo_root, Some(store.store_id()), &template, name);
     if view_root.exists() || fs::symlink_metadata(&view_root).is_ok() {
         return Err(format!(
             "view directory {} already exists",
@@ -806,17 +926,126 @@ pub fn spawn_view(
         }
     }
 
-    // Resolve `--from` ref and verify target blobs/masks BEFORE creating
-    // `view_root` or publishing any WAL records.
     let spawn_source = match opts.from.as_ref() {
         Some(from_val) => Some(resolve_spawn_source(store, from_val)?),
         None => None,
     };
-
-    let view_id = next_view_id(store.records());
     let at_lsn = spawn_source
         .as_ref()
         .map_or_else(|| store.timeline().last_lsn(), |src| src.at_lsn);
+    let file_count = match spawn_source.as_ref() {
+        Some(src) => store
+            .timeline()
+            .dir_log()
+            .path_state(&src.dir)
+            .map(|ps| ps.iter().filter(|(_, e)| e.entry != EntryKind::Dir).count())
+            .unwrap_or(0),
+        None => store
+            .timeline()
+            .path_state(0)
+            .map(|ps| ps.iter().filter(|(_, e)| e.entry != EntryKind::Dir).count())
+            .unwrap_or(0),
+    };
+
+    let effective_no_git_worktree = if views_cfg.backing == "overlayfs" {
+        true
+    } else if let Some(explicit) = opts.no_git_worktree_explicit {
+        explicit
+    } else if opts.no_git_worktree {
+        true
+    } else if let Some(ref mode) = views_cfg.git_mode {
+        mode == "stub"
+    } else {
+        views_cfg.backing == "tmpfs"
+    };
+    let git_worktree_requested = !effective_no_git_worktree;
+    let mut git_mode_preview = ViewGitMode::StubBoundary;
+    let mut git_fallback_reason_preview =
+        if views_cfg.backing == "overlayfs" && opts.no_git_worktree_explicit == Some(false) {
+            Some("overlayfs views use stub .git boundary over shared immutable lower".to_owned())
+        } else {
+            None
+        };
+    if git_worktree_requested {
+        if !repo_root.join(".git").exists() {
+            git_fallback_reason_preview =
+                Some("parent repository has no .git directory".to_owned());
+        } else {
+            let has_head = Command::new("git")
+                .arg("-C")
+                .arg(&repo_root)
+                .args(["rev-parse", "--verify", "HEAD"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if has_head {
+                git_mode_preview = ViewGitMode::LinkedWorktree;
+            } else {
+                git_fallback_reason_preview =
+                    Some("parent repository has no commits (HEAD unborn)".to_owned());
+            }
+        }
+    }
+
+    Ok(SpawnPreflight {
+        view_root,
+        views_cfg,
+        spawn_source,
+        at_lsn,
+        file_count,
+        git_worktree_requested,
+        git_mode_preview,
+        git_fallback_reason_preview,
+        resolved_view_actor,
+    })
+}
+
+/// Returns a read-only dry-run preview JSON payload for `view spawn`.
+pub fn preview_spawn_view(
+    store: &Store,
+    name: &str,
+    opts: &SpawnViewOpts,
+) -> Result<Value, String> {
+    let pf = prepare_spawn_preflight(store, name, opts)?;
+    let policy = opts.policy.unwrap_or(ViewPolicy::Persistent);
+    Ok(json!({
+        "name": name,
+        "view_root": pf.view_root.display().to_string(),
+        "at_lsn": pf.at_lsn,
+        "from_ref": pf.spawn_source.as_ref().map(|s| s.from_ref_label.clone()),
+        "backing": pf.views_cfg.backing,
+        "capture_policy": pf.views_cfg.capture,
+        "git_mode": pf.git_mode_preview.as_str(),
+        "git_worktree_requested": pf.git_worktree_requested,
+        "git_fallback_reason": pf.git_fallback_reason_preview,
+        "policy": policy.as_str(),
+        "actor": pf.resolved_view_actor,
+        "owner_actor": opts.owner_actor.as_deref().filter(|s| !s.trim().is_empty()),
+        "owner_session": opts.owner_session.as_deref().filter(|s| !s.trim().is_empty()),
+        "file_count": pf.file_count,
+    }))
+}
+
+/// Spawns a new View from View 0 (or from an explicit Branch / historical ref
+/// when `opts.from` is set), writes the boundary `.git` dir/worktree,
+/// publishes durable ownership/policy metadata, and materializes its
+/// projections into `view_root` (no hardlinks).
+pub fn spawn_view(
+    store: &mut Store,
+    name: &str,
+    opts: SpawnViewOpts,
+) -> Result<ViewMeta, String> {
+    let pf = prepare_spawn_preflight(store, name, &opts)?;
+    let repo_root = store.root().to_path_buf();
+    let views_cfg = pf.views_cfg;
+    let view_root = pf.view_root;
+    let spawn_source = pf.spawn_source;
+    let at_lsn = pf.at_lsn;
+    let resolved_view_actor = pf.resolved_view_actor;
+
+    let view_id = next_view_id(store.records());
     let created_at_ns = now_ns();
     let uid_seed = format!(
         "{}:{}:{}:{}",
@@ -833,22 +1062,7 @@ pub fn spawn_view(
         fs::create_dir_all(parent)
             .map_err(|err| format!("failed to create views parent dir: {err}"))?;
     }
-    let effective_no_git_worktree = if views_cfg.backing == "overlayfs" {
-        // OverlayFS Views share an immutable read-only lower snapshot containing
-        // the stub `.git` boundary so Git never mutates `.git/worktrees` on flash.
-        true
-    } else if let Some(explicit) = opts.no_git_worktree_explicit {
-        explicit
-    } else if opts.no_git_worktree {
-        true
-    } else if let Some(ref mode) = views_cfg.git_mode {
-        mode == "stub"
-    } else {
-        // Default RAM-backed views to stub Git boundaries so Git avoids
-        // writing worktree metadata/reflogs onto flash unless requested.
-        views_cfg.backing == "tmpfs"
-    };
-    let git_worktree_requested = !effective_no_git_worktree;
+    let git_worktree_requested = pf.git_worktree_requested;
     let mut git_mode = ViewGitMode::StubBoundary;
     let mut git_fallback_reason: Option<String> = if views_cfg.backing == "overlayfs"
         && opts.no_git_worktree_explicit == Some(false)
@@ -962,13 +1176,13 @@ pub fn spawn_view(
         if git_mode == ViewGitMode::StubBoundary {
             fs::create_dir(&view_root)
                 .map_err(|err| format!("failed to create view dir: {err}"))?;
-            // Stub gitfile boundary so Git never climbs out into the parent repo (§5.2).
-            let stub = view_root.join(".git");
-            if let Err(err) = fs::write(&stub, STUB_GIT_FILE_CONTENT) {
+            // Isolated minimal `.git/` boundary so `git rev-parse --show-toplevel`
+            // returns `view_root` without touching the parent repository (§5.2).
+            if let Err(err) = write_stub_git_boundary(&view_root) {
                 let _ = fs::remove_dir_all(&view_root);
                 return Err(format!(
-                    "failed to write stub .git boundary {}: {err}",
-                    stub.display()
+                    "failed to write stub .git boundary in {}: {err}",
+                    view_root.display()
                 ));
             }
         }
@@ -1003,6 +1217,7 @@ pub fn spawn_view(
         root: view_root.clone(),
         owner_session: opts.owner_session.filter(|s| !s.trim().is_empty()),
         owner_actor: opts.owner_actor.filter(|s| !s.trim().is_empty()),
+        actor: resolved_view_actor.clone(),
         owner_pid: opts.owner_pid,
         policy: opts.policy.unwrap_or(ViewPolicy::Persistent),
         purpose: opts.purpose.filter(|s| !s.trim().is_empty()),
@@ -1042,6 +1257,9 @@ pub fn spawn_view(
     metadata.insert("backing".to_owned(), views_cfg.backing);
     metadata.insert("capture_policy".to_owned(), views_cfg.capture);
     metadata.insert("materialized_ready".to_owned(), "true".to_owned());
+    if let Some(ref vactor) = resolved_view_actor {
+        metadata.insert("view_actor".to_owned(), vactor.clone());
+    }
     if let Some(ref digest) = overlay_lower_digest {
         metadata.insert("overlay_lower_digest".to_owned(), digest.clone());
     }
@@ -1228,7 +1446,7 @@ fn ensure_immutable_lower_snapshot(
         let _ = crate::overlay::remove_readonly_tree(&tmp);
         return Err(err);
     }
-    if let Err(err) = fs::write(tmp.join(".git"), STUB_GIT_FILE_CONTENT) {
+    if let Err(err) = write_stub_git_boundary(&tmp) {
         let _ = crate::overlay::remove_readonly_tree(&tmp);
         return Err(format!("write lower stub .git: {err}"));
     }
@@ -1438,14 +1656,14 @@ pub fn restore_view_backing(store: &mut Store, name: &str) -> Result<(ViewMeta, 
                 meta.git_worktree_admin_dir = None;
                 fs::create_dir_all(&meta.root)
                     .map_err(|err| format!("failed to recreate view dir: {err}"))?;
-                fs::write(meta.root.join(".git"), STUB_GIT_FILE_CONTENT)
+                write_stub_git_boundary(&meta.root)
                     .map_err(|err| format!("failed to write stub .git boundary: {err}"))?;
             }
         }
     } else {
         fs::create_dir(&meta.root)
             .map_err(|err| format!("failed to recreate view dir: {err}"))?;
-        fs::write(meta.root.join(".git"), STUB_GIT_FILE_CONTENT)
+        write_stub_git_boundary(&meta.root)
             .map_err(|err| format!("failed to write stub .git boundary: {err}"))?;
     }
     if let Err(err) = materialize_view_tree(store, meta.id, &meta.root) {
@@ -1774,9 +1992,13 @@ pub fn sync_view_filtered(
             Some(filters) => filters.iter().any(|f| rel.starts_with(f)),
         }
     };
+    // Always bind synced edits/moves/unlinks to the View's immutable actor when
+    // set, falling back to `actor_name` only for unowned legacy Views.
+    let effective_actor_name = meta.effective_actor().unwrap_or(actor_name).to_owned();
     let actor = store
-        .intern_actor(actor_name)
+        .intern_actor(&effective_actor_name)
         .map_err(|err| format!("failed to intern view actor: {err}"))?;
+    let mut pure_dirop_ids = Mask::new();
 
     // Streaming classified walk: only newly created or modified files load
     // bytes into RAM; unchanged files are verified via streaming BLAKE3 hash
@@ -1889,12 +2111,17 @@ pub fn sync_view_filtered(
         }
 
         for (from, to) in rename_pairs {
-            let ctx = store.plan_ctx().with_timestamp(now_ns());
+            let ctx = store.plan_ctx().with_timestamp(now_ns()).with_actor(actor);
             let planned = store
                 .timeline()
                 .plan_move(meta.id, &from, &to, &ctx)
                 .map_err(|err| format!("plan view move {} -> {}: {err}", from.as_str(), to.as_str()))?;
             if !planned.is_empty() {
+                if planned.sheets.is_empty() {
+                    for op in &planned.dirops {
+                        pure_dirop_ids.insert(op.id);
+                    }
+                }
                 store
                     .commit_deferred_capture(planned)
                     .map_err(|err| format!("commit view move {} -> {}: {err}", from.as_str(), to.as_str()))?;
@@ -1989,12 +2216,17 @@ pub fn sync_view_filtered(
             continue;
         }
         if !present_paths.contains(&rel) {
-            let ctx = store.plan_ctx().with_timestamp(now_ns());
+            let ctx = store.plan_ctx().with_timestamp(now_ns()).with_actor(actor);
             let planned = store
                 .timeline()
                 .plan_unlink(meta.id, &rel, &ctx)
                 .map_err(|err| format!("plan view unlink {}: {err}", rel.as_str()))?;
             if !planned.is_empty() {
+                if planned.sheets.is_empty() {
+                    for op in &planned.dirops {
+                        pure_dirop_ids.insert(op.id);
+                    }
+                }
                 store
                     .commit_deferred_capture(planned)
                     .map_err(|err| format!("commit view unlink {}: {err}", rel.as_str()))?;
@@ -2014,10 +2246,25 @@ pub fn sync_view_filtered(
         let _ = store.confirm_op_group(batch_sheets);
     }
 
+    // Batch pure-DirOp actor annotation with ViewMeta activity update so we
+    // never add per-file durability barriers during group commit.
+    let mut meta_batch = Vec::new();
+    if !pure_dirop_ids.is_empty() {
+        let mut md = BTreeMap::new();
+        md.insert("actor".to_owned(), effective_actor_name);
+        meta_batch.push(Record::Annotation(AnnotationRecord {
+            target: AnnotationTarget::DirOps(pure_dirop_ids),
+            external_ref: None,
+            metadata: md,
+        }));
+    }
     if commits > 0 && !meta.is_legacy_unowned {
         let mut updated = meta.clone();
         updated.last_activity_ns = now_ns();
-        let _ = store.publish_metadata(Record::ViewMeta(updated.to_record()));
+        meta_batch.push(Record::ViewMeta(updated.to_record()));
+    }
+    if !meta_batch.is_empty() {
+        let _ = store.publish_metadata_batch(&meta_batch);
     }
 
     Ok(commits)
@@ -5273,7 +5520,12 @@ pub fn prepare_view_apply(
         .plan_ctx()
         .with_timestamp(now_ns())
         .with_force(force);
-    let actor_id = tl.actors().id(caller_actor_name).unwrap_or(1);
+    let eff_actor = meta.effective_actor().unwrap_or(caller_actor_name);
+    let actor_id = tl
+        .actors()
+        .id(eff_actor)
+        .or_else(|| tl.actors().id(caller_actor_name))
+        .unwrap_or(1);
 
     let (
         planned,
@@ -5879,7 +6131,7 @@ pub fn materialize_integrated_scratch(
     // Ensure Git boundary in scratch never climbs out to the real repo.
     let stub = guard.path.join(".git");
     if !stub.exists() {
-        let _ = fs::write(&stub, STUB_GIT_FILE_CONTENT);
+        let _ = write_stub_git_boundary(&guard.path);
     }
 
     let planned_blobs: BTreeMap<[u8; 32], &[u8]> = planned
@@ -7077,7 +7329,7 @@ mod tests {
             use std::os::unix::fs::MetadataExt;
             (
                 fs::metadata(&meta.root).unwrap().ino(),
-                fs::metadata(meta.root.join(".git")).unwrap().ino(),
+                fs::metadata(meta.root.join(".git").join("HEAD")).unwrap().ino(),
                 fs::metadata(meta.root.join("view_only_mod.txt")).unwrap().ino(),
             )
         };
@@ -7145,9 +7397,19 @@ mod tests {
         assert!(!meta.root.join("empty_old").exists());
         assert_eq!(fs::read(meta.root.join("view_only_mod.txt")).unwrap(), b"vo-local\n");
         assert_eq!(fs::read(meta.root.join("local_only.txt")).unwrap(), b"local\n");
+        assert!(meta.root.join(".git").join(STUB_GIT_BOUNDARY_MARKER).is_file());
+        let toplevel = Command::new("git")
+            .arg("-C")
+            .arg(&meta.root)
+            .args(["rev-parse", "--show-toplevel"])
+            .output()
+            .expect("git rev-parse");
+        assert!(toplevel.status.success());
         assert_eq!(
-            fs::read_to_string(meta.root.join(".git")).unwrap(),
-            STUB_GIT_FILE_CONTENT
+            Path::new(String::from_utf8_lossy(&toplevel.stdout).trim())
+                .canonicalize()
+                .unwrap(),
+            meta.root.canonicalize().unwrap()
         );
 
         #[cfg(unix)]
@@ -7155,9 +7417,9 @@ mod tests {
             use std::os::unix::fs::MetadataExt;
             let script_mode = fs::metadata(meta.root.join("script.sh")).unwrap().permissions().mode() & 0o777;
             assert_eq!(script_mode, 0o755);
-            // View root inode, .git boundary inode, and untouched local file inode are preserved in-place.
+            // View root inode, .git/HEAD boundary inode, and untouched local file inode are preserved in-place.
             assert_eq!(fs::metadata(&meta.root).unwrap().ino(), root_ino_before);
-            assert_eq!(fs::metadata(meta.root.join(".git")).unwrap().ino(), git_ino_before);
+            assert_eq!(fs::metadata(meta.root.join(".git").join("HEAD")).unwrap().ino(), git_ino_before);
             assert_eq!(
                 fs::metadata(meta.root.join("view_only_mod.txt")).unwrap().ino(),
                 view_mod_ino_before
