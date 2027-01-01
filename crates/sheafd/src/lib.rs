@@ -27,6 +27,7 @@ pub mod editor;
 pub mod error;
 pub mod git_interop;
 pub mod grep;
+pub mod hub;
 pub mod lock;
 pub mod methods;
 #[cfg(windows)]
@@ -43,6 +44,7 @@ pub mod view_mgr;
 pub mod watchdog;
 pub mod views;
 
+pub use hub::{HubConfig, HubRuntime, run_hub};
 pub use runtime::{BackendChoice, Runtime, run};
 #[cfg(target_os = "linux")]
 pub use watchdog::watchdog;

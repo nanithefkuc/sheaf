@@ -942,3 +942,174 @@ fn nested_gitignore_reload_is_live() {
         ),
     }
 }
+
+#[test]
+fn fast_queue_barrier_emits_initial_import_and_flushes_without_settle_or_walk() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    write(&dir.path().join("init.md"), b"INIT");
+    write(&dir.path().join(".gitignore"), b"untouched.log\n");
+    write(&dir.path().join("untouched.log"), b"LOG");
+    write(&dir.path().join("locked/inner.md"), b"LOCKED");
+
+    // 60s settle window: fast_queue_barrier must flush immediately without waiting.
+    let mut w = backend(dir.path(), opts(60_000, 60_000));
+
+    // Sink failure during initial import via fast_queue_barrier leaves imported == false.
+    let mut bad = RecordingSink::failing(1);
+    assert!(w.fast_queue_barrier(&mut bad).is_err());
+    assert!(!w.is_imported());
+
+    // First healthy fast_queue_barrier emits initial import.
+    let mut sink = RecordingSink::default();
+    w.fast_queue_barrier(&mut sink).unwrap();
+    assert!(w.is_imported());
+    assert!(upsert_of(&sink.events, "init.md").is_some());
+
+    // Run one initial reconcile so periodic walk baseline is established.
+    w.reconcile(&mut sink).unwrap();
+    sink.events.clear();
+
+    // Make locked/ unreadable so a full reconcile_walk would fail, and clear
+    // .gitignore (scheduling a full walk for later) while writing new files.
+    fs::set_permissions(dir.path().join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+    write(&dir.path().join(".gitignore"), b"");
+    write(&dir.path().join("fresh.md"), b"FRESH");
+    write(&dir.path().join("src.md"), b"SRC");
+    fs::rename(dir.path().join("src.md"), dir.path().join("dst.md")).unwrap();
+
+    let started = Instant::now();
+    let res = w.fast_queue_barrier(&mut sink);
+    fs::set_permissions(dir.path().join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+    res.unwrap();
+
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "fast_queue_barrier must not wait for 60s settle_ms"
+    );
+    match upsert_of(&sink.events, "fresh.md") {
+        Some(CaptureEvent::Upsert { bytes, .. }) => assert_eq!(bytes, b"FRESH"),
+        _ => panic!("fresh.md must flush immediately: {:?}", sink.events),
+    }
+    assert_eq!(count_events(&sink.events, is_rename("src.md", "dst.md")), 1);
+    match upsert_of(&sink.events, "dst.md") {
+        Some(CaptureEvent::Upsert { bytes, .. }) => assert_eq!(bytes, b"SRC"),
+        _ => panic!("dst.md must flush immediately: {:?}", sink.events),
+    }
+    assert!(
+        !sink.events.iter().any(is_upsert_path("untouched.log")),
+        "fast_queue_barrier must not scan untouched files via reconcile_walk"
+    );
+
+    // Subsequent mutation_barrier completes the deferred walk and captures untouched.log.
+    sink.events.clear();
+    w.mutation_barrier(&mut sink).unwrap();
+    match upsert_of(&sink.events, "untouched.log") {
+        Some(CaptureEvent::Upsert { bytes, .. }) => assert_eq!(bytes, b"LOG"),
+        _ => panic!("mutation_barrier should catch deferred rule reclassification"),
+    }
+}
+
+#[test]
+fn sync_observed_path_prevents_duplicates_across_barriers_and_reconcile() {
+    let dir = tempfile::TempDir::new().unwrap();
+    write(&dir.path().join("existing.md"), b"v0");
+    write(&dir.path().join("for_unlink.md"), b"u0");
+    write(&dir.path().join("for_swap.md"), b"s0");
+    write(&dir.path().join("rename_both_a.md"), b"rb");
+    write(&dir.path().join("rename_dst_only_a.md"), b"rd");
+
+    let mut w = backend(dir.path(), opts(60_000, 80));
+    let mut sink = RecordingSink::default();
+    w.reconcile(&mut sink).unwrap();
+    sink.events.clear();
+
+    // 1. Create, modify, delete synced path -> 0 events on barriers and reconcile.
+    write(&dir.path().join("synced.md"), b"v1");
+    w.sync_observed_path(Path::new("synced.md")).unwrap();
+    write(&dir.path().join("synced.md"), b"v2");
+    w.sync_observed_path(Path::new("./synced.md")).unwrap();
+    w.fast_queue_barrier(&mut sink).unwrap();
+    w.reconcile(&mut sink).unwrap();
+    w.mutation_barrier(&mut sink).unwrap();
+    assert!(
+        sink.events.is_empty(),
+        "create/modify sync must produce 0 events: {:?}",
+        sink.events
+    );
+
+    fs::remove_file(dir.path().join("synced.md")).unwrap();
+    w.sync_observed_path(Path::new("synced.md")).unwrap();
+    w.fast_queue_barrier(&mut sink).unwrap();
+    w.reconcile(&mut sink).unwrap();
+    w.mutation_barrier(&mut sink).unwrap();
+    assert!(
+        sink.events.is_empty(),
+        "delete sync must produce 0 events: {:?}",
+        sink.events
+    );
+
+    // 2. Unlink + recreate synced path -> 0 events (no stale Remove, no duplicate Upsert).
+    fs::remove_file(dir.path().join("for_unlink.md")).unwrap();
+    write(&dir.path().join("for_unlink.md"), b"u1");
+    w.sync_observed_path(Path::new("for_unlink.md")).unwrap();
+
+    // 3. Atomic temp+rename onto tracked target -> 0 events when target is synced.
+    write(&dir.path().join(".for_swap.md.tmp"), b"s1");
+    fs::rename(dir.path().join(".for_swap.md.tmp"), dir.path().join("for_swap.md")).unwrap();
+    w.sync_observed_path(Path::new("for_swap.md")).unwrap();
+
+    // 4. Tracked rename with both endpoints synced -> 0 events.
+    fs::rename(
+        dir.path().join("rename_both_a.md"),
+        dir.path().join("rename_both_b.md"),
+    )
+    .unwrap();
+    w.sync_observed_path(Path::new("rename_both_a.md")).unwrap();
+    w.sync_observed_path(Path::new("rename_both_b.md")).unwrap();
+
+    // 5. Symlink created & synced -> 0 events.
+    std::os::unix::fs::symlink("existing.md", dir.path().join("sym.md")).unwrap();
+    w.sync_observed_path(Path::new("sym.md")).unwrap();
+
+    // 6. Directory created & synced, plus child created & synced -> 0 events.
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    w.sync_observed_path(Path::new("sub")).unwrap();
+    write(&dir.path().join("sub/in.md"), b"IN");
+    w.sync_observed_path(Path::new("sub/in.md")).unwrap();
+
+    w.fast_queue_barrier(&mut sink).unwrap();
+    w.reconcile(&mut sink).unwrap();
+    w.mutation_barrier(&mut sink).unwrap();
+    assert!(
+        sink.events.is_empty(),
+        "synced paths must produce 0 duplicate capture events: {:?}",
+        sink.events
+    );
+
+    // 7. Tracked rename with only destination synced -> source Remove emits, 0 events for dst.
+    fs::rename(
+        dir.path().join("rename_dst_only_a.md"),
+        dir.path().join("rename_dst_only_b.md"),
+    )
+    .unwrap();
+    w.sync_observed_path(Path::new("rename_dst_only_b.md")).unwrap();
+    w.fast_queue_barrier(&mut sink).unwrap();
+    assert_eq!(count_events(&sink.events, is_remove("rename_dst_only_a.md")), 1);
+    assert!(!sink.events.iter().any(is_upsert_path("rename_dst_only_b.md")));
+    assert!(!sink
+        .events
+        .iter()
+        .any(is_rename("rename_dst_only_a.md", "rename_dst_only_b.md")));
+
+    // 8. Unsynced file in a synced dir is still watched and captured normally.
+    sink.events.clear();
+    write(&dir.path().join("sub/unsynced.md"), b"UNSYNCED");
+    w.fast_queue_barrier(&mut sink).unwrap();
+    match upsert_of(&sink.events, "sub/unsynced.md") {
+        Some(CaptureEvent::Upsert { bytes, .. }) => assert_eq!(bytes, b"UNSYNCED"),
+        _ => panic!("unsynced file in synced dir must still capture: {:?}", sink.events),
+    }
+}

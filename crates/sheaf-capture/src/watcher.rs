@@ -54,7 +54,7 @@ use std::{
     os::fd::{AsRawFd, RawFd},
     os::linux::fs::MetadataExt,
     os::unix::ffi::OsStrExt,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -326,18 +326,115 @@ impl WatcherBackend {
     /// mutation. Call it before every store mutation, serialized with the
     /// store.
     pub fn mutation_barrier(&mut self, sink: &mut dyn CaptureSink) -> io::Result<()> {
-        self.classifier.refresh_root_rules();
-        self.drain_events()?;
-        self.note_rule_changes();
+        self.fast_queue_barrier(sink)?;
+        self.classifier.refresh_dir_rules();
+        self.reconcile_walk(sink)?;
+        self.full_reconcile = false;
+        self.last_reconcile = Some(Instant::now());
+        Ok(())
+    }
+
+    /// Fast queue barrier (Phase B): drain queued OS watcher events, refresh
+    /// root rules / note rule changes, emit initial import if not yet
+    /// imported, and force-flush pending settles and rename pairings
+    /// immediately — **without** running a full `reconcile_walk`.
+    ///
+    /// How this differs from [`Self::mutation_barrier`]:
+    /// * `mutation_barrier` also calls `refresh_dir_rules` and runs a full
+    ///   `reconcile_walk` over the entire tree, catching silent writers (such
+    ///   as `mmap`) and clearing `full_reconcile` / advancing `last_reconcile`.
+    /// * `fast_queue_barrier` skips `reconcile_walk` and preserves
+    ///   `full_reconcile` and `last_reconcile`, so any owed tree walk (e.g.
+    ///   from `IN_Q_OVERFLOW` or rule changes) stays scheduled for the next
+    ///   `reconcile`, `poll`, or `mutation_barrier`.
+    ///
+    /// Preserves the exact error-retention guarantees: if the sink fails,
+    /// `imported` is not marked true and uncommitted observations remain
+    /// retained in pending/move/litter state for verbatim retry.
+    pub fn fast_queue_barrier(&mut self, sink: &mut dyn CaptureSink) -> io::Result<()> {
+        self.drain_and_refresh_root_rules()?;
         if !self.imported {
             self.emit_import(sink)?;
             self.imported = true;
         }
         self.process_deadlines(sink, true)?;
-        self.classifier.refresh_dir_rules();
-        self.reconcile_walk(sink)?;
-        self.full_reconcile = false;
-        self.last_reconcile = Some(Instant::now());
+        Ok(())
+    }
+
+    /// Synchronize observed watcher state for a single repo-relative path
+    /// after the caller has handled and attributed that path synchronously
+    /// (Phase B).
+    ///
+    /// Drains already-queued OS watcher events, cancels any pending items,
+    /// litter grace timers, and move endpoints referencing `rel`, then probes
+    /// live filesystem metadata (`symlink_metadata`) and updates `files` /
+    /// `dirs` (plus the directory's inotify watch) so a subsequent
+    /// `fast_queue_barrier`, `mutation_barrier`, or `reconcile` emits zero
+    /// duplicate capture events for this path.
+    ///
+    /// Empty/root paths and hard-ignored paths (`.git/`, `.sheaf/`, etc.) are
+    /// safely ignored (`Ok(())`); paths outside or escaping the watch root
+    /// return `InvalidInput`.
+    pub fn sync_observed_path(&mut self, rel: &Path) -> io::Result<()> {
+        let Some(rel) = normalize_rel_path(&self.root, rel)? else {
+            return Ok(());
+        };
+        if classifier::hard_ignored_rel(&rel) {
+            return Ok(());
+        }
+
+        self.drain_and_refresh_root_rules()?;
+
+        let abs = self.root.join(&rel);
+        if rel.file_name().is_some_and(|n| n == ".gitignore") {
+            self.classifier.rule_file_touched(&abs);
+            self.note_rule_changes();
+        }
+
+        match fs::symlink_metadata(&abs) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.drop_tracked_subtree(&rel);
+                Ok(())
+            }
+            Err(e) => Err(e),
+            Ok(meta) => {
+                let is_dir = meta.is_dir();
+                match self.classifier.classify(&abs, is_dir) {
+                    PathClass::Tracked => {
+                        if is_dir {
+                            self.ensure_fresh_watch(&rel)?;
+                            self.cancel_path_pending(&rel);
+                            self.files.remove(&rel);
+                            self.dirs.insert(rel, meta.st_mode());
+                            Ok(())
+                        } else {
+                            match self.read_image(&rel) {
+                                Ok((state, _bytes)) => {
+                                    self.drop_tracked_subtree(&rel);
+                                    self.files.insert(rel, state);
+                                    Ok(())
+                                }
+                                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                                    self.drop_tracked_subtree(&rel);
+                                    Ok(())
+                                }
+                                Err(e) => Err(e),
+                            }
+                        }
+                    }
+                    PathClass::Volatile | PathClass::Litter | PathClass::HardIgnored => {
+                        self.drop_tracked_subtree(&rel);
+                        Ok(())
+                    }
+                }
+            }
+        }
+    }
+
+    fn drain_and_refresh_root_rules(&mut self) -> io::Result<()> {
+        self.classifier.refresh_root_rules();
+        self.drain_events()?;
+        self.note_rule_changes();
         Ok(())
     }
 
@@ -444,6 +541,25 @@ impl WatcherBackend {
         let id = wd.get_watch_descriptor_id();
         self.watches.insert(rel.to_path_buf(), wd);
         self.wd_dirs.insert(id, rel.to_path_buf());
+        self.classifier.note_dir(&abs);
+        Ok(())
+    }
+
+    /// Ensure `rel` holds a watch on the directory currently at `&abs`,
+    /// replacing a stale descriptor if the directory inode changed.
+    fn ensure_fresh_watch(&mut self, rel: &Path) -> io::Result<()> {
+        let abs = self.root.join(rel);
+        let wd = self.inotify.watches().add(&abs, watch_mask())?;
+        let new_id = wd.get_watch_descriptor_id();
+        if let Some(old_wd) = self.watches.insert(rel.to_path_buf(), wd) {
+            let old_id = old_wd.get_watch_descriptor_id();
+            if old_id != new_id
+                && self.wd_dirs.get(&old_id).map(PathBuf::as_path) == Some(rel)
+            {
+                self.wd_dirs.remove(&old_id);
+            }
+        }
+        self.wd_dirs.insert(new_id, rel.to_path_buf());
         self.classifier.note_dir(&abs);
         Ok(())
     }
@@ -881,6 +997,94 @@ impl WatcherBackend {
             .values()
             .any(|m| m.from.as_deref() == Some(rel) || m.to.as_deref() == Some(rel))
     }
+
+    /// Cancel all pending work, litter timers, and move endpoints for `rel`
+    /// itself (leaving descendant paths untouched).
+    fn cancel_path_pending(&mut self, rel: &Path) {
+        self.pending.remove(rel);
+        self.litter.remove(rel);
+        self.clear_move_endpoints(|p| p == rel);
+    }
+
+    /// Drop `rel` and any descendant paths under `rel` from all tracked,
+    /// pending, litter, scan-queue, move, and watch state.
+    fn drop_tracked_subtree(&mut self, rel: &Path) {
+        let under = |p: &Path| p == rel || p.starts_with(rel);
+        self.files.retain(|k, _| !under(k));
+        self.dirs.retain(|k, _| !under(k));
+        self.pending.retain(|k, _| !under(k));
+        self.litter.retain(|k, _| !under(k));
+        self.scan_queue.retain(|k| !under(k));
+        self.clear_move_endpoints(under);
+        self.unwatch_subtree(rel);
+    }
+
+    fn clear_move_endpoints(&mut self, pred: impl Fn(&Path) -> bool) {
+        self.pending_moves.retain(|_, mv| {
+            if mv.from.as_deref().is_some_and(&pred) {
+                mv.from = None;
+            }
+            if mv.to.as_deref().is_some_and(&pred) {
+                mv.to = None;
+            }
+            mv.from.is_some() || mv.to.is_some()
+        });
+    }
+}
+
+/// Normalize a caller-supplied path into a canonical repo-relative `PathBuf`
+/// matching `WatcherBackend` map keys. Returns `Ok(None)` for the root itself,
+/// or `Err(InvalidInput)` if the path is outside or escapes the watch root.
+fn normalize_rel_path(root: &Path, rel: &Path) -> io::Result<Option<PathBuf>> {
+    let candidate = if rel.is_absolute() {
+        rel.strip_prefix(root).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "path {} is outside watch root {}",
+                    rel.display(),
+                    root.display()
+                ),
+            )
+        })?
+    } else {
+        rel
+    };
+
+    let mut parts = Vec::new();
+    for comp in candidate.components() {
+        match comp {
+            Component::Normal(seg) => parts.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if parts.pop().is_none() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("path {} escapes watch root", rel.display()),
+                    ));
+                }
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "path {} is outside watch root {}",
+                        rel.display(),
+                        root.display()
+                    ),
+                ));
+            }
+        }
+    }
+
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    let mut norm = PathBuf::new();
+    for seg in parts {
+        norm.push(seg);
+    }
+    Ok(Some(norm))
 }
 
 /// Ring location under the store skeleton (§6.3).
@@ -967,12 +1171,16 @@ impl WatcherBackend {
             // Content observations emit before rename resolution: an observed
             // image for a path that is about to move or vanish must reach the
             // sink first, with the lifecycle event following in order.
-            for (rel, mut p) in due {
+            let mut due_iter = due.into_iter();
+            while let Some((rel, mut p)) = due_iter.next() {
                 if let Err(e) = self.process_pending(sink, &rel, &mut p) {
-                    // Restore with original deadline and sequence (and the exact
-                    // observed image once prepared): verbatim retry, ahead of
-                    // newer work.
+                    // Restore failed item (with observed image once prepared)
+                    // plus any remaining due items: verbatim retry without
+                    // dropping queued work.
                     self.pending.entry(rel).or_default().push(p);
+                    for (rem_rel, rem_p) in due_iter {
+                        self.pending.entry(rem_rel).or_default().push(rem_p);
+                    }
                     return Err(e);
                 }
             }
@@ -1543,9 +1751,7 @@ impl WatcherBackend {
 
 impl CaptureBackend for WatcherBackend {
     fn reconcile(&mut self, sink: &mut dyn CaptureSink) -> io::Result<()> {
-        self.classifier.refresh_root_rules();
-        self.drain_events()?;
-        self.note_rule_changes();
+        self.drain_and_refresh_root_rules()?;
         if !self.imported {
             self.emit_import(sink)?;
             self.imported = true;
@@ -1567,9 +1773,7 @@ impl CaptureBackend for WatcherBackend {
     ) -> io::Result<()> {
         let start = Instant::now();
         loop {
-            self.classifier.refresh_root_rules();
-            self.drain_events()?;
-            self.note_rule_changes();
+            self.drain_and_refresh_root_rules()?;
             if !self.imported {
                 self.emit_import(sink)?;
                 self.imported = true;
@@ -1590,5 +1794,234 @@ impl CaptureBackend for WatcherBackend {
                 std::thread::sleep(sleep);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[derive(Default)]
+    struct TestSink {
+        events: Vec<CaptureEvent>,
+        fail_first: usize,
+        failed: usize,
+    }
+
+    impl CaptureSink for TestSink {
+        fn capture(&mut self, event: CaptureEvent) -> io::Result<()> {
+            if self.failed < self.fail_first {
+                self.failed += 1;
+                return Err(io::Error::other("injected sink error"));
+            }
+            self.events.push(event);
+            Ok(())
+        }
+    }
+
+    fn test_backend(dir: &Path, settle_ms: u64) -> WatcherBackend {
+        let root = dir.canonicalize().unwrap();
+        let options = CaptureOptions {
+            settle_ms,
+            litter_grace_ms: 500,
+            reconcile_interval_s: 3600,
+            ..Default::default()
+        };
+        let classifier = Classifier::without_global(&root, &options);
+        WatcherBackend::new_with_classifier(root, options, classifier).unwrap()
+    }
+
+    #[test]
+    fn fast_queue_barrier_flushes_without_settle_or_walk_and_preserves_full_reconcile() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join(".gitignore"), b"untouched.log\n").unwrap();
+        fs::write(dir.path().join("untouched.log"), b"LOG").unwrap();
+        fs::create_dir_all(dir.path().join("locked")).unwrap();
+        fs::write(dir.path().join("locked/inner.md"), b"LOCKED").unwrap();
+
+        let mut w = test_backend(dir.path(), 60_000);
+        let mut sink = TestSink::default();
+        w.reconcile(&mut sink).unwrap();
+        sink.events.clear();
+        assert!(!w.full_reconcile);
+
+        // Make locked/ unreadable so any reconcile_walk would fail with PermissionDenied,
+        // and clear .gitignore so full_reconcile is marked true.
+        fs::set_permissions(dir.path().join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+        fs::write(dir.path().join(".gitignore"), b"").unwrap();
+        fs::write(dir.path().join("quick.md"), b"QUICK").unwrap();
+        fs::write(dir.path().join("r1.md"), b"R").unwrap();
+        fs::rename(dir.path().join("r1.md"), dir.path().join("r2.md")).unwrap();
+
+        let started = Instant::now();
+        let res = w.fast_queue_barrier(&mut sink);
+        fs::set_permissions(dir.path().join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+        res.unwrap();
+
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "fast_queue_barrier must not wait for 60s settle_ms"
+        );
+        assert!(
+            sink.events
+                .iter()
+                .any(|e| matches!(e, CaptureEvent::Upsert { path, bytes, .. } if path == Path::new("quick.md") && bytes == b"QUICK")),
+            "quick.md must flush immediately: {:?}",
+            sink.events
+        );
+        assert!(
+            sink.events
+                .iter()
+                .any(|e| matches!(e, CaptureEvent::Rename { from, to, .. } if from == Path::new("r1.md") && to == Path::new("r2.md"))),
+            "paired rename must flush immediately: {:?}",
+            sink.events
+        );
+        assert!(
+            !sink
+                .events
+                .iter()
+                .any(|e| matches!(e, CaptureEvent::Upsert { path, .. } if path == Path::new("untouched.log"))),
+            "fast_queue_barrier must not run reconcile_walk"
+        );
+        assert!(
+            w.full_reconcile,
+            "rule-change full_reconcile flag must remain set until a full walk runs"
+        );
+
+        sink.events.clear();
+        w.mutation_barrier(&mut sink).unwrap();
+        assert!(!w.full_reconcile);
+        assert!(
+            sink.events
+                .iter()
+                .any(|e| matches!(e, CaptureEvent::Upsert { path, bytes, .. } if path == Path::new("untouched.log") && bytes == b"LOG")),
+            "subsequent mutation_barrier runs full walk and catches untouched.log"
+        );
+    }
+
+    #[test]
+    fn fast_queue_barrier_retains_all_observations_on_sink_failure() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut w = test_backend(dir.path(), 60_000);
+        let mut sink = TestSink::default();
+        w.reconcile(&mut sink).unwrap();
+
+        fs::write(dir.path().join("a.md"), b"A").unwrap();
+        fs::write(dir.path().join("b.md"), b"B").unwrap();
+
+        let mut bad = TestSink {
+            fail_first: 1,
+            ..Default::default()
+        };
+        assert!(w.fast_queue_barrier(&mut bad).is_err());
+        assert!(bad.events.is_empty());
+        assert!(w.pending.contains_key(Path::new("a.md")));
+        assert!(w.pending.contains_key(Path::new("b.md")));
+
+        let mut good = TestSink::default();
+        w.fast_queue_barrier(&mut good).unwrap();
+        assert!(
+            good.events
+                .iter()
+                .any(|e| matches!(e, CaptureEvent::Upsert { path, bytes, .. } if path == Path::new("a.md") && bytes == b"A"))
+        );
+        assert!(
+            good.events
+                .iter()
+                .any(|e| matches!(e, CaptureEvent::Upsert { path, bytes, .. } if path == Path::new("b.md") && bytes == b"B"))
+        );
+        assert_eq!(w.pending_count(), 0);
+    }
+
+    #[test]
+    fn sync_observed_path_updates_internal_state_and_cancels_pending() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join(".gitignore"), b"*.log\n").unwrap();
+        fs::write(dir.path().join("keep.txt"), b"v0").unwrap();
+        let mut w = test_backend(dir.path(), 60_000);
+        let mut sink = TestSink::default();
+        w.reconcile(&mut sink).unwrap();
+        sink.events.clear();
+
+        // Create and sync file.
+        fs::write(dir.path().join("new.txt"), b"v1").unwrap();
+        w.sync_observed_path(Path::new("new.txt")).unwrap();
+        assert_eq!(
+            w.files.get(Path::new("new.txt")).unwrap().hash,
+            sheaf_core::blob::hash_bytes(b"v1")
+        );
+        assert!(!w.pending.contains_key(Path::new("new.txt")));
+
+        // Modify with `./` prefix and sync.
+        fs::write(dir.path().join("new.txt"), b"v2").unwrap();
+        w.sync_observed_path(Path::new("./new.txt")).unwrap();
+        assert_eq!(
+            w.files.get(Path::new("new.txt")).unwrap().hash,
+            sheaf_core::blob::hash_bytes(b"v2")
+        );
+
+        // Litter file sync leaves no pending/litter/files state.
+        fs::write(dir.path().join("scratch~"), b"L").unwrap();
+        w.sync_observed_path(Path::new("scratch~")).unwrap();
+        assert!(!w.files.contains_key(Path::new("scratch~")));
+        assert!(!w.litter.contains_key(Path::new("scratch~")));
+
+        // Volatile file sync removes from files if previously tracked.
+        fs::write(dir.path().join("app.log"), b"LOG").unwrap();
+        w.sync_observed_path(Path::new("app.log")).unwrap();
+        assert!(!w.files.contains_key(Path::new("app.log")));
+
+        // Directory sync installs watch and records mode in dirs.
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        w.sync_observed_path(Path::new("sub")).unwrap();
+        assert!(w.dirs.contains_key(Path::new("sub")));
+        assert!(w.watches.contains_key(Path::new("sub")));
+        assert!(!w.pending.contains_key(Path::new("sub")));
+
+        // Kind flip dir -> file cleans up dir/watch state and child entries.
+        fs::write(dir.path().join("sub/child.txt"), b"C").unwrap();
+        w.sync_observed_path(Path::new("sub/child.txt")).unwrap();
+        assert!(w.files.contains_key(Path::new("sub/child.txt")));
+        fs::remove_dir_all(dir.path().join("sub")).unwrap();
+        fs::write(dir.path().join("sub"), b"now-a-file").unwrap();
+        w.sync_observed_path(Path::new("sub")).unwrap();
+        assert!(!w.dirs.contains_key(Path::new("sub")));
+        assert!(!w.watches.contains_key(Path::new("sub")));
+        assert!(!w.files.contains_key(Path::new("sub/child.txt")));
+        assert_eq!(
+            w.files.get(Path::new("sub")).unwrap().hash,
+            sheaf_core::blob::hash_bytes(b"now-a-file")
+        );
+
+        // Delete synced path removes from files and cancels pending Remove.
+        fs::remove_file(dir.path().join("new.txt")).unwrap();
+        w.sync_observed_path(Path::new("new.txt")).unwrap();
+        assert!(!w.files.contains_key(Path::new("new.txt")));
+        assert!(!w.pending.contains_key(Path::new("new.txt")));
+
+        // Hard-ignored and root paths are safely ignored; escapes return InvalidInput.
+        w.sync_observed_path(Path::new("")).unwrap();
+        w.sync_observed_path(Path::new(".")).unwrap();
+        w.sync_observed_path(Path::new(".git/HEAD")).unwrap();
+        w.sync_observed_path(Path::new(".sheaf/FORMAT")).unwrap();
+        assert_eq!(
+            w.sync_observed_path(Path::new("../outside")).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            w.sync_observed_path(Path::new("/outside/nope")).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        // Subsequent fast_queue_barrier & mutation_barrier emit 0 duplicates for synced paths.
+        fs::remove_file(dir.path().join("scratch~")).unwrap();
+        w.fast_queue_barrier(&mut sink).unwrap();
+        w.mutation_barrier(&mut sink).unwrap();
+        assert!(
+            sink.events.is_empty(),
+            "synced paths must emit zero events on barriers: {:?}",
+            sink.events
+        );
     }
 }

@@ -463,7 +463,7 @@ pub fn execute_grep(
             let newest_sheet = mask.max();
             let sheet_actor = newest_sheet
                 .and_then(|sid| dag.get(sid))
-                .and_then(|s| actors.name(s.actor))
+                .and_then(|s| actors.name(timeline.sheet_effective_actor(s)))
                 .map(str::to_owned);
 
             // Apply actor / chapter filters if specified.
@@ -568,7 +568,9 @@ pub fn execute_grep(
             if !query.include_conflicts && sheet.flags.contains(SheetFlags::CONFLICT) {
                 continue;
             }
-            let sheet_actor = actors.name(sheet.actor).map(str::to_owned);
+            let sheet_actor = actors
+                .name(timeline.sheet_effective_actor(sheet))
+                .map(str::to_owned);
             if let Some(ref req_actor) = query.actor {
                 if sheet_actor.as_deref() != Some(req_actor.as_str()) {
                     continue;
@@ -931,5 +933,148 @@ mod tests {
         // Dropping view 0 is a no-op.
         idx.drop_view(0);
         assert!(idx.live.contains_key(&0));
+    }
+
+    #[test]
+    fn execute_grep_respects_annotated_actors_for_live_and_undone_sheets() {
+        use sheaf_core::blob::MemBlobs;
+        use sheaf_core::timeline::{PlanCtx, Target};
+        use sheaf_store::record::{AnnotationRecord, AnnotationTarget};
+
+        let mut blobs = MemBlobs::default();
+        let mut tl = Timeline::new();
+        let unknown = tl.intern_actor("unknown");
+        let human = tl.intern_actor("human");
+        let rel = RelPath::new("src/main.rs").unwrap();
+
+        let p1 = {
+            let ctx = PlanCtx::new(tl.last_lsn() + 1).with_blobs(&blobs);
+            tl.plan_capture(0, &rel, b"fn base() {}\n", false, 0o644, human, None, None, &ctx)
+                .unwrap()
+        };
+        for (h, b) in &p1.blobs {
+            blobs.0.insert(*h, b.clone());
+        }
+        tl.commit_planned(p1, &blobs).unwrap();
+
+        // Capture a second edit as "unknown", then undo it (becomes [UNDONE]).
+        let p2 = {
+            let ctx = PlanCtx::new(tl.last_lsn() + 1).with_blobs(&blobs);
+            tl.plan_capture(
+                0,
+                &rel,
+                b"fn base() {}\nfn undone_needle() {}\n",
+                false,
+                0o644,
+                unknown,
+                None,
+                None,
+                &ctx,
+            )
+            .unwrap()
+        };
+        for (h, b) in &p2.blobs {
+            blobs.0.insert(*h, b.clone());
+        }
+        tl.commit_planned(p2.clone(), &blobs).unwrap();
+        let s_undone = p2.sheets[0].id;
+
+        let p_undo = {
+            let ctx = PlanCtx::new(tl.last_lsn() + 1).with_blobs(&blobs);
+            tl.plan_undo(0, &Target::Sheets(vec![s_undone]), &ctx).unwrap()
+        };
+        tl.commit_planned(p_undo, &blobs).unwrap();
+
+        // Capture a live edit as "unknown" (becomes [LIVE]).
+        let p3 = {
+            let ctx = PlanCtx::new(tl.last_lsn() + 1).with_blobs(&blobs);
+            tl.plan_capture(
+                0,
+                &rel,
+                b"fn base() {}\nfn live_needle() {}\n",
+                false,
+                0o644,
+                unknown,
+                None,
+                None,
+                &ctx,
+            )
+            .unwrap()
+        };
+        for (h, b) in &p3.blobs {
+            blobs.0.insert(*h, b.clone());
+        }
+        tl.commit_planned(p3.clone(), &blobs).unwrap();
+        let s_live = p3.sheets[0].id;
+
+        // Retroactively attribute both unknown sheets to agent/codex.
+        tl.apply_annotation(AnnotationRecord {
+            target: AnnotationTarget::Sheets([s_undone, s_live].into_iter().collect()),
+            external_ref: None,
+            metadata: BTreeMap::from([("actor".to_owned(), "agent/codex".to_owned())]),
+        });
+
+        let mut idx = TrigramIndex::new(1);
+        let view_names = BTreeMap::from([(0, "main".to_owned())]);
+
+        let live_res = execute_grep(
+            Path::new("/repo"),
+            &tl,
+            &[],
+            &blobs,
+            &mut idx,
+            1,
+            &GrepQuery {
+                pattern: "live_needle".to_owned(),
+                actor: Some("agent/codex".to_owned()),
+                ..GrepQuery::default()
+            },
+            &view_names,
+        )
+        .unwrap();
+        let live_matches = live_res["matches"].as_array().unwrap();
+        assert_eq!(live_matches.len(), 1, "live match should be found under annotated actor: {live_res}");
+        assert_eq!(live_matches[0]["actor"], "agent/codex");
+        assert_eq!(live_matches[0]["status"], "live");
+
+        let undone_res = execute_grep(
+            Path::new("/repo"),
+            &tl,
+            &[],
+            &blobs,
+            &mut idx,
+            1,
+            &GrepQuery {
+                pattern: "undone_needle".to_owned(),
+                undone: true,
+                actor: Some("agent/codex".to_owned()),
+                ..GrepQuery::default()
+            },
+            &view_names,
+        )
+        .unwrap();
+        let undone_matches = undone_res["matches"].as_array().unwrap();
+        assert_eq!(undone_matches.len(), 1, "undone match should be found under annotated actor: {undone_res}");
+        assert_eq!(undone_matches[0]["actor"], "agent/codex");
+        assert_eq!(undone_matches[0]["status"], "undone");
+
+        // Unannotated actor filter "unknown" must no longer match those sheets.
+        let unknown_res = execute_grep(
+            Path::new("/repo"),
+            &tl,
+            &[],
+            &blobs,
+            &mut idx,
+            1,
+            &GrepQuery {
+                pattern: "needle".to_owned(),
+                history: true,
+                actor: Some("unknown".to_owned()),
+                ..GrepQuery::default()
+            },
+            &view_names,
+        )
+        .unwrap();
+        assert_eq!(unknown_res["count"], 0);
     }
 }

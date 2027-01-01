@@ -234,6 +234,12 @@ fn read_only_tools() -> Vec<Tool> {
                     required: false,
                     description: "Filter entries by annotation `external_ref` prefix.",
                 },
+                ArgSpec {
+                    name: "expand",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "When true, unfold Chapters collapsed under Git commit frames as top-level timeline entries.",
+                },
             ],
             enforce_policy: false,
             annotations: ToolAnnotations::READ_ONLY,
@@ -914,6 +920,7 @@ fn write_tools() -> Vec<Tool> {
                     kind: ArgType::Enum(&[
                         "list",
                         "spawn",
+                        "refresh",
                         "diff",
                         "exec",
                         "apply",
@@ -934,13 +941,19 @@ fn write_tools() -> Vec<Tool> {
                     name: "name",
                     kind: ArgType::String,
                     required: false,
-                    description: "View name (required for spawn, diff, exec, apply, drop, attach_worker, detach_worker, finish, abandon, renew_lease).",
+                    description: "View name (required for spawn, refresh, diff, exec, apply, drop, attach_worker, detach_worker, finish, abandon, renew_lease).",
                 },
                 ArgSpec {
                     name: "no_git_worktree",
                     kind: ArgType::Boolean,
                     required: false,
                     description: "For `spawn`: when true (default in MCP), creates an isolated directory with a stub `.git` boundary instead of registering a linked Git worktree. Pass false only when tools inside the View need a real Git checkout.",
+                },
+                ArgSpec {
+                    name: "from",
+                    kind: ArgType::RefOrInteger,
+                    required: false,
+                    description: "For `spawn`: optional timeline ref or LSN to snapshot instead of live state (e.g. integer LSN, \"@~N\", \"chapter:<label>\", \"branch:<name>\", or relative time).",
                 },
                 ArgSpec {
                     name: "policy",
@@ -1003,6 +1016,18 @@ fn write_tools() -> Vec<Tool> {
                     description: "For `apply`: specific repo-relative paths to apply (defaults to all diverged paths).",
                 },
                 ArgSpec {
+                    name: "reset_paths",
+                    kind: ArgType::StringArray,
+                    required: false,
+                    description: "For `refresh`: repo-relative paths to reset back to main, overwriting View edits on those paths.",
+                },
+                ArgSpec {
+                    name: "keep_diverged",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "For `refresh`: keep diverged View edits on colliding paths while fast-forwarding clean paths from main.",
+                },
+                ArgSpec {
                     name: "sheets",
                     kind: ArgType::IntegerArray,
                     required: false,
@@ -1042,7 +1067,7 @@ fn write_tools() -> Vec<Tool> {
                     name: "dry_run",
                     kind: ArgType::Boolean,
                     required: false,
-                    description: "For `apply`, `finish`, `abandon`, `cleanup`: preview without modifying main or dropping the View.",
+                    description: "For `refresh`, `apply`, `finish`, `abandon`, `cleanup`: preview without modifying disk, main, or dropping the View.",
                 },
                 ArgSpec {
                     name: "force",
@@ -1168,7 +1193,7 @@ fn write_tools() -> Vec<Tool> {
         Tool {
             name: "sheaf_v2_commit",
             method: "commit",
-            description: "Record a Sheaf commit frame spanning recent Sheets and invoke `git commit` (supports `dry_run: true`).",
+            description: "Record a Sheaf commit frame spanning recent Sheets (or selected `chapters` in \"stack\" or \"squash\" mode) and invoke `git commit` (supports `dry_run: true`).",
             args: vec![
                 ArgSpec {
                     name: "range",
@@ -1187,6 +1212,42 @@ fn write_tools() -> Vec<Tool> {
                     kind: ArgType::RefOrInteger,
                     required: false,
                     description: "End timeline ref for the commit frame.",
+                },
+                ArgSpec {
+                    name: "chapters",
+                    kind: ArgType::StringArray,
+                    required: false,
+                    description: "Chapter labels or IDs to commit into Git in order (cannot be combined with `range`, `from`, or `to`).",
+                },
+                ArgSpec {
+                    name: "mode",
+                    kind: ArgType::Enum(&["stack", "squash"]),
+                    required: false,
+                    description: "For `chapters`: commit mode — \"stack\" (one Git commit per Chapter, default) or \"squash\" (single combined Git commit).",
+                },
+                ArgSpec {
+                    name: "all_actors",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "For `chapters`: widen Chapter delta selection to include all actors in each span.",
+                },
+                ArgSpec {
+                    name: "compact_chapters",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "For `chapters`: compact each committed Chapter's Sheets in the WAL after committing (refuses intervening unselected edits).",
+                },
+                ArgSpec {
+                    name: "squash_history",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "For `chapters`: squash the entire contiguous committed Chapter span into compact WAL history (refuses intervening edits or pinned chapters).",
+                },
+                ArgSpec {
+                    name: "allow_staged",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "For `chapters`: allow committing even when `.git/index` already has staged changes.",
                 },
                 ArgSpec {
                     name: "git_args",
@@ -1805,6 +1866,40 @@ fn tools_call(
     if config.allow_write {
         ensure_session_registered(&resolved_root, config, next_id, registered_roots);
     }
+    let request = Request {
+        version: PROTOCOL_VERSION,
+        id: next_id.fetch_add(1, Ordering::Relaxed) + 1,
+        method: tool.method.to_owned(),
+        params: prepare_daemon_params(tool, validated, config),
+    };
+    match call(&resolved_root, &request) {
+        Ok(response) if response.version == PROTOCOL_VERSION => match response.error {
+            Some(err) => {
+                let mut text = format!("{}: {}", err.code, err.message);
+                if let Some(data) = &err.data {
+                    text.push('\n');
+                    text.push_str(&data.to_string());
+                }
+                send_tool_error(stdout, id, &text)
+            }
+            None => {
+                let result = response.result.unwrap_or(Value::Null);
+                send_tool_result(stdout, id, &result)
+            }
+        },
+        Ok(response) => send_tool_error(
+            stdout,
+            id,
+            &format!(
+                "protocol version mismatch: daemon answered v{}, expected v{}; no fallback attempted",
+                response.version, PROTOCOL_VERSION
+            ),
+        ),
+        Err(err) => send_tool_error(stdout, id, &connection_diagnosis(&resolved_root, &err)),
+    }
+}
+
+fn prepare_daemon_params(tool: &Tool, mut validated: Value, config: &ServerConfig) -> Value {
     if tool.enforce_policy {
         if let Some(map) = validated.as_object_mut() {
             map.insert("caller_actor".to_owned(), json!(config.actor));
@@ -1843,38 +1938,7 @@ fn tools_call(
             }
         }
     }
-
-    let request = Request {
-        version: PROTOCOL_VERSION,
-        id: next_id.fetch_add(1, Ordering::Relaxed) + 1,
-        method: tool.method.to_owned(),
-        params: validated,
-    };
-    match call(&resolved_root, &request) {
-        Ok(response) if response.version == PROTOCOL_VERSION => match response.error {
-            Some(err) => {
-                let mut text = format!("{}: {}", err.code, err.message);
-                if let Some(data) = &err.data {
-                    text.push('\n');
-                    text.push_str(&data.to_string());
-                }
-                send_tool_error(stdout, id, &text)
-            }
-            None => {
-                let result = response.result.unwrap_or(Value::Null);
-                send_tool_result(stdout, id, &result)
-            }
-        },
-        Ok(response) => send_tool_error(
-            stdout,
-            id,
-            &format!(
-                "protocol version mismatch: daemon answered v{}, expected v{}; no fallback attempted",
-                response.version, PROTOCOL_VERSION
-            ),
-        ),
-        Err(err) => send_tool_error(stdout, id, &connection_diagnosis(&resolved_root, &err)),
-    }
+    validated
 }
 
 fn validate_arguments(tool: &Tool, arguments: &Value) -> Result<Value, String> {
@@ -2652,6 +2716,314 @@ mod tests {
         ] {
             let err = validate_arguments(view, &bad_args)
                 .expect_err("invalid view lease/external_ref arg must be rejected");
+            assert!(
+                err.contains(expected_field),
+                "expected `{expected_field}` in error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn tools_list_exposes_phase_b_schemas_and_preserves_exact_toolset() {
+        let expected_ro_names = [
+            "sheaf_v2_status",
+            "sheaf_v2_log",
+            "sheaf_v2_diff",
+            "sheaf_v2_doctor",
+            "sheaf_v2_recover",
+            "sheaf_v2_grep",
+            "sheaf_v2_drafts",
+            "sheaf_v2_session_summary",
+            "sheaf_v2_usage",
+            "sheaf_v2_discover",
+            "sheaf_v2_report_issue",
+        ];
+        let expected_rw_extra = [
+            "sheaf_v2_chapter",
+            "sheaf_v2_undo",
+            "sheaf_v2_redo",
+            "sheaf_v2_rewind",
+            "sheaf_v2_compact",
+            "sheaf_v2_gc",
+            "sheaf_v2_branch",
+            "sheaf_v2_reconcile",
+            "sheaf_v2_view",
+            "sheaf_v2_verify",
+            "sheaf_v2_commit",
+            "sheaf_v2_purge",
+        ];
+
+        let ro_list = tools_list_result(&test_config(false));
+        let ro_tools = ro_list["tools"].as_array().expect("ro tools array");
+        let ro_names: Vec<&str> = ro_tools
+            .iter()
+            .map(|t| t["name"].as_str().expect("tool name"))
+            .collect();
+        assert_eq!(ro_names, expected_ro_names);
+
+        let rw_list = tools_list_result(&test_config(true));
+        let rw_tools = rw_list["tools"].as_array().expect("rw tools array");
+        let rw_names: Vec<&str> = rw_tools
+            .iter()
+            .map(|t| t["name"].as_str().expect("tool name"))
+            .collect();
+        let mut expected_all = expected_ro_names.to_vec();
+        expected_all.extend_from_slice(&expected_rw_extra);
+        assert_eq!(rw_names, expected_all);
+
+        for forbidden_prefix_or_name in [
+            "hub_",
+            "subscribe",
+            "reconcile_and_attribute",
+            "attribution_lease",
+            "undo_batch",
+        ] {
+            for name in &rw_names {
+                assert!(
+                    !name.contains(forbidden_prefix_or_name),
+                    "unexpected Novelite-specific tool `{name}` exposed in sheaf-mcp"
+                );
+            }
+        }
+
+        // 1. sheaf_v2_log: exposes `expand` and remains strictly read-only.
+        let ro_log = ro_tools
+            .iter()
+            .find(|t| t["name"] == "sheaf_v2_log")
+            .expect("sheaf_v2_log in read-only tools");
+        assert_eq!(ro_log["annotations"]["readOnlyHint"], json!(true));
+        assert_eq!(ro_log["annotations"]["destructiveHint"], json!(false));
+        let log_expand = &ro_log["inputSchema"]["properties"]["expand"];
+        assert_eq!(log_expand["type"], json!("boolean"));
+        assert!(
+            log_expand["description"]
+                .as_str()
+                .is_some_and(|d| !d.is_empty())
+        );
+
+        // 2. sheaf_v2_view: exposes `refresh`, `from`, `reset_paths`, `keep_diverged`.
+        let view = rw_tools
+            .iter()
+            .find(|t| t["name"] == "sheaf_v2_view")
+            .expect("sheaf_v2_view");
+        let view_props = &view["inputSchema"]["properties"];
+        let view_actions = view_props["action"]["enum"]
+            .as_array()
+            .expect("view action enum");
+        assert!(view_actions.contains(&json!("refresh")));
+        assert!(
+            view_props["name"]["description"]
+                .as_str()
+                .is_some_and(|d| d.contains("refresh"))
+        );
+        assert!(
+            view_props["dry_run"]["description"]
+                .as_str()
+                .is_some_and(|d| d.contains("refresh"))
+        );
+        assert_eq!(
+            view_props["from"]["oneOf"],
+            json!([
+                { "type": "integer", "minimum": 0 },
+                { "type": "string" }
+            ])
+        );
+        assert_eq!(view_props["reset_paths"]["type"], json!("array"));
+        assert_eq!(view_props["reset_paths"]["items"]["type"], json!("string"));
+        assert_eq!(view_props["keep_diverged"]["type"], json!("boolean"));
+        for field in ["from", "reset_paths", "keep_diverged"] {
+            assert!(
+                view_props[field]["description"]
+                    .as_str()
+                    .is_some_and(|d| !d.is_empty()),
+                "missing description for `{field}` on sheaf_v2_view"
+            );
+        }
+
+        // 3. sheaf_v2_commit: exposes `chapters`, `mode`, `all_actors`, `compact_chapters`, `squash_history`, `allow_staged`.
+        let commit = rw_tools
+            .iter()
+            .find(|t| t["name"] == "sheaf_v2_commit")
+            .expect("sheaf_v2_commit");
+        let commit_props = &commit["inputSchema"]["properties"];
+        assert_eq!(commit_props["chapters"]["type"], json!("array"));
+        assert_eq!(commit_props["chapters"]["items"]["type"], json!("string"));
+        assert_eq!(commit_props["mode"]["type"], json!("string"));
+        assert_eq!(commit_props["mode"]["enum"], json!(["stack", "squash"]));
+        for flag in [
+            "all_actors",
+            "compact_chapters",
+            "squash_history",
+            "allow_staged",
+        ] {
+            assert_eq!(commit_props[flag]["type"], json!("boolean"));
+        }
+        for field in [
+            "chapters",
+            "mode",
+            "all_actors",
+            "compact_chapters",
+            "squash_history",
+            "allow_staged",
+        ] {
+            assert!(
+                commit_props[field]["description"]
+                    .as_str()
+                    .is_some_and(|d| !d.is_empty()),
+                "missing description for `{field}` on sheaf_v2_commit"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_and_forward_phase_b_params_match_protocol_dtos() {
+        use sheaf_protocol::{CommitParams, LogParams, ViewParams};
+
+        let cfg = test_config(true);
+        let tools = tool_definitions(&cfg);
+
+        // 1. sheaf_v2_log -> LogParams
+        let log = find_tool(&tools, "sheaf_v2_log");
+        assert!(!log.enforce_policy);
+        let log_valid = validate_arguments(log, &json!({ "expand": true, "limit": 50 }))
+            .expect("valid log expand args");
+        let log_prepared = prepare_daemon_params(log, log_valid, &cfg);
+        let log_dto: LogParams =
+            serde_json::from_value(log_prepared).expect("LogParams accepts forwarded payload");
+        assert_eq!(log_dto.expand, Some(true));
+        assert_eq!(log_dto.limit, Some(50));
+
+        for bad_expand in [json!("true"), json!(1), json!(null)] {
+            let err = validate_arguments(log, &json!({ "expand": bad_expand }))
+                .expect_err("non-boolean expand must be rejected");
+            assert!(err.contains("expand"), "unexpected error: {err}");
+        }
+
+        // 2. sheaf_v2_view -> ViewParams (`spawn` with `from`, `refresh` with `reset_paths`/`keep_diverged`/`dry_run`)
+        let view = find_tool(&tools, "sheaf_v2_view");
+        for from_val in [json!("chapter:c1"), json!(42)] {
+            let spawn_valid = validate_arguments(
+                view,
+                &json!({
+                    "action": "spawn",
+                    "name": "hist-view",
+                    "from": from_val,
+                }),
+            )
+            .expect("valid view spawn with from");
+            let spawn_prepared = prepare_daemon_params(view, spawn_valid, &cfg);
+            let spawn_dto: ViewParams = serde_json::from_value(spawn_prepared)
+                .expect("ViewParams accepts forwarded spawn payload");
+            assert_eq!(spawn_dto.action, "spawn");
+            assert_eq!(spawn_dto.name.as_deref(), Some("hist-view"));
+            assert_eq!(spawn_dto.from, Some(from_val));
+            assert_eq!(spawn_dto.no_git_worktree, Some(true));
+            assert_eq!(spawn_dto.policy.as_deref(), Some("temporary"));
+            assert_eq!(spawn_dto.caller_actor.as_deref(), Some("agent/test"));
+            assert_eq!(spawn_dto.enforce_agent_policy, Some(true));
+        }
+
+        let refresh_valid = validate_arguments(
+            view,
+            &json!({
+                "action": "refresh",
+                "name": "live-view",
+                "reset_paths": ["src/a.rs", "README.md"],
+                "keep_diverged": true,
+                "dry_run": true,
+            }),
+        )
+        .expect("valid view refresh args");
+        let refresh_prepared = prepare_daemon_params(view, refresh_valid, &cfg);
+        assert!(refresh_prepared.get("no_git_worktree").is_none());
+        assert!(refresh_prepared.get("policy").is_none());
+        let refresh_dto: ViewParams = serde_json::from_value(refresh_prepared)
+            .expect("ViewParams accepts forwarded refresh payload");
+        assert_eq!(refresh_dto.action, "refresh");
+        assert_eq!(refresh_dto.name.as_deref(), Some("live-view"));
+        assert_eq!(
+            refresh_dto.reset_paths,
+            Some(vec!["src/a.rs".to_owned(), "README.md".to_owned()])
+        );
+        assert_eq!(refresh_dto.keep_diverged, Some(true));
+        assert_eq!(refresh_dto.dry_run, Some(true));
+        assert_eq!(refresh_dto.caller_actor.as_deref(), Some("agent/test"));
+        assert_eq!(refresh_dto.enforce_agent_policy, Some(true));
+
+        for (bad_args, expected_field) in [
+            (json!({ "action": "spawn", "from": -1 }), "from"),
+            (json!({ "action": "spawn", "from": true }), "from"),
+            (json!({ "action": "spawn", "from": {} }), "from"),
+            (json!({ "action": "refresh", "reset_paths": "a.txt" }), "reset_paths"),
+            (json!({ "action": "refresh", "reset_paths": [1] }), "reset_paths"),
+            (json!({ "action": "refresh", "keep_diverged": "yes" }), "keep_diverged"),
+        ] {
+            let err = validate_arguments(view, &bad_args)
+                .expect_err("invalid view Phase B arg must be rejected");
+            assert!(
+                err.contains(expected_field),
+                "expected `{expected_field}` in error: {err}"
+            );
+        }
+
+        // 3. sheaf_v2_commit -> CommitParams
+        let commit = find_tool(&tools, "sheaf_v2_commit");
+        assert!(!commit.enforce_policy);
+        let commit_valid = validate_arguments(
+            commit,
+            &json!({
+                "chapters": ["c1", "c2"],
+                "mode": "squash",
+                "all_actors": true,
+                "compact_chapters": true,
+                "squash_history": false,
+                "allow_staged": true,
+                "git_args": ["-m", "feat: commit chapters"],
+                "dry_run": true,
+            }),
+        )
+        .expect("valid commit chapters args");
+        let commit_prepared = prepare_daemon_params(commit, commit_valid, &cfg);
+        assert!(commit_prepared.get("caller_actor").is_none());
+        let commit_dto: CommitParams = serde_json::from_value(commit_prepared)
+            .expect("CommitParams accepts forwarded payload");
+        assert_eq!(
+            commit_dto.chapters,
+            Some(vec!["c1".to_owned(), "c2".to_owned()])
+        );
+        assert_eq!(commit_dto.mode.as_deref(), Some("squash"));
+        assert_eq!(commit_dto.all_actors, Some(true));
+        assert_eq!(commit_dto.compact_chapters, Some(true));
+        assert_eq!(commit_dto.squash_history, Some(false));
+        assert_eq!(commit_dto.allow_staged, Some(true));
+        assert_eq!(
+            commit_dto.git_args,
+            Some(vec!["-m".to_owned(), "feat: commit chapters".to_owned()])
+        );
+        assert_eq!(commit_dto.dry_run, Some(true));
+
+        let stack_valid = validate_arguments(
+            commit,
+            &json!({ "chapters": ["c1"], "mode": "stack" }),
+        )
+        .expect("stack mode allowed");
+        let stack_dto: CommitParams =
+            serde_json::from_value(prepare_daemon_params(commit, stack_valid, &cfg))
+                .expect("CommitParams accepts stack mode");
+        assert_eq!(stack_dto.mode.as_deref(), Some("stack"));
+
+        for (bad_args, expected_field) in [
+            (json!({ "chapters": "c1" }), "chapters"),
+            (json!({ "chapters": [123] }), "chapters"),
+            (json!({ "mode": "rebase" }), "mode"),
+            (json!({ "mode": 1 }), "mode"),
+            (json!({ "all_actors": "true" }), "all_actors"),
+            (json!({ "compact_chapters": 1 }), "compact_chapters"),
+            (json!({ "squash_history": [] }), "squash_history"),
+            (json!({ "allow_staged": {} }), "allow_staged"),
+        ] {
+            let err = validate_arguments(commit, &bad_args)
+                .expect_err("invalid commit Phase B arg must be rejected");
             assert!(
                 err.contains(expected_field),
                 "expected `{expected_field}` in error: {err}"

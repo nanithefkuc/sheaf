@@ -286,6 +286,7 @@ fn log(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, CliE
         }
     };
     let follow = params.get("follow").and_then(Value::as_bool).unwrap_or(false);
+    let expand = params.get("expand").and_then(Value::as_bool).unwrap_or(false);
     let filter = match params.get("path").and_then(Value::as_str) {
         None => None,
         Some(path) => Some(
@@ -301,6 +302,7 @@ fn log(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, CliE
         .dir_mask(0)
         .map_err(|err| CliError::new("store", format!("dir mask unavailable: {err}")))?;
     let actors = timeline.actors();
+    let fold = sheafd::git_interop::commit_frame_fold_info(store.records());
     let followed_files: Option<std::collections::BTreeSet<FileId>> = if follow {
         filter.as_ref().map(|f| {
             let mut set = std::collections::BTreeSet::new();
@@ -332,13 +334,14 @@ fn log(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, CliE
             continue;
         };
         for sheet in dag.iter() {
+            let eff_actor = timeline.sheet_effective_actor(sheet);
             let mut entry = json!({
                 "lsn": sheet.id,
                 "kind": "sheet",
                 "file_id": file,
                 "path": path,
                 "on": live_mask.contains(sheet.id),
-                "actor": actors.name(sheet.actor),
+                "actor": actors.name(eff_actor),
                 "timestamp_ns": sheet.timestamp_ns,
                 "op_group": timeline.op_group_of(sheet.id).or(sheet.op_group),
                 "flags": {
@@ -365,6 +368,8 @@ fn log(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, CliE
         attach_annotation(&mut entry, timeline.dirop_annotation(op.id));
         entries.push(entry);
     }
+    let mut chapter_entries_by_id: std::collections::BTreeMap<u64, Value> =
+        std::collections::BTreeMap::new();
     for chapter in timeline.chapters() {
         let mut entry = json!({
             "lsn": chapter.lsn,
@@ -376,7 +381,16 @@ fn log(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, CliE
             "pinned": chapter.pinned,
         });
         attach_annotation(&mut entry, timeline.chapter_annotation(chapter.id));
-        entries.push(entry);
+        chapter_entries_by_id.insert(chapter.id, entry.clone());
+        if let Some(commit_sha) = fold.collapsed_chapters.get(&chapter.id) {
+            if expand {
+                entry["collapsed"] = json!(true);
+                entry["commit_sha"] = json!(commit_sha);
+                entries.push(entry);
+            }
+        } else {
+            entries.push(entry);
+        }
     }
     for (name, branch) in timeline.branches() {
         let mut entry = json!({
@@ -389,7 +403,7 @@ fn log(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, CliE
         attach_annotation(&mut entry, timeline.branch_annotation(name));
         entries.push(entry);
     }
-    for frame in sheafd::git_interop::commit_frames(store.records()) {
+    for frame in &fold.frames {
         let mut entry = json!({
             "lsn": frame.lsn,
             "kind": "commit_frame",
@@ -401,6 +415,22 @@ fn log(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, CliE
             "amended": frame.amended,
         });
         attach_annotation(&mut entry, timeline.commit_frame_annotation(frame.lsn));
+        if let Some(cids) = fold.chapters_by_commit.get(&frame.sha) {
+            let mut folded_chapters = Vec::with_capacity(cids.len());
+            let mut labels = Vec::with_capacity(cids.len());
+            for cid in cids {
+                if let Some(ch_val) = chapter_entries_by_id.get(cid) {
+                    if let Some(lbl) = ch_val["label"].as_str() {
+                        labels.push(lbl.to_owned());
+                    }
+                    folded_chapters.push(ch_val.clone());
+                }
+            }
+            entry["collapsed_chapter_ids"] = json!(cids);
+            entry["collapsed_chapter_labels"] = json!(labels);
+            entry["collapsed_chapters"] = json!(folded_chapters);
+            entry["folded"] = json!(!expand);
+        }
         entries.push(entry);
     }
     // Newest first.
@@ -435,6 +465,17 @@ fn log(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, CliE
                 AnnotationTarget::View(_) => {}
             }
         }
+        if !expand && !fold.collapsed_chapters.is_empty() {
+            for cid in &chapter_ids {
+                if let Some(sha) = fold.collapsed_chapters.get(cid) {
+                    for f in &fold.frames {
+                        if f.sha == *sha {
+                            commit_frame_lsns.insert(f.lsn);
+                        }
+                    }
+                }
+            }
+        }
         entries.retain(|entry| match entry["kind"].as_str() {
             Some("chapter") => entry["id"]
                 .as_u64()
@@ -455,8 +496,8 @@ fn log(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, CliE
         });
     }
     if let Some(req_branch) = params.get("git_branch").and_then(Value::as_str) {
-        let frames = sheafd::git_interop::commit_frames(store.records());
-        let spans: Vec<(Lsn, Lsn)> = frames
+        let spans: Vec<(Lsn, Lsn)> = fold
+            .frames
             .iter()
             .filter(|f| f.branch.as_deref() == Some(req_branch))
             .map(|f| (f.start_lsn, f.end_lsn.max(f.lsn)))
@@ -485,12 +526,22 @@ fn log(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, CliE
     }
     let total = entries.len();
     entries.truncate(limit);
-    Ok(json!({
+    let mut out = json!({
         "root": sheafd::error::root_json(root),
         "entries": entries,
         "total": total,
         "truncated": total > entries.len(),
-    }))
+    });
+    if !fold.collapsed_chapters.is_empty() {
+        out["expanded"] = json!(expand);
+        out["collapsed_chapters"] = json!(
+            fold.collapsed_chapters
+                .iter()
+                .map(|(cid, sha)| (cid.to_string(), json!(sha)))
+                .collect::<serde_json::Map<String, Value>>()
+        );
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -945,5 +996,167 @@ mod tests {
         let missing = unwrap_log(log(&ro, root, &json!({ "external_ref": "unknown:" })));
         assert_eq!(missing["total"], json!(0));
         assert!(missing["entries"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn offline_log_uses_sheet_effective_actor_and_supports_commit_frame_folding_and_expand() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path();
+
+        let mut store = Store::init(Arc::new(RealFs), root.to_path_buf()).expect("init store");
+        store
+            .import_entries([Ok(ImportEntry {
+                path: RelPath::new("f.txt").expect("rel path f"),
+                bytes: b"v1\n".to_vec(),
+                is_symlink: false,
+                mode: 0o100644,
+                is_dir: false,
+            })])
+            .expect("import");
+
+        // Record an "unknown"-actor edit, then attribute it via AnnotationTarget::Sheets.
+        let unknown_id = store.intern_actor("unknown").expect("unknown actor");
+        let rp = RelPath::new("f.txt").expect("rel path f");
+        std::fs::write(root.join("f.txt"), b"v2\n").expect("write v2");
+        let ctx = store.plan_ctx().with_timestamp(100);
+        let planned = store
+            .timeline()
+            .plan_capture(0, &rp, b"v2\n", false, 0o644, unknown_id, None, None, &ctx)
+            .expect("plan capture");
+        store.commit(planned).expect("commit unknown sheet");
+        let file_f = store
+            .timeline()
+            .path_state(0)
+            .expect("path state")
+            .iter()
+            .find(|(_, e)| e.path.as_str() == "f.txt")
+            .map(|(fid, _)| fid)
+            .expect("file f");
+        let edit_lsn = store
+            .timeline()
+            .file_dag(file_f)
+            .expect("dag f")
+            .iter()
+            .last()
+            .expect("latest sheet")
+            .id;
+
+        let ch_collapsed = store
+            .stamp_chapter_full(
+                0,
+                "collapsed-ch",
+                ActorScope::All,
+                false,
+                None,
+                Some("pr-99".to_owned()),
+                BTreeMap::new(),
+            )
+            .expect("stamp collapsed chapter");
+        let ch_open = store
+            .stamp_chapter_full(
+                0,
+                "open-ch",
+                ActorScope::All,
+                false,
+                None,
+                None,
+                BTreeMap::new(),
+            )
+            .expect("stamp open chapter");
+
+        let commit_sha = "abcdef0123456789abcdef0123456789abcdef01";
+        let cf_lsn = store
+            .publish_metadata(Record::CommitFrame {
+                sha: commit_sha.to_owned(),
+                start_lsn: 0,
+                end_lsn: edit_lsn,
+                branch: Some("main".to_owned()),
+                message: "sheaf: commit chapter collapsed-ch\n\nSheaf-Chapter: collapsed-ch\n"
+                    .to_owned(),
+                amended: false,
+            })
+            .expect("publish commit frame");
+        store
+            .publish_metadata_batch(&[
+                Record::Annotation(AnnotationRecord {
+                    target: AnnotationTarget::Sheets([edit_lsn].into_iter().collect()),
+                    external_ref: None,
+                    metadata: BTreeMap::from([("actor".to_owned(), "agent/attributed".to_owned())]),
+                }),
+                Record::Annotation(AnnotationRecord {
+                    target: AnnotationTarget::CommitFrame(cf_lsn),
+                    external_ref: Some("pr-99".to_owned()),
+                    metadata: BTreeMap::from([
+                        ("commit_sha".to_owned(), commit_sha.to_owned()),
+                        ("collapsed_chapters".to_owned(), ch_collapsed.id.to_string()),
+                        ("committed_sheets".to_owned(), edit_lsn.to_string()),
+                    ]),
+                }),
+                Record::Annotation(AnnotationRecord {
+                    target: AnnotationTarget::Chapter(ch_collapsed.id),
+                    external_ref: Some("pr-99".to_owned()),
+                    metadata: BTreeMap::from([
+                        ("collapsed".to_owned(), "true".to_owned()),
+                        ("commit_sha".to_owned(), commit_sha.to_owned()),
+                    ]),
+                }),
+            ])
+            .expect("publish annotations");
+        drop(store);
+
+        let ro = Store::open_read_only(Arc::new(RealFs), root.to_path_buf())
+            .expect("open read-only store");
+
+        let unwrap_log = |res: Result<Value, CliError>| -> Value {
+            match res {
+                Ok(v) => v,
+                Err(err) => panic!("offline log failed [{}]: {}", err.code, err.message),
+            }
+        };
+
+        // Default (expand=false): effective actor shown, collapsed chapter folded under CommitFrame.
+        let folded = unwrap_log(log(&ro, root, &json!({})));
+        assert_eq!(folded["expanded"], json!(false));
+        let entries = folded["entries"].as_array().expect("entries");
+        let sheet_entry = entries
+            .iter()
+            .find(|e| e["kind"] == "sheet" && e["lsn"] == edit_lsn)
+            .expect("sheet entry");
+        assert_eq!(sheet_entry["actor"], json!("agent/attributed"));
+
+        let top_chapters: Vec<&str> = entries
+            .iter()
+            .filter(|e| e["kind"] == "chapter")
+            .filter_map(|e| e["label"].as_str())
+            .collect();
+        assert_eq!(top_chapters, vec!["open-ch"]);
+
+        let cf_entry = entries
+            .iter()
+            .find(|e| e["kind"] == "commit_frame" && e["lsn"] == cf_lsn)
+            .expect("commit_frame");
+        assert_eq!(cf_entry["folded"], json!(true));
+        assert_eq!(cf_entry["collapsed_chapter_labels"], json!(["collapsed-ch"]));
+        assert_eq!(
+            cf_entry["metadata"]["committed_sheets"],
+            json!(edit_lsn.to_string())
+        );
+        assert_eq!(ch_open.label, "open-ch");
+
+        // Expanded (`expand: true`): collapsed chapter appears top-level with `collapsed: true` & `commit_sha`.
+        let expanded = unwrap_log(log(&ro, root, &json!({ "expand": true })));
+        assert_eq!(expanded["expanded"], json!(true));
+        let exp_entries = expanded["entries"].as_array().expect("expanded entries");
+        let cf_exp = exp_entries
+            .iter()
+            .find(|e| e["kind"] == "commit_frame" && e["lsn"] == cf_lsn)
+            .expect("commit_frame expanded");
+        assert_eq!(cf_exp["folded"], json!(false));
+        let ch_exp = exp_entries
+            .iter()
+            .find(|e| e["kind"] == "chapter" && e["label"] == "collapsed-ch")
+            .expect("unfolded chapter");
+        assert_eq!(ch_exp["collapsed"], json!(true));
+        assert_eq!(ch_exp["commit_sha"], json!(commit_sha));
     }
 }

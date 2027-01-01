@@ -26,8 +26,10 @@
 //! Read-only: `status`, `log`, `diff`, `doctor`, `recover`, `grep`, `usage`,
 //! `session_summary`.
 //! Mutating: `chapter`, `undo`, `redo`, `rewind`, `reconcile`,
-//! `register_session`, `dirty_buffers`, `draft`, `compact`, `gc`, `branch`,
-//! `view`, `verify`, `commit`, `purge`, `discard_pending`.
+//! `reconcile_and_attribute`, `attribution_lease`, `register_session`,
+//! `dirty_buffers`, `draft`, `compact`, `gc`, `branch`, `view`, `verify`,
+//! `commit`, `purge`, `discard_pending`, `undo_batch`.
+//! Streaming / Hub: `subscribe`, `hub_enroll`, `hub_detach`, `hub_status`.
 //! Lifecycle: `shutdown`, `up`, `down`.
 //! The daemon-side semantics of each method are documented in the `sheafd`
 //! crate (`crates/sheafd`).
@@ -262,11 +264,7 @@ pub fn encode_request_line(request: &Request) -> io::Result<Vec<u8>> {
     Ok(frame)
 }
 
-/// Decodes and version-validates one response line (with or without a trailing `\n`).
-///
-/// Enforces [`MAX_FRAME_BYTES`], rejects empty/multi-line frames, and refuses
-/// responses whose `version` differs from [`PROTOCOL_VERSION`].
-pub fn decode_response_line(line: &[u8]) -> io::Result<Response> {
+fn validate_frame_line(line: &[u8]) -> io::Result<&[u8]> {
     if line.len() > MAX_FRAME_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -296,6 +294,15 @@ pub fn decode_response_line(line: &[u8]) -> io::Result<Response> {
             "control frame must be a single NDJSON line",
         ));
     }
+    Ok(trimmed)
+}
+
+/// Decodes and version-validates one response line (with or without a trailing `\n`).
+///
+/// Enforces [`MAX_FRAME_BYTES`], rejects empty/multi-line frames, and refuses
+/// responses whose `version` differs from [`PROTOCOL_VERSION`].
+pub fn decode_response_line(line: &[u8]) -> io::Result<Response> {
+    let trimmed = validate_frame_line(line)?;
     let response: Response = serde_json::from_slice(trimmed).map_err(|err| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -314,9 +321,112 @@ pub fn decode_response_line(line: &[u8]) -> io::Result<Response> {
     Ok(response)
 }
 
+#[derive(serde::Deserialize)]
+struct VersionProbe {
+    version: u32,
+}
+
+/// Decodes and version-validates one streaming event line (with or without a trailing `\n`).
+///
+/// Enforces [`MAX_FRAME_BYTES`], rejects empty/multi-line frames, and refuses
+/// stream events whose `version` differs from [`PROTOCOL_VERSION`].
+pub fn decode_stream_event_line(line: &[u8]) -> io::Result<StreamEvent> {
+    let trimmed = validate_frame_line(line)?;
+    let event: StreamEvent = match serde_json::from_slice(trimmed) {
+        Ok(event) => event,
+        Err(err) => {
+            if let Ok(hdr) = serde_json::from_slice::<VersionProbe>(trimmed) {
+                if hdr.version != PROTOCOL_VERSION {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "protocol version mismatch: stream event has version {} but this client speaks {}",
+                            hdr.version, PROTOCOL_VERSION
+                        ),
+                    ));
+                }
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("malformed stream event: {err}"),
+            ));
+        }
+    };
+    if event.version != PROTOCOL_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "protocol version mismatch: stream event has version {} but this client speaks {}",
+                event.version, PROTOCOL_VERSION
+            ),
+        ));
+    }
+    Ok(event)
+}
+
 /// The versioned control socket inside `root`'s `.sheaf/run/`.
 pub fn socket_path(root: &Path) -> PathBuf {
     root.join(".sheaf").join("run").join("control-v2.sock")
+}
+
+#[cfg(unix)]
+fn effective_uid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: `geteuid` has no preconditions and cannot fail on POSIX systems.
+    unsafe { geteuid() }
+}
+
+#[cfg(unix)]
+fn hub_socket_path_unix(
+    xdg_runtime_dir: Option<&std::ffi::OsStr>,
+    temp_dir: &Path,
+    uid: u32,
+) -> PathBuf {
+    let base = match xdg_runtime_dir.map(PathBuf::from) {
+        Some(dir) if dir.is_absolute() => dir.join("sheaf"),
+        _ => temp_dir.join(format!("sheaf-{uid}")),
+    };
+    base.join("hub-v2.sock")
+}
+
+#[cfg(windows)]
+fn hub_socket_path_windows(
+    local_app_data: Option<&std::ffi::OsStr>,
+    temp_dir: &Path,
+) -> PathBuf {
+    let base = match local_app_data.map(PathBuf::from) {
+        Some(dir) if !dir.as_os_str().is_empty() && dir.is_absolute() => dir.join("sheaf"),
+        _ => temp_dir.join("sheaf"),
+    };
+    base.join("hub-v2.endpoint")
+}
+
+/// Returns the per-user v2 hub control socket path (or Windows endpoint file path).
+///
+/// On Unix, returns `$XDG_RUNTIME_DIR/sheaf/hub-v2.sock` when `XDG_RUNTIME_DIR`
+/// is set and absolute, else `<temp_dir>/sheaf-<euid>/hub-v2.sock`, matching
+/// `sheafd`'s runtime socket directory convention.
+///
+/// On Windows, returns `%LOCALAPPDATA%\sheaf\hub-v2.endpoint` when
+/// `LOCALAPPDATA` is set and absolute, else `<temp_dir>\sheaf\hub-v2.endpoint`.
+pub fn hub_socket_path() -> PathBuf {
+    #[cfg(unix)]
+    {
+        hub_socket_path_unix(
+            std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+            &std::env::temp_dir(),
+            effective_uid(),
+        )
+    }
+    #[cfg(windows)]
+    {
+        hub_socket_path_windows(
+            std::env::var_os("LOCALAPPDATA").as_deref(),
+            &std::env::temp_dir(),
+        )
+    }
 }
 
 #[cfg(unix)]
@@ -360,6 +470,54 @@ impl Read for DeadlineUnixReader<'_> {
     }
 }
 
+#[cfg(unix)]
+struct NonblockingGuard<'a>(&'a mut std::os::unix::net::UnixStream);
+
+#[cfg(unix)]
+impl<'a> NonblockingGuard<'a> {
+    fn enter(stream: &'a mut std::os::unix::net::UnixStream) -> io::Result<Self> {
+        stream.set_nonblocking(true)?;
+        Ok(Self(stream))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for NonblockingGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.set_nonblocking(false);
+    }
+}
+
+#[cfg(unix)]
+struct SubscriberUnixReader<'a> {
+    stream: &'a mut std::os::unix::net::UnixStream,
+    deadline: Option<Instant>,
+    zero_timeout: bool,
+    configured_infinite: bool,
+}
+
+#[cfg(unix)]
+impl Read for SubscriberUnixReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.zero_timeout {
+            let guard = NonblockingGuard::enter(self.stream)?;
+            return guard.0.read(buf);
+        }
+        if let Some(deadline) = self.deadline {
+            let rem = remaining_budget(deadline)?;
+            // Never pass Duration::ZERO to SO_RCVTIMEO (0 means wait forever on POSIX).
+            self.stream
+                .set_read_timeout(Some(rem.max(Duration::from_millis(1))))?;
+            return self.stream.read(buf).map_err(normalize_unix_timeout);
+        }
+        if !self.configured_infinite {
+            self.stream.set_read_timeout(None)?;
+            self.configured_infinite = true;
+        }
+        self.stream.read(buf)
+    }
+}
+
 /// Persistent multi-request control client holding one open UDS / named-pipe connection.
 pub struct PersistentClient {
     #[cfg(unix)]
@@ -373,20 +531,25 @@ pub struct PersistentClient {
 }
 
 impl PersistentClient {
+    #[cfg(unix)]
+    fn connect_unix_path(socket: &Path, root: PathBuf) -> io::Result<Self> {
+        let stream = std::os::unix::net::UnixStream::connect(socket)?;
+        stream.set_read_timeout(Some(DEADLINE))?;
+        stream.set_write_timeout(Some(DEADLINE))?;
+        Ok(Self {
+            stream,
+            read_buf: Vec::new(),
+            next_id: 1,
+            root,
+        })
+    }
+
     /// Opens a persistent connection to the daemon serving `root`.
     pub fn connect(root: impl AsRef<Path>) -> io::Result<Self> {
         let root = root.as_ref().to_path_buf();
         #[cfg(unix)]
         {
-            let stream = std::os::unix::net::UnixStream::connect(socket_path(&root))?;
-            stream.set_read_timeout(Some(DEADLINE))?;
-            stream.set_write_timeout(Some(DEADLINE))?;
-            Ok(Self {
-                stream,
-                read_buf: Vec::new(),
-                next_id: 1,
-                root,
-            })
+            Self::connect_unix_path(&socket_path(&root), root)
         }
         #[cfg(windows)]
         {
@@ -399,7 +562,27 @@ impl PersistentClient {
         }
     }
 
-    /// Returns the store root associated with this connection.
+    /// Opens a persistent connection directly to a control socket path (Unix) or
+    /// endpoint discovery file (Windows), such as [`hub_socket_path`].
+    pub fn connect_path(path: impl AsRef<Path>) -> io::Result<Self> {
+        let path = path.as_ref();
+        #[cfg(unix)]
+        {
+            Self::connect_unix_path(path, path.to_path_buf())
+        }
+        #[cfg(windows)]
+        {
+            let pipe = pipe_windows::PersistentPipe::connect_path(path)?;
+            Ok(Self {
+                pipe,
+                next_id: 1,
+                root: path.to_path_buf(),
+            })
+        }
+    }
+
+    /// Returns the store root (or endpoint path when opened via [`Self::connect_path`])
+    /// associated with this connection.
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -505,6 +688,166 @@ impl PersistentClient {
     pub fn log(&mut self, params: &LogParams) -> Result<LogResult, ClientError> {
         self.call_method("log", params)
     }
+
+    /// Calls `reconcile_and_attribute`.
+    pub fn reconcile_and_attribute(
+        &mut self,
+        params: &ReconcileAndAttributeParams,
+    ) -> Result<ReconcileAndAttributeResult, ClientError> {
+        self.call_method("reconcile_and_attribute", params)
+    }
+
+    /// Calls `attribution_lease`.
+    pub fn attribution_lease(
+        &mut self,
+        params: &AttributionLeaseParams,
+    ) -> Result<AttributionLeaseResult, ClientError> {
+        self.call_method("attribution_lease", params)
+    }
+
+    /// Calls `undo_batch`.
+    pub fn undo_batch(
+        &mut self,
+        params: &UndoBatchParams,
+    ) -> Result<UndoBatchResult, ClientError> {
+        self.call_method("undo_batch", params)
+    }
+
+    /// Sends a `subscribe` request, verifies the initial [`Response`], and
+    /// transitions this connection into a streaming [`Subscriber`].
+    ///
+    /// Returns `Err(ClientError::Rpc(..))` when the server rejects the
+    /// subscription with an RPC error payload.
+    pub fn subscribe(
+        mut self,
+        params: &SubscribeParams,
+    ) -> Result<(Response, Subscriber), ClientError> {
+        let id = self.next_id;
+        self.next_id = self.next_id.checked_add(1).unwrap_or(1);
+        let request = Request::typed(id, "subscribe", params)?;
+        let response = self.call_raw(&request)?;
+        if let Some(ref rpc) = response.error {
+            return Err(ClientError::Rpc(rpc.clone()));
+        }
+        #[cfg(unix)]
+        let subscriber = Subscriber {
+            stream: self.stream,
+            read_buf: self.read_buf,
+            root: self.root,
+            closed: false,
+        };
+        #[cfg(windows)]
+        let subscriber = Subscriber {
+            pipe: self.pipe,
+            root: self.root,
+            closed: false,
+        };
+        Ok((response, subscriber))
+    }
+}
+
+/// Streaming NDJSON event reader transitioned from [`PersistentClient::subscribe`].
+pub struct Subscriber {
+    #[cfg(unix)]
+    stream: std::os::unix::net::UnixStream,
+    #[cfg(unix)]
+    read_buf: Vec<u8>,
+    #[cfg(windows)]
+    pipe: pipe_windows::PersistentPipe,
+    root: PathBuf,
+    closed: bool,
+}
+
+impl Subscriber {
+    /// Returns the root or endpoint path associated with this subscription.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Returns `true` once the subscription stream has reached EOF or closed.
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Reads the next [`StreamEvent`] frame from the subscription stream.
+    ///
+    /// - Returns `Ok(Some(event))` for each complete, version-matched frame.
+    /// - Returns `Ok(None)` when `timeout` expires (`WouldBlock` / `TimedOut`,
+    ///   leaving [`Self::is_closed`] as `false`) or on clean EOF between frames
+    ///   (setting [`Self::is_closed`] to `true`).
+    /// - Returns `Err(ClientError::Io(..))` on mid-frame truncated EOF, malformed
+    ///   or oversized frames, protocol version mismatch, or other transport errors.
+    pub fn next_event(
+        &mut self,
+        timeout: Option<Duration>,
+    ) -> Result<Option<StreamEvent>, ClientError> {
+        if self.closed {
+            return Ok(None);
+        }
+
+        let frame_res = {
+            #[cfg(unix)]
+            {
+                let (deadline, zero_timeout) = match timeout {
+                    Some(d) if d.is_zero() => (None, true),
+                    Some(d) => (Instant::now().checked_add(d), false),
+                    None => (None, false),
+                };
+                let mut reader = SubscriberUnixReader {
+                    stream: &mut self.stream,
+                    deadline,
+                    zero_timeout,
+                    configured_infinite: false,
+                };
+                read_frame_buffered_with_opt_deadline(&mut reader, &mut self.read_buf, deadline)
+            }
+            #[cfg(windows)]
+            {
+                self.pipe.read_frame_with_timeout(timeout)
+            }
+        };
+
+        match frame_res {
+            Ok(line) => Ok(Some(decode_stream_event_line(&line)?)),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                self.closed = true;
+                let clean_boundary = {
+                    #[cfg(unix)]
+                    {
+                        self.read_buf.is_empty()
+                    }
+                    #[cfg(windows)]
+                    {
+                        self.pipe.read_buf_is_empty()
+                    }
+                };
+                if clean_boundary {
+                    Ok(None)
+                } else {
+                    Err(ClientError::Io(err))
+                }
+            }
+            Err(err) => {
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                ) {
+                    self.closed = true;
+                }
+                Err(ClientError::Io(err))
+            }
+        }
+    }
 }
 
 /// Send one request to the daemon at `root` and read the response.
@@ -575,13 +918,22 @@ pub(crate) fn read_frame_with_deadline(
     deadline: Instant,
 ) -> io::Result<Vec<u8>> {
     let mut buf = Vec::new();
-    read_frame_buffered_with_deadline(reader, &mut buf, deadline)
+    read_frame_buffered_with_opt_deadline(reader, &mut buf, Some(deadline))
 }
 
+#[cfg(unix)]
 pub(crate) fn read_frame_buffered_with_deadline(
     reader: &mut impl Read,
     buf: &mut Vec<u8>,
     deadline: Instant,
+) -> io::Result<Vec<u8>> {
+    read_frame_buffered_with_opt_deadline(reader, buf, Some(deadline))
+}
+
+pub(crate) fn read_frame_buffered_with_opt_deadline(
+    reader: &mut impl Read,
+    buf: &mut Vec<u8>,
+    deadline: Option<Instant>,
 ) -> io::Result<Vec<u8>> {
     let mut chunk = [0u8; 8192];
     // Bytes of `buf` already scanned for a newline.
@@ -613,11 +965,13 @@ pub(crate) fn read_frame_buffered_with_deadline(
             ));
         }
         // Total frame budget, enforced across reads (slow-drip lockout).
-        if Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "control frame read exceeded the total deadline",
-            ));
+        if let Some(deadline) = deadline {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "control frame read exceeded the total deadline",
+                ));
+            }
         }
         let max_read = (MAX_FRAME_BYTES - buf.len()).min(chunk.len());
         let read = reader.read(&mut chunk[..max_read])?;
@@ -1109,6 +1463,345 @@ mod tests {
         let err4 = c4.call_raw(&Request::new(4, "status", serde_json::json!({}))).unwrap_err();
         assert_eq!(err4.kind(), io::ErrorKind::InvalidData);
         assert!(err4.to_string().contains("exceeds"));
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn hub_socket_path_resolution_matches_runtime_rules() {
+        let actual = hub_socket_path();
+        #[cfg(unix)]
+        {
+            assert!(actual.ends_with("hub-v2.sock"));
+            let uid = effective_uid();
+            assert_eq!(
+                hub_socket_path_unix(
+                    Some(std::ffi::OsStr::new("/run/user/1000")),
+                    Path::new("/tmp"),
+                    uid,
+                ),
+                PathBuf::from("/run/user/1000/sheaf/hub-v2.sock")
+            );
+            assert_eq!(
+                hub_socket_path_unix(
+                    Some(std::ffi::OsStr::new("relative/runtime")),
+                    Path::new("/tmp"),
+                    1042,
+                ),
+                PathBuf::from("/tmp/sheaf-1042/hub-v2.sock")
+            );
+            assert_eq!(
+                hub_socket_path_unix(Some(std::ffi::OsStr::new("")), Path::new("/tmp"), 1042),
+                PathBuf::from("/tmp/sheaf-1042/hub-v2.sock")
+            );
+            assert_eq!(
+                hub_socket_path_unix(None, Path::new("/tmp"), 1042),
+                PathBuf::from("/tmp/sheaf-1042/hub-v2.sock")
+            );
+        }
+        #[cfg(windows)]
+        {
+            assert!(actual.ends_with("hub-v2.endpoint"));
+            assert_eq!(
+                hub_socket_path_windows(
+                    Some(std::ffi::OsStr::new(r"C:\Users\alice\AppData\Local")),
+                    Path::new(r"C:\Temp"),
+                ),
+                PathBuf::from(r"C:\Users\alice\AppData\Local\sheaf\hub-v2.endpoint")
+            );
+            assert_eq!(
+                hub_socket_path_windows(None, Path::new(r"C:\Temp")),
+                PathBuf::from(r"C:\Temp\sheaf\hub-v2.endpoint")
+            );
+        }
+    }
+
+    #[test]
+    fn decode_stream_event_line_checks_version_and_bounds() {
+        let ev = StreamEvent {
+            version: PROTOCOL_VERSION,
+            event: "sheet_committed".into(),
+            root: Some("/repo".into()),
+            lsn: Some(7),
+            dropped: None,
+            data: serde_json::json!({"sheets": [7]}),
+        };
+        let mut wire = serde_json::to_vec(&ev).unwrap();
+        wire.push(b'\n');
+        assert_eq!(decode_stream_event_line(&wire).unwrap(), ev);
+
+        let foreign = br#"{"version":1,"event":"sheet_committed"}"#;
+        let err = decode_stream_event_line(foreign).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("protocol version mismatch"));
+
+        let foreign_different_schema = br#"{"version":99,"kind":"legacy"}"#;
+        let err = decode_stream_event_line(foreign_different_schema).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("protocol version mismatch"));
+
+        let empty_err = decode_stream_event_line(b"\n").unwrap_err();
+        assert_eq!(empty_err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn connect_path_serves_hub_and_phase_b_typed_wrappers() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub_sock = dir.path().join("sheaf").join("hub-v2.sock");
+        std::fs::create_dir_all(hub_sock.parent().unwrap()).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&hub_sock).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            loop {
+                let frame = match read_frame(&mut stream) {
+                    Ok(f) => f,
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                    Err(e) => panic!("unexpected read error: {e}"),
+                };
+                let req: Request = serde_json::from_slice(&frame).unwrap();
+                let resp = match req.method.as_str() {
+                    "hub_status" => Response::ok(req.id, serde_json::json!({"roots": ["/a"]})),
+                    "reconcile_and_attribute" => Response::ok(
+                        req.id,
+                        serde_json::json!({
+                            "root": "/a",
+                            "attributed_sheets": [10, 11],
+                            "attributed_paths": ["src/lib.rs"],
+                            "unmatched_paths": [],
+                            "deleted_paths": []
+                        }),
+                    ),
+                    "attribution_lease" => Response::ok(
+                        req.id,
+                        serde_json::json!({
+                            "root": "/a",
+                            "action": "begin",
+                            "lease_id": "lease-7",
+                            "active": true,
+                            "trusted": true,
+                            "actor": "agent/codex",
+                            "effective_actor": "agent/codex",
+                            "attributed_sheets": [],
+                            "ambiguous_paths": []
+                        }),
+                    ),
+                    "undo_batch" => Response::ok(
+                        req.id,
+                        serde_json::json!({
+                            "dry_run": false,
+                            "results": [{"root": "/a", "txn": 3}]
+                        }),
+                    ),
+                    other => Response::err(req.id, codes::METHOD_NOT_FOUND, other, None),
+                };
+                write_frame(&mut stream, &resp).unwrap();
+            }
+        });
+
+        let mut client = PersistentClient::connect_path(&hub_sock).unwrap();
+        assert_eq!(client.root(), hub_sock.as_path());
+
+        let hub_st: serde_json::Value = client
+            .call_method("hub_status", &HubStatusParams::default())
+            .unwrap();
+        assert_eq!(hub_st["roots"], serde_json::json!(["/a"]));
+
+        let rec_attr = client
+            .reconcile_and_attribute(&ReconcileAndAttributeParams::new(
+                "agent/codex",
+                vec![ExpectedWrite::new("src/lib.rs", "00ff")],
+            ))
+            .unwrap();
+        assert_eq!(rec_attr.attributed_sheets, vec![10, 11]);
+
+        let lease = client
+            .attribution_lease(&AttributionLeaseParams {
+                actor: Some("agent/codex".into()),
+                ..AttributionLeaseParams::new("begin")
+            })
+            .unwrap();
+        assert!(lease.active);
+        assert!(lease.trusted);
+        assert_eq!(lease.lease_id.as_deref(), Some("lease-7"));
+
+        let batch = client
+            .undo_batch(&UndoBatchParams::new(vec![UndoBatchOperation::new("/a")]))
+            .unwrap();
+        assert!(!batch.dry_run);
+        assert_eq!(batch.results.len(), 1);
+
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn subscriber_streams_events_handles_lagged_timeout_zero_and_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("hub-v2.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+
+        let (tx_ready, rx_ready) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let frame = read_frame(&mut stream).unwrap();
+            let req: Request = serde_json::from_slice(&frame).unwrap();
+            assert_eq!(req.method, "subscribe");
+
+            // Send initial Response + pipelined first event + lagged event in one write.
+            let resp = Response::ok(req.id, serde_json::json!({"subscribed": true}));
+            let ev1 = StreamEvent {
+                version: PROTOCOL_VERSION,
+                event: "sheet_committed".into(),
+                root: Some("/repo-a".into()),
+                lsn: Some(42),
+                dropped: None,
+                data: serde_json::json!({"sheets": [42]}),
+            };
+            let ev_lag = StreamEvent {
+                version: PROTOCOL_VERSION,
+                event: "lagged".into(),
+                root: None,
+                lsn: None,
+                dropped: Some(5),
+                data: serde_json::Value::Null,
+            };
+            let mut combined = Vec::new();
+            combined.extend_from_slice(&serde_json::to_vec(&resp).unwrap());
+            combined.push(b'\n');
+            combined.extend_from_slice(&serde_json::to_vec(&ev1).unwrap());
+            combined.push(b'\n');
+            combined.extend_from_slice(&serde_json::to_vec(&ev_lag).unwrap());
+            combined.push(b'\n');
+            stream.write_all(&combined).unwrap();
+            stream.flush().unwrap();
+
+            // Wait until client has observed timeouts, then send partial -> complete event, then EOF.
+            rx_ready.recv().unwrap();
+            stream.write_all(br#"{"version":2,"event":"reconciled""#).unwrap();
+            stream.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(60));
+            stream.write_all(br#","root":"/repo-a","lsn":43}"#).unwrap();
+            stream.write_all(b"\n").unwrap();
+            stream.flush().unwrap();
+            drop(stream);
+        });
+
+        let client = PersistentClient::connect_path(&sock).unwrap();
+        let (resp, mut sub) = client
+            .subscribe(&SubscribeParams {
+                roots: Some(vec!["/repo-a".into()]),
+                events: None,
+                since_lsn: Some(40),
+            })
+            .unwrap();
+        assert_eq!(resp.result.unwrap()["subscribed"], serde_json::json!(true));
+        assert!(!sub.is_closed());
+
+        // Pipelined event 1 and lagged event 2 are preserved from PersistentClient's read_buf.
+        let first = sub.next_event(Some(Duration::ZERO)).unwrap().unwrap();
+        assert_eq!(first.event, "sheet_committed");
+        assert_eq!(first.lsn, Some(42));
+
+        let second = sub.next_event(Some(Duration::ZERO)).unwrap().unwrap();
+        assert_eq!(second.event, "lagged");
+        assert_eq!(second.dropped, Some(5));
+
+        // Zero timeout and short timeout when idle return Ok(None) without closing.
+        assert_eq!(sub.next_event(Some(Duration::ZERO)).unwrap(), None);
+        assert!(!sub.is_closed());
+        assert_eq!(
+            sub.next_event(Some(Duration::from_millis(25))).unwrap(),
+            None
+        );
+        assert!(!sub.is_closed());
+
+        // Trigger partial write + timeout + completion, then clean EOF.
+        tx_ready.send(()).unwrap();
+        assert_eq!(
+            sub.next_event(Some(Duration::from_millis(25))).unwrap(),
+            None
+        );
+        assert!(!sub.is_closed());
+
+        let third = sub.next_event(Some(Duration::from_secs(2))).unwrap().unwrap();
+        assert_eq!(third.event, "reconciled");
+        assert_eq!(third.lsn, Some(43));
+
+        // Clean EOF returns Ok(None) and sets is_closed().
+        assert_eq!(sub.next_event(None).unwrap(), None);
+        assert!(sub.is_closed());
+        // Subsequent polls remain Ok(None).
+        assert_eq!(sub.next_event(None).unwrap(), None);
+
+        server.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn subscriber_rejects_rpc_error_version_mismatch_and_truncated_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("hub-v2.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+
+        let server = std::thread::spawn(move || {
+            // Connection 1: subscribe RPC error.
+            {
+                let (mut s, _) = listener.accept().unwrap();
+                let frame = read_frame(&mut s).unwrap();
+                let req: Request = serde_json::from_slice(&frame).unwrap();
+                write_frame(
+                    &mut s,
+                    &Response::err(req.id, codes::INVALID_PARAMS, "bad filter", None),
+                )
+                .unwrap();
+            }
+            // Connection 2: ok response, then bad version event.
+            {
+                let (mut s, _) = listener.accept().unwrap();
+                let frame = read_frame(&mut s).unwrap();
+                let req: Request = serde_json::from_slice(&frame).unwrap();
+                write_frame(&mut s, &Response::ok(req.id, serde_json::json!({}))).unwrap();
+                s.write_all(br#"{"version":1,"event":"bad"}"#).unwrap();
+                s.write_all(b"\n").unwrap();
+                s.flush().unwrap();
+            }
+            // Connection 3: ok response, then truncated mid-frame EOF.
+            {
+                let (mut s, _) = listener.accept().unwrap();
+                let frame = read_frame(&mut s).unwrap();
+                let req: Request = serde_json::from_slice(&frame).unwrap();
+                write_frame(&mut s, &Response::ok(req.id, serde_json::json!({}))).unwrap();
+                s.write_all(br#"{"version":2,"event":"trunc"#).unwrap();
+                s.flush().unwrap();
+                drop(s);
+            }
+        });
+
+        let c1 = PersistentClient::connect_path(&sock).unwrap();
+        let err1 = c1.subscribe(&SubscribeParams::default()).err().unwrap();
+        assert!(matches!(err1, ClientError::Rpc(ref r) if r.code == codes::INVALID_PARAMS));
+
+        let c2 = PersistentClient::connect_path(&sock).unwrap();
+        let (_resp2, mut sub2) = c2.subscribe(&SubscribeParams::default()).unwrap();
+        let err2 = sub2.next_event(Some(Duration::from_secs(1))).unwrap_err();
+        assert!(matches!(
+            err2,
+            ClientError::Io(ref e)
+                if e.kind() == io::ErrorKind::InvalidData
+                    && e.to_string().contains("protocol version mismatch")
+        ));
+
+        let c3 = PersistentClient::connect_path(&sock).unwrap();
+        let (_resp3, mut sub3) = c3.subscribe(&SubscribeParams::default()).unwrap();
+        let err3 = sub3.next_event(Some(Duration::from_secs(1))).unwrap_err();
+        assert!(matches!(
+            err3,
+            ClientError::Io(ref e) if e.kind() == io::ErrorKind::UnexpectedEof
+        ));
+        assert!(sub3.is_closed());
 
         server.join().unwrap();
     }

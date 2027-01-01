@@ -163,7 +163,7 @@ pub fn hazard_json_with_timeline(
             if let Some(file) = tl.sheet_file(sid) {
                 if let Some(dag) = tl.file_dag(file) {
                     if let Some(sheet) = dag.get(sid) {
-                        if let Some(name) = tl.actors().name(sheet.actor) {
+                        if let Some(name) = tl.actors().name(tl.sheet_effective_actor(sheet)) {
                             names.insert(name.to_owned());
                         }
                     }
