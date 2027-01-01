@@ -17,6 +17,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Resolved session attribution for a process.
@@ -49,10 +50,18 @@ const ENV_CACHE_MAX: usize = 256;
 /// on every single `open()`.
 const PID_VERIFY_TTL: Duration = Duration::from_millis(500);
 
+#[derive(Debug)]
+struct CachedAttr {
+    starttime: u64,
+    attr: Attribution,
+    session_arc: Option<Arc<str>>,
+    checked_at: Instant,
+}
+
 /// PID-start-time keyed attribution cache.
 #[derive(Debug, Default)]
 pub struct AttributionCache {
-    entries: HashMap<u32, (u64, Attribution, Instant)>,
+    entries: HashMap<u32, CachedAttr>,
     order: Vec<u32>,
 }
 
@@ -68,13 +77,49 @@ impl AttributionCache {
             return Some(Attribution::default());
         }
         let now = Instant::now();
-        self.entries.get(&pid).and_then(|(_, attr, checked_at)| {
-            if now.duration_since(*checked_at) < PID_VERIFY_TTL {
-                Some(attr.clone())
+        self.entries.get(&pid).and_then(|e| {
+            if now.duration_since(e.checked_at) < PID_VERIFY_TTL {
+                Some(e.attr.clone())
             } else {
                 None
             }
         })
+    }
+
+    /// Zero-allocation read-only lookup of the session key (`Arc<str>`) for
+    /// hot `O_RDONLY` paths holding a shared `RwLock`.
+    /// Returns `Some(session_opt)` on cache hit, `None` when a `/proc` refresh
+    /// is needed.
+    pub fn get_session_fresh(&self, pid: u32) -> Option<Option<Arc<str>>> {
+        if pid == 0 {
+            return Some(None);
+        }
+        let now = Instant::now();
+        self.entries.get(&pid).and_then(|e| {
+            if now.duration_since(e.checked_at) < PID_VERIFY_TTL {
+                Some(e.session_arc.clone())
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Resolve and cache `pid`, returning the shared `Arc<str>` session key
+    /// without cloning `Attribution` strings on hot read paths.
+    pub fn session_arc(&mut self, pid: u32) -> Option<Arc<str>> {
+        if pid == 0 {
+            return None;
+        }
+        let now = Instant::now();
+        if let Some(e) = self.entries.get(&pid) {
+            if now.duration_since(e.checked_at) < PID_VERIFY_TTL {
+                return e.session_arc.clone();
+            }
+        }
+        let _ = self.attribute(pid);
+        self.entries
+            .get(&pid)
+            .and_then(|e| e.session_arc.clone())
     }
 
     /// Attribute `pid`, reading `/proc` only when the cache cannot serve.
@@ -84,9 +129,9 @@ impl AttributionCache {
             return Attribution::default();
         }
         let now = Instant::now();
-        if let Some((_, attr, checked_at)) = self.entries.get(&pid) {
-            if now.duration_since(*checked_at) < PID_VERIFY_TTL {
-                return attr.clone();
+        if let Some(e) = self.entries.get(&pid) {
+            if now.duration_since(e.checked_at) < PID_VERIFY_TTL {
+                return e.attr.clone();
             }
         }
         let starttime = match proc_starttime(pid) {
@@ -94,10 +139,10 @@ impl AttributionCache {
             // PID vanished or unreadable: unknown, and do not cache.
             None => return Attribution::default(),
         };
-        if let Some((s, attr, checked_at)) = self.entries.get_mut(&pid) {
-            if *s == starttime {
-                *checked_at = now;
-                return attr.clone();
+        if let Some(e) = self.entries.get_mut(&pid) {
+            if e.starttime == starttime {
+                e.checked_at = now;
+                return e.attr.clone();
             }
             // PID was reused: drop the stale entry.
             self.entries.remove(&pid);
@@ -111,7 +156,16 @@ impl AttributionCache {
             // The actor stays unknown.
             attr.session = Some(format!("pid:{pid}:{starttime}"));
         }
-        self.entries.insert(pid, (starttime, attr.clone(), now));
+        let session_arc = attr.session.as_deref().map(Arc::<str>::from);
+        self.entries.insert(
+            pid,
+            CachedAttr {
+                starttime,
+                attr: attr.clone(),
+                session_arc,
+                checked_at: now,
+            },
+        );
         self.order.push(pid);
         while self.order.len() > ENV_CACHE_MAX {
             if let Some(old) = self.order.first().copied() {
