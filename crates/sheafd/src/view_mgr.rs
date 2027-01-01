@@ -396,7 +396,9 @@ pub fn all_views_history(records: &[WalRecord]) -> Vec<ViewHistoryEntry> {
                 root,
             } => {
                 let root_path = PathBuf::from(root);
-                let git_mode = infer_git_mode_from_disk(&root_path);
+                // Defer `infer_git_mode_from_disk` until after the WAL pass so
+                // dropped views and modern `ViewMeta`-backed views never hit disk.
+                let git_mode = ViewGitMode::StubBoundary;
                 let meta = ViewMeta {
                     id: *view,
                     view_uid: format!("legacy-{view}"),
@@ -411,7 +413,7 @@ pub fn all_views_history(records: &[WalRecord]) -> Vec<ViewHistoryEntry> {
                     purpose: None,
                     is_legacy_unowned: true,
                     git_mode,
-                    git_worktree_requested: git_mode == ViewGitMode::LinkedWorktree,
+                    git_worktree_requested: false,
                     git_fallback_reason: None,
                     created_at_ns: 0,
                     last_activity_ns: 0,
@@ -494,6 +496,13 @@ pub fn all_views_history(records: &[WalRecord]) -> Vec<ViewHistoryEntry> {
                 }
             }
             _ => {}
+        }
+    }
+    for entry in &mut entries {
+        if entry.active && entry.meta.is_legacy_unowned {
+            let git_mode = infer_git_mode_from_disk(&entry.meta.root);
+            entry.meta.git_mode = git_mode;
+            entry.meta.git_worktree_requested = git_mode == ViewGitMode::LinkedWorktree;
         }
     }
     entries
@@ -7850,5 +7859,77 @@ mod tests {
             !restored_lower.exists(),
             "restored lower snapshot must be GC'd when ov-0 drops"
         );
+    }
+
+    #[test]
+    fn all_views_history_skips_disk_probe_for_dropped_and_meta_views() {
+        let dir = TempDir::new().unwrap();
+        let dropped_root = dir.path().join("dropped-view");
+        fs::create_dir_all(&dropped_root).unwrap();
+        // Place a linked-worktree-like `.git` file in the dropped view dir;
+        // `all_views_history` must NOT read it because the view was dropped.
+        fs::write(dropped_root.join(".git"), "gitdir: /some/worktree\n").unwrap();
+
+        let modern_root = dir.path().join("modern-view");
+        fs::create_dir_all(&modern_root).unwrap();
+        fs::write(modern_root.join(".git"), "gitdir: /some/worktree\n").unwrap();
+
+        let records = vec![
+            WalRecord {
+                lsn: 1,
+                record: Record::ViewSpawn {
+                    view: 1,
+                    name: "dropped".to_owned(),
+                    parent: 0,
+                    at_lsn: 0,
+                    root: dropped_root.display().to_string(),
+                },
+            },
+            WalRecord {
+                lsn: 2,
+                record: Record::ViewDrop {
+                    view: 1,
+                    name: "dropped".to_owned(),
+                },
+            },
+            WalRecord {
+                lsn: 3,
+                record: Record::ViewSpawn {
+                    view: 2,
+                    name: "modern".to_owned(),
+                    parent: 0,
+                    at_lsn: 0,
+                    root: modern_root.display().to_string(),
+                },
+            },
+            WalRecord {
+                lsn: 4,
+                record: Record::ViewMeta(ViewMetaRecord {
+                    view: 2,
+                    view_uid: "uid-2".to_owned(),
+                    name: "modern".to_owned(),
+                    owner_session: None,
+                    owner_actor: None,
+                    owner_pid: None,
+                    policy: ViewPolicy::Temporary,
+                    purpose: None,
+                    git_mode: ViewGitMode::StubBoundary,
+                    git_worktree_requested: false,
+                    git_fallback_reason: None,
+                    created_at_ns: 1,
+                    last_activity_ns: 1,
+                    delegated_workers: Vec::new(),
+                    last_verification: None,
+                    lifecycle_state: ViewLifecycleState::Active,
+                }),
+            },
+        ];
+
+        let history = all_views_history(&records);
+        assert_eq!(history.len(), 2);
+        assert!(!history[0].active);
+        assert_eq!(history[0].meta.git_mode, ViewGitMode::StubBoundary);
+        assert!(history[1].active);
+        assert_eq!(history[1].meta.git_mode, ViewGitMode::StubBoundary);
     }
 }

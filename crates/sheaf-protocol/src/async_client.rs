@@ -74,8 +74,19 @@ impl AsyncClient {
     /// Enforces [`DEADLINE`] per call, [`MAX_FRAME_BYTES`], [`crate::PROTOCOL_VERSION`],
     /// and matching `response.id == request.id`.
     pub async fn call_raw(&mut self, request: &Request) -> io::Result<Response> {
+        self.call_raw_with_timeout(request, DEADLINE).await
+    }
+
+    /// Sends one raw [`Request`] over the persistent connection with an explicit
+    /// per-call timeout and reads its [`Response`].
+    pub async fn call_raw_with_timeout(
+        &mut self,
+        request: &Request,
+        budget: Duration,
+    ) -> io::Result<Response> {
+        let budget = budget.max(Duration::from_millis(1));
         let wire = encode_request_line(request)?;
-        let deadline = Instant::now() + DEADLINE;
+        let deadline = Instant::now() + budget;
 
         timeout_at(deadline, async {
             self.stream.write_all(&wire).await?;
@@ -88,7 +99,7 @@ impl AsyncClient {
                 io::ErrorKind::TimedOut,
                 format!(
                     "control request write timed out after {}s",
-                    DEADLINE.as_secs()
+                    budget.as_secs()
                 ),
             )
         })??;

@@ -30,6 +30,7 @@ use sheaf_core::ids::{FileId, Lsn, SheetId, ViewId};
 use sheaf_core::mask::Mask;
 use sheaf_core::sheet::{ContentKind, PosOp, SheetFlags, SheetPayload};
 use sheaf_core::timeline::Timeline;
+use sheaf_store::record::Record;
 use sheaf_store::wal::WalRecord;
 
 use crate::error::root_json;
@@ -133,25 +134,94 @@ impl TrigramIndex {
         self.live_file_trigrams.retain(|&(v, _), _| v != view);
     }
 
-    /// Builds or refreshes the index up to `timeline.last_lsn()`.
-    pub fn sync(&mut self, generation_id: u64, timeline: &Timeline, blobs: &dyn BlobSource) {
-        if self.generation_id != generation_id || self.indexed_lsn > timeline.last_lsn() {
+    /// Builds or incrementally refreshes the index up to `timeline.last_lsn()`.
+    ///
+    /// When `indexed_lsn > 0`, only WAL records newer than `indexed_lsn` are
+    /// inspected to re-index changed `(view, file)` pairs (falling back to a
+    /// full rebuild on generation mismatch, compaction, or re-genesis).
+    pub fn sync(
+        &mut self,
+        generation_id: u64,
+        timeline: &Timeline,
+        records: &[WalRecord],
+        blobs: &dyn BlobSource,
+    ) {
+        let target_lsn = timeline.last_lsn();
+        if self.generation_id != generation_id || self.indexed_lsn > target_lsn {
             *self = TrigramIndex::new(generation_id);
         }
-        if self.indexed_lsn == timeline.last_lsn() && !self.live.is_empty() {
+        if self.indexed_lsn == target_lsn
+            && (self.indexed_lsn > 0 || timeline.file_ids().next().is_none())
+        {
             return;
         }
 
+        let can_incremental = self.indexed_lsn > 0
+            && records.last().is_some_and(|r| r.lsn >= target_lsn);
+        if can_incremental {
+            let start = records.partition_point(|r| r.lsn <= self.indexed_lsn);
+            let mut full_rebuild = false;
+            let mut dirty_pairs: BTreeSet<(ViewId, FileId)> = BTreeSet::new();
+            let mut dropped_views: BTreeSet<ViewId> = BTreeSet::new();
+            let mut new_sheets: Vec<&sheaf_core::sheet::Sheet> = Vec::new();
+            for entry in &records[start..] {
+                match &entry.record {
+                    Record::Compact { .. } | Record::Regenesis { .. } => {
+                        full_rebuild = true;
+                        break;
+                    }
+                    Record::Sheet(sheet) => {
+                        new_sheets.push(sheet);
+                        dirty_pairs.insert((0, sheet.file_id));
+                    }
+                    Record::MaskTransition { view, file, .. } => {
+                        dirty_pairs.insert((*view, *file));
+                    }
+                    Record::ViewSpawn { view, .. } => {
+                        dropped_views.remove(view);
+                        for file in timeline.file_ids() {
+                            dirty_pairs.insert((*view, file));
+                        }
+                    }
+                    Record::ViewDrop { view, .. } => {
+                        dropped_views.insert(*view);
+                    }
+                    _ => {}
+                }
+            }
+            if !full_rebuild {
+                for view in &dropped_views {
+                    self.drop_view(*view);
+                }
+                for sheet in new_sheets {
+                    self.index_sheet_inserted(sheet.file_id, sheet, blobs);
+                }
+                let active_views: BTreeSet<ViewId> = timeline.view_ids().collect();
+                for (view, file) in dirty_pairs {
+                    if dropped_views.contains(&view) || !active_views.contains(&view) {
+                        continue;
+                    }
+                    self.reindex_live_pair(timeline, view, file, blobs);
+                }
+                self.indexed_lsn = target_lsn;
+                return;
+            }
+            *self = TrigramIndex::new(generation_id);
+        }
+
+        self.sync_full(generation_id, timeline, blobs);
+    }
+
+    fn sync_full(&mut self, generation_id: u64, timeline: &Timeline, blobs: &dyn BlobSource) {
+        self.generation_id = generation_id;
         let views: Vec<ViewId> = timeline.view_ids().collect();
         let files: Vec<FileId> = timeline.file_ids().collect();
 
-        // Update live and ever sets for all views and files.
         for &view in &views {
             for &file in &files {
                 let Some(dag) = timeline.file_dag(file) else {
                     continue;
                 };
-                // Index inserted-text corpus for sheets newer than indexed_lsn.
                 if view == 0 {
                     for sheet in dag.iter() {
                         if sheet.id > self.indexed_lsn {
@@ -159,22 +229,54 @@ impl TrigramIndex {
                         }
                     }
                 }
-                let mask = timeline.mask(view, file).unwrap_or_default();
-                if mask.is_empty() {
-                    self.update_live_file(view, file, &[]);
-                    continue;
-                }
-                if let Ok(resolved) = timeline.resolve_mask(file, &mask, blobs) {
-                    if matches!(resolved.kind, ContentKind::Text | ContentKind::Symlink) {
-                        let tris = extract_trigrams(&resolved.bytes);
-                        self.update_live_file(view, file, &tris);
-                    } else {
-                        self.update_live_file(view, file, &[]);
-                    }
-                }
+                self.reindex_live_pair(timeline, view, file, blobs);
             }
         }
         self.indexed_lsn = timeline.last_lsn();
+    }
+
+    /// Indexes one `(view, file)` live pair during chunked cold-build warm-up.
+    pub(crate) fn index_pair_for_warmup(
+        &mut self,
+        timeline: &Timeline,
+        view: ViewId,
+        file: FileId,
+        blobs: &dyn BlobSource,
+    ) {
+        if view == 0 {
+            if let Some(dag) = timeline.file_dag(file) {
+                for sheet in dag.iter() {
+                    self.index_sheet_inserted(file, sheet, blobs);
+                }
+            }
+        }
+        self.reindex_live_pair(timeline, view, file, blobs);
+    }
+
+    fn reindex_live_pair(
+        &mut self,
+        timeline: &Timeline,
+        view: ViewId,
+        file: FileId,
+        blobs: &dyn BlobSource,
+    ) {
+        if timeline.file_dag(file).is_none() {
+            self.update_live_file(view, file, &[]);
+            return;
+        }
+        let mask = timeline.mask(view, file).unwrap_or_default();
+        if mask.is_empty() {
+            self.update_live_file(view, file, &[]);
+            return;
+        }
+        if let Ok(resolved) = timeline.resolve_mask(file, &mask, blobs) {
+            if matches!(resolved.kind, ContentKind::Text | ContentKind::Symlink) {
+                let tris = extract_trigrams(&resolved.bytes);
+                self.update_live_file(view, file, &tris);
+            } else {
+                self.update_live_file(view, file, &[]);
+            }
+        }
     }
 
     fn update_live_file(&mut self, view: ViewId, file: FileId, new_tris: &[u32]) {
@@ -345,9 +447,11 @@ pub fn execute_grep(
         None => None,
     };
 
-    // Keep index synchronized before Phase 1 recall.
-    let was_lagging = index.indexed_lsn < timeline.last_lsn();
-    index.sync(generation_id, timeline, blobs);
+    // Keep index synchronized before Phase 1 recall, then check lag *after*
+    // sync so a freshly synced index immediately narrows Phase 2 candidates
+    // instead of scanning every file in the repo a second time.
+    index.sync(generation_id, timeline, records, blobs);
+    let is_lagging = index.indexed_lsn < timeline.last_lsn();
 
     let search_historical = query.undone
         || query.history
@@ -361,7 +465,7 @@ pub fn execute_grep(
         search_historical,
         query.all_views,
     ) {
-        Some(bm) if !was_lagging => bm.iter().map(u64::from).collect(),
+        Some(bm) if !is_lagging => bm.iter().map(u64::from).collect(),
         _ => timeline.file_ids().collect(),
     };
 
@@ -1076,5 +1180,148 @@ mod tests {
         )
         .unwrap();
         assert_eq!(unknown_res["count"], 0);
+    }
+
+    #[test]
+    fn incremental_sync_and_post_sync_candidates_work_without_double_scan() {
+        use sheaf_core::blob::MemBlobs;
+        use sheaf_core::timeline::PlanCtx;
+        use sheaf_store::wal::WalRecord;
+
+        let mut blobs = MemBlobs::default();
+        let mut tl = Timeline::new();
+        let actor = tl.intern_actor("agent");
+        let a = RelPath::new("a.rs").unwrap();
+        let b = RelPath::new("b.rs").unwrap();
+
+        let mut records = Vec::new();
+        for (rel, body) in [
+            (&a, b"fn alpha_token() {}\n".as_slice()),
+            (&b, b"fn beta_token() {}\n".as_slice()),
+        ] {
+            let p = {
+                let ctx = PlanCtx::new(tl.last_lsn() + 1).with_blobs(&blobs);
+                tl.plan_capture(0, rel, body, false, 0o644, actor, None, None, &ctx)
+                    .unwrap()
+            };
+            for (h, bytes) in &p.blobs {
+                blobs.0.insert(*h, bytes.clone());
+            }
+            for d in &p.dirops {
+                records.push(WalRecord {
+                    lsn: d.id,
+                    record: Record::DirOp(d.clone()),
+                });
+            }
+            for s in &p.sheets {
+                records.push(WalRecord {
+                    lsn: s.id,
+                    record: Record::Sheet(s.clone()),
+                });
+            }
+            let lsn = p.plan.id;
+            for fp in &p.plan.files {
+                records.push(WalRecord {
+                    lsn,
+                    record: Record::MaskTransition {
+                        view: 0,
+                        file: fp.file,
+                        on: fp.on.iter().copied().collect(),
+                        off: fp.off.iter().copied().collect(),
+                        txn: Some(lsn),
+                    },
+                });
+            }
+            tl.commit_planned(p, &blobs).unwrap();
+        }
+        records.sort_by_key(|r| r.lsn);
+
+        let mut view_names = BTreeMap::new();
+        view_names.insert(0, "main".to_owned());
+        let mut idx = TrigramIndex::new(1);
+
+        // Cold grep must sync and immediately return matching candidate in one pass.
+        let r1 = execute_grep(
+            Path::new("/repo"),
+            &tl,
+            &records,
+            &blobs,
+            &mut idx,
+            1,
+            &GrepQuery {
+                pattern: "alpha_token".to_owned(),
+                ..GrepQuery::default()
+            },
+            &view_names,
+        )
+        .unwrap();
+        assert_eq!(r1["count"], 1);
+        let lsn_after_initial = idx.indexed_lsn;
+        assert_eq!(lsn_after_initial, tl.last_lsn());
+
+        // Modify only b.rs; incremental sync should update b.rs while preserving a.rs.
+        let p3 = {
+            let ctx = PlanCtx::new(tl.last_lsn() + 1).with_blobs(&blobs);
+            tl.plan_capture(0, &b, b"fn gamma_token() {}\n", false, 0o644, actor, None, None, &ctx)
+                .unwrap()
+        };
+        for (h, bytes) in &p3.blobs {
+            blobs.0.insert(*h, bytes.clone());
+        }
+        for s in &p3.sheets {
+            records.push(WalRecord {
+                lsn: s.id,
+                record: Record::Sheet(s.clone()),
+            });
+        }
+        let lsn = p3.plan.id;
+        for fp in &p3.plan.files {
+            records.push(WalRecord {
+                lsn,
+                record: Record::MaskTransition {
+                    view: 0,
+                    file: fp.file,
+                    on: fp.on.iter().copied().collect(),
+                    off: fp.off.iter().copied().collect(),
+                    txn: Some(lsn),
+                },
+            });
+        }
+        tl.commit_planned(p3, &blobs).unwrap();
+        records.sort_by_key(|r| r.lsn);
+
+        let r2 = execute_grep(
+            Path::new("/repo"),
+            &tl,
+            &records,
+            &blobs,
+            &mut idx,
+            1,
+            &GrepQuery {
+                pattern: "gamma_token".to_owned(),
+                ..GrepQuery::default()
+            },
+            &view_names,
+        )
+        .unwrap();
+        assert_eq!(r2["count"], 1);
+        assert_eq!(r2["matches"][0]["path"], "b.rs");
+        assert!(idx.indexed_lsn > lsn_after_initial);
+
+        let r3 = execute_grep(
+            Path::new("/repo"),
+            &tl,
+            &records,
+            &blobs,
+            &mut idx,
+            1,
+            &GrepQuery {
+                pattern: "beta_token".to_owned(),
+                ..GrepQuery::default()
+            },
+            &view_names,
+        )
+        .unwrap();
+        assert_eq!(r3["count"], 0);
     }
 }

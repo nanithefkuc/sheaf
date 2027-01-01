@@ -37,7 +37,10 @@ use crate::error::CliError;
 const DEFAULT_LOG_LIMIT: usize = 200;
 const MAX_LOG_LIMIT: usize = 10_000;
 const MAX_DIFF_FILES: usize = 2_000;
-const MAX_DIFF_TEXT_BYTES: i64 = 4 * 1024 * 1024;
+const MAX_DIFF_TEXT_BYTES: i64 = 256 * 1024;
+const MAX_DIFF_UNIFIED_BYTES: i64 = 512 * 1024;
+const MAX_DIFF_TOTAL_BYTES: usize = 768 * 1024;
+const MAX_OMITTED_DIFF_PATHS: usize = 200;
 
 /// Serve one read-only method from the store's read-only facade.
 pub fn serve(root: &Path, method: &str, params: &Value) -> Result<Value, CliError> {
@@ -578,23 +581,29 @@ fn diff(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, Cli
                 .map_err(|err| CliError::new("invalid_params", format!("invalid diff path: {err}")))?,
         ),
     };
+    let include_unchanged = params
+        .get("include_unchanged")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let include_content = params
+        .get("include_content")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
     let paths = timeline
         .path_state(0)
         .map_err(|err| CliError::new("store", format!("path state unavailable: {err}")))?;
     let mut files = Vec::new();
-    let mut text_budget = MAX_DIFF_TEXT_BYTES;
-    let mut diff_budget = MAX_DIFF_TEXT_BYTES;
+    let mut omitted_paths = Vec::new();
+    let mut omitted_count: usize = 0;
+    let mut text_budget: i64 = if include_content {
+        MAX_DIFF_TEXT_BYTES
+    } else {
+        0
+    };
+    let mut diff_budget: i64 = MAX_DIFF_UNIFIED_BYTES;
+    let mut total_bytes: usize = 0;
     let mut truncated = false;
     for file in timeline.file_ids() {
-        if files.len() >= MAX_DIFF_FILES {
-            truncated = true;
-            break;
-        }
-        let before = project_at(store, file, from)?;
-        let after = project_at(store, file, to)?;
-        if before.is_none() && after.is_none() {
-            continue;
-        }
         let path_str = paths.path_of(file).map(|path| path.as_str());
         if let Some(filter) = &filter {
             let under = paths.path_of(file).is_some_and(|path| path.starts_with(filter));
@@ -602,7 +611,30 @@ fn diff(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, Cli
                 continue;
             }
         }
+        if !include_unchanged {
+            let from_mask = timeline.mask_at(0, file, from).unwrap_or_default();
+            let to_mask = timeline.mask_at(0, file, to).unwrap_or_default();
+            if from_mask == to_mask {
+                continue;
+            }
+        }
+        let before = project_at(store, file, from)?;
+        let after = project_at(store, file, to)?;
+        if before.is_none() && after.is_none() {
+            continue;
+        }
         let changed = before != after;
+        if !changed && !include_unchanged {
+            continue;
+        }
+        if files.len() >= MAX_DIFF_FILES || total_bytes >= MAX_DIFF_TOTAL_BYTES {
+            truncated = true;
+            omitted_count += 1;
+            if omitted_paths.len() < MAX_OMITTED_DIFF_PATHS {
+                omitted_paths.push(path_str.map(|p| json!(p)).unwrap_or(Value::Null));
+            }
+            continue;
+        }
         let unified = if changed {
             views::unified_diff(
                 path_str.unwrap_or("<unlinked>"),
@@ -613,22 +645,37 @@ fn diff(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, Cli
         } else {
             None
         };
-        files.push(json!({
+        let entry = json!({
             "path": path_str.map(|p| json!(p)).unwrap_or(Value::Null),
             "file_id": file,
             "changed": changed,
-            "before": views::image_json(before.as_ref(), &mut text_budget),
-            "after": views::image_json(after.as_ref(), &mut text_budget),
+            "before": if include_content {
+                views::image_json(before.as_ref(), &mut text_budget)
+            } else {
+                Value::Null
+            },
+            "after": if include_content {
+                views::image_json(after.as_ref(), &mut text_budget)
+            } else {
+                Value::Null
+            },
             "unified_diff": unified,
-        }));
+        });
+        total_bytes += serde_json::to_vec(&entry).map(|v| v.len()).unwrap_or(0);
+        files.push(entry);
     }
-    Ok(json!({
+    let mut out = json!({
         "root": sheafd::error::root_json(root),
         "from": from,
         "to": to,
         "files": files,
         "truncated": truncated,
-    }))
+    });
+    if truncated {
+        out["omitted_count"] = json!(omitted_count);
+        out["omitted_paths"] = json!(omitted_paths);
+    }
+    Ok(out)
 }
 
 /// The projection of `file` at `lsn` (empty mask -> absent), exactly as the
@@ -1158,5 +1205,68 @@ mod tests {
             .expect("unfolded chapter");
         assert_eq!(ch_exp["collapsed"], json!(true));
         assert_eq!(ch_exp["commit_sha"], json!(commit_sha));
+    }
+
+    #[test]
+    fn offline_diff_skips_unchanged_and_honors_include_flags() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let mut store = Store::init(Arc::new(RealFs), root.to_path_buf()).unwrap();
+        let actor = store.intern_actor("agent").unwrap();
+
+        for (p, body) in [
+            ("u1.txt", b"stay 1\n".as_slice()),
+            ("u2.txt", b"stay 2\n".as_slice()),
+            ("c.txt", b"v1\n".as_slice()),
+        ] {
+            let ctx = store.plan_ctx();
+            let rel = RelPath::new(p).unwrap();
+            let planned = store
+                .timeline()
+                .plan_capture(0, &rel, body, false, 0o644, actor, None, None, &ctx)
+                .unwrap();
+            store.commit(planned).unwrap();
+        }
+        let from_lsn = store.timeline().last_lsn();
+        let ctx = store.plan_ctx();
+        let planned = store
+            .timeline()
+            .plan_capture(
+                0,
+                &RelPath::new("c.txt").unwrap(),
+                b"v2\n",
+                false,
+                0o644,
+                actor,
+                None,
+                None,
+                &ctx,
+            )
+            .unwrap();
+        store.commit(planned).unwrap();
+        drop(store);
+
+        let ro = Store::open_read_only(Arc::new(RealFs), root.to_path_buf()).unwrap();
+        let def = diff(&ro, root, &json!({ "from": from_lsn, "to": "@" }))
+            .unwrap_or_else(|e| panic!("{}: {}", e.code, e.message));
+        assert_eq!(def["files"].as_array().unwrap().len(), 1);
+        assert_eq!(def["files"][0]["path"], "c.txt");
+
+        let inc = diff(
+            &ro,
+            root,
+            &json!({ "from": from_lsn, "to": "@", "include_unchanged": true }),
+        )
+        .unwrap_or_else(|e| panic!("{}: {}", e.code, e.message));
+        assert_eq!(inc["files"].as_array().unwrap().len(), 3);
+
+        let no_content = diff(
+            &ro,
+            root,
+            &json!({ "from": from_lsn, "to": "@", "include_content": false }),
+        )
+        .unwrap_or_else(|e| panic!("{}: {}", e.code, e.message));
+        assert!(no_content["files"][0]["before"].is_null());
+        assert!(no_content["files"][0]["after"].is_null());
     }
 }

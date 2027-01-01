@@ -398,6 +398,9 @@ pub struct Timeline {
     /// destroyed their members, so the group is never silently aliased and
     /// its future operations refuse.
     expired_op_groups: BTreeMap<OpGroupId, u64>,
+    /// Files that contain at least one `SheetFlags::CONFLICT` Sheet in their
+    /// DAG (keeps `open_conflicts()` O(1) when the repository is conflict-free).
+    conflict_files: BTreeSet<FileId>,
     /// Monotonic counter used to stamp `FileState::last_touch` for LRU tree
     /// eviction.
     access_clock: AtomicU64,
@@ -438,6 +441,7 @@ impl Clone for Timeline {
             op_groups: self.op_groups.clone(),
             op_group_index: self.op_group_index.clone(),
             expired_op_groups: self.expired_op_groups.clone(),
+            conflict_files: self.conflict_files.clone(),
             access_clock: AtomicU64::new(self.access_clock.load(Ordering::Relaxed)),
             dir_op_actors: self.dir_op_actors.clone(),
             sheet_annotation_actors: self.sheet_annotation_actors.clone(),
@@ -480,6 +484,7 @@ impl Timeline {
             op_groups: BTreeMap::new(),
             op_group_index: BTreeMap::new(),
             expired_op_groups: BTreeMap::new(),
+            conflict_files: BTreeSet::new(),
             access_clock: AtomicU64::new(0),
             dir_op_actors: HashMap::new(),
             sheet_annotation_actors: HashMap::new(),
@@ -991,8 +996,8 @@ impl Timeline {
         blobs: &dyn BlobSource,
     ) -> Result<(), TimelineError> {
         let file = sheet.file_id;
-        let eager_tree = sheet.flags.contains(SheetFlags::CONFLICT)
-            || matches!(sheet.payload, SheetPayload::TextOps(_));
+        let is_conflict = sheet.flags.contains(SheetFlags::CONFLICT);
+        let eager_tree = is_conflict || matches!(sheet.payload, SheetPayload::TextOps(_));
         let tick = self.next_tick();
         self.files
             .entry(file)
@@ -1018,6 +1023,9 @@ impl Timeline {
             // with zero FugueTree allocation).
             let replay: Mask = state.dag.ids().collect();
             *slot = Some(FugueTree::build(&state.dag, &replay, blobs)?);
+        }
+        if is_conflict {
+            self.conflict_files.insert(file);
         }
         self.last_lsn = self.last_lsn.max(sheet.id);
         self.sheet_file.insert(sheet.id, file);
@@ -1404,8 +1412,13 @@ impl Timeline {
 
         drop(old_tree_guard);
         let tick = self.next_tick();
-        self.files
-            .insert(file, FileState::with_existing_tree(dag, tree, tick));
+        let file_state = FileState::with_existing_tree(dag, tree, tick);
+        if file_state.has_conflict_sheet() {
+            self.conflict_files.insert(file);
+        } else {
+            self.conflict_files.remove(&file);
+        }
+        self.files.insert(file, file_state);
         self.sheet_file
             .retain(|id, mapped| *mapped != file || all.contains(*id));
         for (&view, view_state) in &mut self.views {
@@ -1548,9 +1561,15 @@ impl Timeline {
     /// conflict. Reported with the line range of the visible marker bytes.
     pub fn open_conflicts(&self, view: ViewId) -> Result<Vec<OpenConflict>, TimelineError> {
         let state = self.view_state(view)?;
-        let paths = self.dir_log.path_state(&state.dir)?;
+        if self.conflict_files.is_empty() {
+            return Ok(Vec::new());
+        }
+        let paths = self.path_state_arc(view)?;
         let mut out = Vec::new();
-        for (&file, mask) in &state.masks {
+        for &file in &self.conflict_files {
+            let Some(mask) = state.masks.get(&file) else {
+                continue;
+            };
             let Some(file_state) = self.files.get(&file) else {
                 continue;
             };

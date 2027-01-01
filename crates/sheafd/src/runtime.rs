@@ -107,6 +107,16 @@ pub enum BackendChoice {
 /// Idle poll budget for the watcher backend; control requests wait at most
 /// one cycle plus handler time (far inside the protocol deadline).
 const IDLE_POLL: Duration = Duration::from_millis(20);
+/// Relaxed poll budget on Linux Watcher mode when `inotify_fd` is multiplexed
+/// in `poll(2)` and there are no pending events, deadlines, or active git ops.
+#[cfg(target_os = "linux")]
+const WATCHER_IDLE_POLL: Duration = Duration::from_millis(500);
+/// Git observer poll cadence when a Git operation is active or paused.
+const GIT_POLL_ACTIVE: Duration = Duration::from_millis(50);
+/// Git observer poll cadence while Git is idle.
+const GIT_POLL_IDLE: Duration = Duration::from_millis(500);
+/// Number of `(view, file)` pairs warmed per idle tick during cold trigram build.
+const TRIGRAM_WARMUP_BATCH: usize = 64;
 /// Sleep budget while the FUSE backend drives captures through the sink.
 #[cfg(target_os = "linux")]
 const FUSE_IDLE: Duration = Duration::from_millis(5);
@@ -445,6 +455,11 @@ pub struct Runtime {
     reuse_window_ms: u64,
     /// Derived, WAL-rebuildable trigram index for `sheaf grep` (§5.3).
     pub(crate) trigram_index: crate::grep::TrigramIndex,
+    /// Tracks whether `trigram_index` has unsaved in-memory updates.
+    pub(crate) trigram_dirty: bool,
+    /// Incremental cold-build cursor: `(generation_id, target_lsn, pairs, next_idx)`.
+    trigram_warmup_cursor:
+        Option<(u64, u64, Vec<(sheaf_core::ids::ViewId, sheaf_core::ids::FileId)>, usize)>,
     /// Direct `gitdir` observer & state machine (§5.4).
     pub(crate) git: crate::git_interop::GitObserver,
     /// §4.7 editor-reported unsaved dirty buffers (hazard check on mutations).
@@ -459,6 +474,7 @@ pub struct Runtime {
     cached_last_lsn: u64,
     cached_open_conflicts: usize,
     cached_active_views: Vec<String>,
+    cached_summary_wal_len: usize,
     opgroup_window_ms: u64,
     opgroups_active_deadline_ms: Option<u64>,
     last_git_poll: Instant,
@@ -752,6 +768,8 @@ impl Runtime {
             reuse: PathReuseTable::default(),
             reuse_window_ms,
             trigram_index,
+            trigram_dirty: false,
+            trigram_warmup_cursor: None,
             git,
             dirty_buffers: crate::editor::DirtyBufferRegistry::default(),
             view_leases,
@@ -761,6 +779,7 @@ impl Runtime {
             cached_last_lsn: 0,
             cached_open_conflicts: 0,
             cached_active_views: Vec::new(),
+            cached_summary_wal_len: usize::MAX,
             opgroup_window_ms,
             opgroups_active_deadline_ms: None,
             last_git_poll: Instant::now(),
@@ -899,9 +918,13 @@ impl Runtime {
     }
 
     /// Refreshes cached summary fields (`cached_last_lsn`, `cached_open_conflicts`,
-    /// `cached_active_views`) from the currently loaded store.
+    /// `cached_active_views`) from the currently loaded store when the WAL length changed.
     pub(crate) fn refresh_cached_store_summary(&mut self) {
         if let Some(ref store) = self.store {
+            let wal_len = store.records().len();
+            if wal_len == self.cached_summary_wal_len {
+                return;
+            }
             self.cached_last_lsn = store.timeline().last_lsn();
             self.cached_open_conflicts = store
                 .timeline()
@@ -911,7 +934,136 @@ impl Runtime {
             self.cached_active_views = crate::view_mgr::active_views(store.records())
                 .into_keys()
                 .collect();
+            self.cached_summary_wal_len = wal_len;
         }
+    }
+
+    pub(crate) fn is_git_idle(&self) -> bool {
+        self.git.state_name() == "idle"
+    }
+
+    pub(crate) fn git_poll_interval(&self) -> Duration {
+        if self.is_git_idle() {
+            GIT_POLL_IDLE
+        } else {
+            GIT_POLL_ACTIVE
+        }
+    }
+
+    pub(crate) fn trigram_index_path(&self) -> PathBuf {
+        self.root
+            .join(".sheaf")
+            .join("derived")
+            .join("index")
+            .join("trigrams.idx")
+    }
+
+    pub(crate) fn save_trigram_index_if_dirty(&mut self) {
+        if self.trigram_dirty && self.trigram_index.indexed_lsn > 0 {
+            let idx_path = self.trigram_index_path();
+            if self.trigram_index.save(&idx_path).is_ok() {
+                self.trigram_dirty = false;
+            }
+        }
+    }
+
+    pub(crate) fn clear_trigram_warmup_cursor(&mut self) {
+        self.trigram_warmup_cursor = None;
+    }
+
+    /// Advances trigram indexing during idle ticks without blocking the control loop:
+    /// - If the index is already warm (`indexed_lsn > 0`) and lags the WAL, runs an
+    ///   incremental O(delta) sync and marks it dirty.
+    /// - If cold (`indexed_lsn == 0`) with existing WAL records, builds at most
+    ///   [`TRIGRAM_WARMUP_BATCH`] pairs per tick and persists once complete.
+    pub(crate) fn step_trigram_warmup(&mut self) {
+        let Some(ref store) = self.store else {
+            return;
+        };
+        let gen_id = store.generation().id;
+        let target_lsn = store.timeline().last_lsn();
+        if self.trigram_index.generation_id != gen_id || self.trigram_index.indexed_lsn > target_lsn
+        {
+            self.trigram_index = crate::grep::TrigramIndex::new(gen_id);
+            self.trigram_dirty = false;
+            self.trigram_warmup_cursor = None;
+        }
+        if self.trigram_index.indexed_lsn > 0 {
+            if self.trigram_index.indexed_lsn < target_lsn {
+                self.trigram_index.sync(
+                    gen_id,
+                    store.timeline(),
+                    store.records(),
+                    store.blobs(),
+                );
+                self.trigram_dirty = true;
+            }
+            return;
+        }
+        if store.records().is_empty() {
+            return;
+        }
+        if self.trigram_warmup_cursor.is_none() {
+            let mut pairs = Vec::new();
+            for view in store.timeline().view_ids() {
+                for file in store.timeline().file_ids() {
+                    pairs.push((view, file));
+                }
+            }
+            if pairs.is_empty() {
+                self.trigram_index.indexed_lsn = target_lsn;
+                self.trigram_dirty = true;
+                self.save_trigram_index_if_dirty();
+                return;
+            }
+            self.trigram_warmup_cursor = Some((gen_id, target_lsn, pairs, 0));
+        }
+        let finished = if let Some((cur_gen, cur_target, ref pairs, ref mut next_idx)) =
+            self.trigram_warmup_cursor
+        {
+            if cur_gen != gen_id {
+                self.trigram_warmup_cursor = None;
+                return;
+            }
+            let end = (*next_idx + TRIGRAM_WARMUP_BATCH).min(pairs.len());
+            for &(view, file) in &pairs[*next_idx..end] {
+                self.trigram_index
+                    .index_pair_for_warmup(store.timeline(), view, file, store.blobs());
+            }
+            *next_idx = end;
+            if *next_idx >= pairs.len() {
+                self.trigram_index.indexed_lsn = cur_target;
+                self.trigram_dirty = true;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if finished {
+            self.trigram_warmup_cursor = None;
+            if self.trigram_index.indexed_lsn < target_lsn {
+                self.trigram_index.sync(
+                    gen_id,
+                    store.timeline(),
+                    store.records(),
+                    store.blobs(),
+                );
+            }
+            self.save_trigram_index_if_dirty();
+        }
+    }
+
+    pub(crate) fn has_trigram_work(&self) -> bool {
+        let Some(ref store) = self.store else {
+            return false;
+        };
+        if self.trigram_warmup_cursor.is_some() {
+            return true;
+        }
+        self.trigram_index.indexed_lsn > 0
+            && self.trigram_index.indexed_lsn < store.timeline().last_lsn()
     }
 
     fn note_opgroup_activity(&mut self) {
@@ -931,8 +1083,13 @@ impl Runtime {
         let active_views = crate::view_mgr::active_views(store.records());
         self.view_leases
             .seed_from_annotations(store.timeline(), &active_views, Instant::now());
+        let idx_path = self.trigram_index_path();
         self.store = Some(store);
-        self.trigram_index = crate::grep::TrigramIndex::new(gen_id);
+        self.trigram_index = crate::grep::TrigramIndex::load(&idx_path, gen_id)
+            .unwrap_or_else(|| crate::grep::TrigramIndex::new(gen_id));
+        self.trigram_dirty = false;
+        self.trigram_warmup_cursor = None;
+        self.cached_summary_wal_len = usize::MAX;
         self.refresh_cached_store_summary();
         Ok(())
     }
@@ -954,8 +1111,11 @@ impl Runtime {
             return false;
         }
         self.refresh_cached_store_summary();
+        self.save_trigram_index_if_dirty();
         self.store = None;
         self.trigram_index = crate::grep::TrigramIndex::new(0);
+        self.trigram_dirty = false;
+        self.trigram_warmup_cursor = None;
         self.stats.secret_warnings.clear();
         trim_allocator();
         true
@@ -1157,12 +1317,17 @@ impl Runtime {
             return;
         }
         let records_before = self.stream_records_cursor();
-        self.git
+        let wal_len_before = self.store.as_ref().expect("store available").records().len();
+        let episode = self
+            .git
             .poll(self.store.as_mut().expect("store available"), 75);
         if self.git.state_name() != "idle" {
             self.attribution_lease.note_downgrade(None, "git_active");
         }
-        self.refresh_cached_store_summary();
+        let wal_len_after = self.store.as_ref().expect("store available").records().len();
+        if episode.is_some() || wal_len_after != wal_len_before {
+            self.refresh_cached_store_summary();
+        }
         self.emit_wal_events_since_opt(records_before);
     }
 
@@ -1250,7 +1415,7 @@ impl Runtime {
             self.ensure_store_loaded()
                 .map_err(|err| io::Error::other(err.to_string()))?;
         }
-        if self.last_git_poll.elapsed() >= Duration::from_millis(50) {
+        if self.last_git_poll.elapsed() >= self.git_poll_interval() {
             self.last_git_poll = Instant::now();
             self.poll_git_state();
         }
@@ -1337,8 +1502,8 @@ impl Runtime {
     /// complete pending unmounts, until shutdown.
     pub fn event_loop(&mut self) -> Result<(), DaemonError> {
         while !self.shutdown.load(Ordering::SeqCst) && !signal_shutdown() {
-            // 0. Poll gitdir state machine periodically (~50ms cadence, §5.4).
-            if self.last_git_poll.elapsed() >= Duration::from_millis(50) {
+            // 0. Poll gitdir state machine periodically (50ms active / 500ms idle, §5.4).
+            if self.last_git_poll.elapsed() >= self.git_poll_interval() {
                 self.last_git_poll = Instant::now();
                 self.poll_git_state();
             }
@@ -1539,7 +1704,11 @@ impl Runtime {
                     tracing::debug!(evicted, "evicted cold fugue trees and trimmed heap");
                 }
             }
-            // 3. Complete a pending unmount (down/shutdown async path).
+            // 3. Complete a pending unmount (down/shutdown async path) and advance
+            //    bounded trigram index warm-up / incremental sync.
+            if self.store.is_some() {
+                self.step_trigram_warmup();
+            }
             #[cfg(target_os = "linux")]
             self.check_unmount_complete();
             // Flush any stream events emitted during capture/maintenance before sleeping.
@@ -1605,7 +1774,16 @@ impl Runtime {
             #[cfg(target_os = "linux")]
             {
                 if matches!(self.backend, Backend::Watcher(_)) {
-                    IDLE_POLL
+                    let truly_idle = !backing_off
+                        && self.watcher_pending_count() == 0
+                        && self.pending.is_empty()
+                        && self.is_git_idle()
+                        && self.opgroups_active_deadline_ms.is_none();
+                    if truly_idle {
+                        WATCHER_IDLE_POLL
+                    } else {
+                        IDLE_POLL
+                    }
                 } else {
                     FUSE_IDLE
                 }
@@ -1615,12 +1793,19 @@ impl Runtime {
                 IDLE_POLL
             }
         };
+        if self.has_trigram_work() {
+            wait = wait.min(IDLE_POLL);
+        }
         if let Some(retry_wait) = self.poll_retry.remaining(now) {
             wait = wait.min(retry_wait);
         }
-        let git_rem =
-            Duration::from_millis(50).saturating_sub(now.saturating_duration_since(self.last_git_poll));
+        let git_rem = self
+            .git_poll_interval()
+            .saturating_sub(now.saturating_duration_since(self.last_git_poll));
         wait = wait.min(git_rem);
+        let trim_rem =
+            MEM_TRIM_INTERVAL.saturating_sub(now.saturating_duration_since(self.last_mem_trim));
+        wait = wait.min(trim_rem);
         if let Some(ctrl_wait) = server.next_poll_timeout(now) {
             wait = wait.min(ctrl_wait);
         }
@@ -1650,6 +1835,7 @@ impl Runtime {
         // §4.4: drive grouping to completion at shutdown (confirmed windows
         // persist; dissolved ones leave ordinary per-save Sheets).
         self.flush_opgroups(true);
+        self.save_trigram_index_if_dirty();
         #[cfg(target_os = "linux")]
         {
             let handle = match &mut self.backend {
@@ -2320,6 +2506,9 @@ impl Runtime {
             .set_root(reopened.root().display().to_string());
         self.store = Some(reopened);
         self.trigram_index = crate::grep::TrigramIndex::new(gen_id);
+        self.trigram_dirty = false;
+        self.trigram_warmup_cursor = None;
+        self.cached_summary_wal_len = usize::MAX;
         self.stats.secret_warnings.clear();
         self.refresh_cached_store_summary();
         Ok(())
@@ -3603,5 +3792,113 @@ mod tests {
         assert!(fresh.should_log);
         assert_eq!(fresh.suppressed, 0);
         assert_eq!(fresh.streak, 1);
+    }
+
+    #[test]
+    fn idle_reload_preserves_trigram_index_and_summary_skips_unchanged_wal() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::write(root.join("alpha.txt"), "unique_trigram_needle\n").unwrap();
+        Store::init(std::sync::Arc::new(sheaf_store::fs::RealFs), root.clone()).unwrap();
+        let mut rt = Runtime::startup_headless(root.clone(), BackendChoice::Watcher).unwrap();
+        rt.reconcile_watcher_full().unwrap();
+
+        // Warm and persist trigrams.idx via grep RPC.
+        let req = sheaf_protocol::Request {
+            version: sheaf_protocol::PROTOCOL_VERSION,
+            id: 1,
+            method: "grep".to_owned(),
+            params: serde_json::json!({ "pattern": "unique_trigram_needle" }),
+        };
+        let resp = rt.dispatch(&req);
+        assert!(resp.error.is_none(), "grep failed: {:?}", resp.error);
+        let warm_lsn = rt.trigram_index.indexed_lsn;
+        assert!(warm_lsn > 0);
+        assert!(rt.trigram_index_path().exists());
+
+        // Idle git poll on unchanged WAL must leave cached_summary_wal_len intact.
+        let wal_len = rt.store().records().len();
+        rt.refresh_cached_store_summary();
+        assert_eq!(rt.cached_summary_wal_len, wal_len);
+        rt.cached_active_views.push("sentinel-cached".to_owned());
+        rt.poll_git_state();
+        assert!(
+            rt.cached_active_views.iter().any(|v| v == "sentinel-cached"),
+            "idle poll_git_state should not recompute summary when WAL is unchanged"
+        );
+
+        // Unload & reload must load persisted trigrams.idx instead of dropping it.
+        assert!(rt.unload_store_for_idle());
+        assert!(!rt.is_store_loaded());
+        assert_eq!(rt.trigram_index.indexed_lsn, 0);
+        rt.ensure_store_loaded().unwrap();
+        assert_eq!(rt.trigram_index.indexed_lsn, warm_lsn);
+        assert!(rt.cached_active_views.iter().all(|v| v != "sentinel-cached"));
+
+        rt.finish();
+    }
+
+    #[test]
+    fn diff_skips_unchanged_supports_flags_and_truncates_large_ranges() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::write(root.join("u1.txt"), "unchanged 1\n").unwrap();
+        std::fs::write(root.join("u2.txt"), "unchanged 2\n").unwrap();
+        std::fs::write(root.join("c.txt"), "before\n").unwrap();
+        Store::init(std::sync::Arc::new(sheaf_store::fs::RealFs), root.clone()).unwrap();
+        let mut rt = Runtime::startup_headless(root.clone(), BackendChoice::Watcher).unwrap();
+        rt.reconcile_watcher_full().unwrap();
+        let from_lsn = rt.store().timeline().last_lsn();
+
+        std::fs::write(root.join("c.txt"), "after\n").unwrap();
+        rt.reconcile_watcher_full().unwrap();
+
+        let call_diff = |rt: &mut Runtime, params: serde_json::Value| {
+            let resp = rt.dispatch(&sheaf_protocol::Request {
+                version: sheaf_protocol::PROTOCOL_VERSION,
+                id: 1,
+                method: "diff".to_owned(),
+                params,
+            });
+            assert!(resp.error.is_none(), "diff failed: {:?}", resp.error);
+            resp.result.unwrap()
+        };
+
+        let def = call_diff(&mut rt, serde_json::json!({ "from": from_lsn, "to": "@" }));
+        assert_eq!(def["files"].as_array().unwrap().len(), 1);
+        assert_eq!(def["files"][0]["path"], "c.txt");
+        assert!(def["files"][0]["before"].is_object());
+        assert_eq!(def["truncated"], false);
+
+        let inc = call_diff(
+            &mut rt,
+            serde_json::json!({ "from": from_lsn, "to": "@", "include_unchanged": true }),
+        );
+        assert_eq!(inc["files"].as_array().unwrap().len(), 3);
+
+        let no_content = call_diff(
+            &mut rt,
+            serde_json::json!({ "from": from_lsn, "to": "@", "include_content": false }),
+        );
+        assert_eq!(no_content["files"].as_array().unwrap().len(), 1);
+        assert!(no_content["files"][0]["before"].is_null());
+        assert!(no_content["files"][0]["after"].is_null());
+        assert!(no_content["files"][0]["unified_diff"].is_string());
+
+        // Write enough changed files exceeding 768 KiB total budget to verify truncation.
+        let big_body: String = (0..1200).map(|i| format!("line-{i:04}-payload-xxxxxxxxxxxx\n")).collect();
+        for idx in 0..35 {
+            std::fs::write(root.join(format!("big-{idx:02}.txt")), &big_body).unwrap();
+        }
+        rt.reconcile_watcher_full().unwrap();
+        let big_diff = call_diff(
+            &mut rt,
+            serde_json::json!({ "from": from_lsn, "to": "@" }),
+        );
+        assert_eq!(big_diff["truncated"], true);
+        assert!(big_diff["omitted_count"].as_u64().unwrap() > 0);
+        assert!(!big_diff["omitted_paths"].as_array().unwrap().is_empty());
+
+        rt.finish();
     }
 }

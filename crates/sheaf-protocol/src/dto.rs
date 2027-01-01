@@ -44,6 +44,10 @@ pub struct DiffParams {
     pub to: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sheet: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_unchanged: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_content: Option<bool>,
 }
 
 /// Parameters for `recover`.

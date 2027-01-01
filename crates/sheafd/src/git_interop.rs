@@ -137,6 +137,7 @@ pub struct GitObserver {
     paths: Option<GitPaths>,
     state: GitState,
     last_reflog_raw: Option<String>,
+    last_reflog_stat: Option<(u64, u64, std::time::SystemTime)>,
     last_head_sha: Option<String>,
     last_branch: Option<String>,
 }
@@ -146,12 +147,13 @@ impl GitObserver {
     /// without emitting spurious events for pre-existing history.
     pub fn open(repo_root: &Path) -> Self {
         let paths = locate_gitdir(repo_root);
-        let (last_reflog_raw, last_branch, last_head_sha) = match &paths {
+        let (last_reflog_raw, last_reflog_stat, last_branch, last_head_sha) = match &paths {
             Some(p) => {
                 let (branch, head_sha) = read_head_info(p);
-                (read_last_reflog_line(p), branch, head_sha)
+                let (raw, stat) = read_last_reflog_line_with_stat(p, None, None);
+                (raw, stat, branch, head_sha)
             }
-            None => (None, None, None),
+            None => (None, None, None, None),
         };
         GitObserver {
             repo_root: repo_root.to_path_buf(),
@@ -159,6 +161,7 @@ impl GitObserver {
             paths,
             state: GitState::Idle,
             last_reflog_raw,
+            last_reflog_stat,
             last_head_sha,
             last_branch,
         }
@@ -170,20 +173,24 @@ impl GitObserver {
         self.backing_root = alias;
     }
 
-    fn effective_paths(&self) -> Option<GitPaths> {
-        let paths = self.paths.as_ref()?;
-        let Some(ref alias) = self.backing_root else {
-            return Some(paths.clone());
-        };
-        let remap = |p: &Path| match p.strip_prefix(&self.repo_root) {
-            Ok(rel) if rel.as_os_str().is_empty() => alias.clone(),
+    fn remap_git_paths(repo_root: &Path, alias: &Path, paths: &GitPaths) -> GitPaths {
+        let remap = |p: &Path| match p.strip_prefix(repo_root) {
+            Ok(rel) if rel.as_os_str().is_empty() => alias.to_path_buf(),
             Ok(rel) => alias.join(rel),
             Err(_) => p.to_path_buf(),
         };
-        Some(GitPaths {
+        GitPaths {
             gitdir: remap(&paths.gitdir),
             commondir: remap(&paths.commondir),
-        })
+        }
+    }
+
+    fn effective_paths(&self) -> Option<GitPaths> {
+        let paths = self.paths.as_ref()?;
+        match &self.backing_root {
+            None => Some(paths.clone()),
+            Some(alias) => Some(Self::remap_git_paths(&self.repo_root, alias, paths)),
+        }
     }
 
     pub fn is_git_repo(&self) -> bool {
@@ -216,7 +223,9 @@ impl GitObserver {
         let Some(paths) = self.effective_paths() else {
             return;
         };
-        self.last_reflog_raw = read_last_reflog_line(&paths);
+        let (raw, stat) = read_last_reflog_line_with_stat(&paths, None, None);
+        self.last_reflog_raw = raw;
+        self.last_reflog_stat = stat;
         let (branch, head_sha) = read_head_info(&paths);
         self.last_head_sha = head_sha;
         self.last_branch = branch;
@@ -233,7 +242,15 @@ impl GitObserver {
     /// reflog entry appears), stamps a Git Chapter and (for commits) a
     /// `Record::CommitFrame`.
     pub fn poll(&mut self, store: &mut Store, settle_ms: u64) -> Option<ReflogEntry> {
-        let paths = self.effective_paths()?;
+        let owned_paths;
+        let paths: &GitPaths = match (&self.paths, &self.backing_root) {
+            (None, _) => return None,
+            (Some(p), None) => p,
+            (Some(p), Some(alias)) => {
+                owned_paths = Self::remap_git_paths(&self.repo_root, alias, p);
+                &owned_paths
+            }
+        };
         let has_lock = paths.gitdir.join("index.lock").exists();
         let sequencer = detect_sequencer(&paths.gitdir);
         let now = Instant::now();
@@ -275,8 +292,14 @@ impl GitObserver {
             }
         }
 
-        // Check if `logs/HEAD` advanced.
-        let latest_raw = read_last_reflog_line(&paths);
+        // Check if `logs/HEAD` advanced using stat-guarded tail read so idle
+        // polling performs zero open/read syscalls when the reflog is unchanged.
+        let (latest_raw, latest_stat) = read_last_reflog_line_with_stat(
+            &paths,
+            self.last_reflog_stat,
+            self.last_reflog_raw.as_deref(),
+        );
+        self.last_reflog_stat = latest_stat;
         if latest_raw.is_none() || latest_raw == self.last_reflog_raw {
             return None;
         }
@@ -426,12 +449,74 @@ fn detect_sequencer(gitdir: &Path) -> Option<String> {
     None
 }
 
-fn read_last_reflog_line(paths: &GitPaths) -> Option<String> {
-    let text = fs::read_to_string(paths.gitdir.join("logs").join("HEAD")).ok()?;
-    text.lines()
-        .rev()
-        .find(|l| !l.trim().is_empty())
-        .map(str::to_owned)
+fn read_last_reflog_line_with_stat(
+    paths: &GitPaths,
+    prev_stat: Option<(u64, u64, std::time::SystemTime)>,
+    prev_line: Option<&str>,
+) -> (Option<String>, Option<(u64, u64, std::time::SystemTime)>) {
+    let reflog_path = paths.gitdir.join("logs").join("HEAD");
+    let Ok(meta) = fs::metadata(&reflog_path) else {
+        return (None, None);
+    };
+    let len = meta.len();
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    };
+    #[cfg(not(unix))]
+    let ino = 0u64;
+    let Ok(mtime) = meta.modified() else {
+        return (read_last_reflog_line_tail(&reflog_path, len), None);
+    };
+    let stat = (len, ino, mtime);
+    if prev_stat == Some(stat) {
+        return (prev_line.map(str::to_owned), Some(stat));
+    }
+    (read_last_reflog_line_tail(&reflog_path, len), Some(stat))
+}
+
+fn read_last_reflog_line_tail(path: &Path, len: u64) -> Option<String> {
+    use std::io::{Seek, SeekFrom};
+    const TAIL_BYTES: u64 = 8192;
+    if len == 0 {
+        return None;
+    }
+    let mut file = fs::File::open(path).ok()?;
+    let start = len.saturating_sub(TAIL_BYTES);
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    file.read_to_end(&mut buf).ok()?;
+    // Drop trailing newlines/whitespace, then take the last non-empty line.
+    while buf.last().is_some_and(|b| b.is_ascii_whitespace()) {
+        buf.pop();
+    }
+    if buf.is_empty() {
+        // Tail chunk was all whitespace; fall back to full scan if truncated.
+        if start > 0 {
+            let text = fs::read_to_string(path).ok()?;
+            return text
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .map(str::to_owned);
+        }
+        return None;
+    }
+    if let Some(pos) = buf.iter().rposition(|&b| b == b'\n') {
+        let line = &buf[pos + 1..];
+        return Some(String::from_utf8_lossy(line).into_owned());
+    }
+    if start > 0 {
+        // Final line exceeded the 8 KiB tail window; read full file.
+        let text = fs::read_to_string(path).ok()?;
+        return text
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .map(str::to_owned);
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 /// Parses one `logs/HEAD` line into a classified [`ReflogEntry`].
@@ -3739,5 +3824,40 @@ mod tests {
                 .any(|r| matches!(r.record, Record::Compact { .. })),
             "expected Record::Compact in WAL"
         );
+    }
+
+    #[test]
+    fn reflog_stat_cache_reuses_unchanged_line_and_reads_tail_on_update() {
+        let dir = TempDir::new().unwrap();
+        let reflog = dir.path().join("logs").join("HEAD");
+        fs::create_dir_all(reflog.parent().unwrap()).unwrap();
+        let line1 = "0000000000000000000000000000000000000000 1111111111111111111111111111111111111111 a <a@b> 1 +0000\tcommit (initial): first";
+        fs::write(&reflog, format!("{line1}\n")).unwrap();
+        let paths = GitPaths {
+            gitdir: dir.path().to_path_buf(),
+            commondir: dir.path().to_path_buf(),
+        };
+
+        let (got1, stat1) = read_last_reflog_line_with_stat(&paths, None, None);
+        assert_eq!(got1.as_deref(), Some(line1));
+        assert!(stat1.is_some());
+
+        // Passing the same stat returns the sentinel cached string without re-reading.
+        let (got_cached, stat_cached) =
+            read_last_reflog_line_with_stat(&paths, stat1, Some("SENTINEL_CACHED"));
+        assert_eq!(got_cached.as_deref(), Some("SENTINEL_CACHED"));
+        assert_eq!(stat_cached, stat1);
+
+        // Appending > 8 KiB still reads the newest final line via tail read.
+        let filler = format!(
+            "1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 a <a@b> 2 +0000\tcommit: {}\n",
+            "x".repeat(10_000)
+        );
+        let line2 = "2222222222222222222222222222222222222222 3333333333333333333333333333333333333333 a <a@b> 3 +0000\tcommit: latest";
+        fs::write(&reflog, format!("{line1}\n{filler}{line2}\n")).unwrap();
+        let (got2, stat2) =
+            read_last_reflog_line_with_stat(&paths, stat1, Some("SENTINEL_CACHED"));
+        assert_eq!(got2.as_deref(), Some(line2));
+        assert_ne!(stat2, stat1);
     }
 }

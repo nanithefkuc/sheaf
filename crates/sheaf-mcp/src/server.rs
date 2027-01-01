@@ -273,6 +273,18 @@ fn read_only_tools() -> Vec<Tool> {
                     required: false,
                     description: "Exact SheetId to inspect (`before` = sheet parents, `after` = parents ∪ {sheet}); works even for undone [OFF] Sheets and multi-file transactions.",
                 },
+                ArgSpec {
+                    name: "include_unchanged",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "When true, include unchanged files in range diffs (defaults to false).",
+                },
+                ArgSpec {
+                    name: "include_content",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "When false, omit inline `before`/`after` file text to keep large range diffs compact (defaults to true).",
+                },
             ],
             enforce_policy: false,
             annotations: ToolAnnotations::READ_ONLY,
@@ -1875,7 +1887,8 @@ fn tools_call(
         method: tool.method.to_owned(),
         params: prepare_daemon_params(tool, validated, config),
     };
-    match call(&resolved_root, &request) {
+    let timeout = sheaf_protocol::default_deadline_for_method(tool.method);
+    match sheaf_protocol::call_with_timeout(&resolved_root, &request, timeout) {
         Ok(response) if response.version == PROTOCOL_VERSION => match response.error {
             Some(err) => {
                 let mut text = format!("{}: {}", err.code, err.message);
@@ -2081,9 +2094,35 @@ fn validate_arguments(tool: &Tool, arguments: &Value) -> Result<Value, String> {
     Ok(Value::Object(validated))
 }
 
+const MAX_INLINE_TEXT_CONTENT_BYTES: usize = 64 * 1024;
+
+fn format_tool_text_content(result: &Value) -> String {
+    let compact = serde_json::to_string(result).unwrap_or_else(|_| result.to_string());
+    if compact.len() <= MAX_INLINE_TEXT_CONTENT_BYTES {
+        return compact;
+    }
+    let mut parts = vec![format!("{} bytes", compact.len())];
+    if let Some(obj) = result.as_object() {
+        for key in ["files", "entries", "matches", "chapters", "views", "omitted_paths"] {
+            if let Some(arr) = obj.get(key).and_then(Value::as_array) {
+                parts.push(format!("{key}={}", arr.len()));
+            }
+        }
+        if let Some(omitted) = obj.get("omitted_count").and_then(Value::as_u64) {
+            parts.push(format!("omitted_count={omitted}"));
+        }
+        if obj.get("truncated").and_then(Value::as_bool) == Some(true) {
+            parts.push("truncated=true".to_owned());
+        }
+    }
+    format!(
+        "Response summary ({}); full payload is in structuredContent.",
+        parts.join(", ")
+    )
+}
+
 fn send_tool_result(stdout: &mut impl Write, id: &Value, result: &Value) -> io::Result<()> {
-    let text =
-        serde_json::to_string_pretty(result).unwrap_or_else(|_| result.to_string());
+    let text = format_tool_text_content(result);
     send_result(
         stdout,
         id,
@@ -3127,5 +3166,40 @@ mod windows_tests {
         let structured = &lines[2]["result"]["structuredContent"];
         assert_eq!(structured["backend"], json!("windows"));
         assert_eq!(structured["last_lsn"], json!(42));
+    }
+
+    #[test]
+    fn send_tool_result_summarizes_large_payload_without_duplicating_text() {
+        let large_diff = "x".repeat(80_000);
+        let payload = json!({
+            "root": "/repo",
+            "files": [{ "path": "big.txt", "unified_diff": large_diff }],
+            "truncated": true,
+            "omitted_count": 3,
+            "omitted_paths": ["a.txt", "b.txt", "c.txt"],
+        });
+        let mut out = Vec::new();
+        send_tool_result(&mut out, &json!(1), &payload).expect("send_tool_result");
+        let resp: Value = serde_json::from_slice(&out).expect("valid json");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.len() < 512,
+            "expected short summary for large payload, got {} bytes: {text}",
+            text.len()
+        );
+        assert!(text.contains("files=1"));
+        assert!(text.contains("truncated=true"));
+        assert!(text.contains("omitted_count=3"));
+        assert_eq!(
+            resp["result"]["structuredContent"]["files"][0]["path"],
+            json!("big.txt")
+        );
+        assert_eq!(
+            resp["result"]["structuredContent"]["files"][0]["unified_diff"]
+                .as_str()
+                .unwrap()
+                .len(),
+            80_000
+        );
     }
 }

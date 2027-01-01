@@ -64,8 +64,34 @@ pub const PROTOCOL_VERSION: u32 = 2;
 /// A frame larger than this is refused, never truncated into a parse.
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
-/// Read/write deadline applied to every control connection.
+/// Read/write deadline applied to fast control requests.
 pub const DEADLINE: Duration = Duration::from_secs(10);
+
+/// Extended read/write deadline for heavier control requests (`grep`, `diff`,
+/// `view`, `commit`, `compact`, `gc`, `verify`, `reconcile`, `usage`).
+pub const LONG_DEADLINE: Duration = Duration::from_secs(60);
+
+/// Returns the effective RPC timeout for a call, honoring optional
+/// `SHEAF_RPC_TIMEOUT_SECS` (clamped to `1..=600` seconds) when set.
+pub fn configured_deadline(default: Duration) -> Duration {
+    std::env::var("SHEAF_RPC_TIMEOUT_SECS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map(|secs| Duration::from_secs(secs.clamp(1, 600)))
+        .unwrap_or(default)
+}
+
+/// Returns the default deadline appropriate for `method`.
+pub fn default_deadline_for_method(method: &str) -> Duration {
+    let base = match method {
+        "grep" | "diff" | "view" | "commit" | "compact" | "gc" | "verify" | "reconcile"
+        | "reconcile_batch" | "reconcile_and_attribute" | "usage" | "doctor" | "recover" => {
+            LONG_DEADLINE
+        }
+        _ => DEADLINE,
+    };
+    configured_deadline(base)
+}
 
 /// Structured error codes. Data payloads are method-specific; every error
 /// carries a human-readable `message` and a stable `code`.
@@ -431,12 +457,17 @@ pub fn hub_socket_path() -> PathBuf {
 
 #[cfg(unix)]
 fn normalize_unix_timeout(err: io::Error) -> io::Error {
+    normalize_unix_timeout_for(err, DEADLINE)
+}
+
+#[cfg(unix)]
+fn normalize_unix_timeout_for(err: io::Error, timeout: Duration) -> io::Error {
     if err.kind() == io::ErrorKind::WouldBlock {
         io::Error::new(
             io::ErrorKind::TimedOut,
             format!(
                 "control request timed out after {}s ({err})",
-                DEADLINE.as_secs()
+                timeout.as_secs()
             ),
         )
     } else {
@@ -592,21 +623,35 @@ impl PersistentClient {
     /// Enforces [`DEADLINE`] per call, [`MAX_FRAME_BYTES`], [`PROTOCOL_VERSION`],
     /// and matching `response.id == request.id`.
     pub fn call_raw(&mut self, request: &Request) -> io::Result<Response> {
+        self.call_raw_with_timeout(request, DEADLINE)
+    }
+
+    /// Sends one raw [`Request`] over the persistent connection with an explicit
+    /// per-call timeout and reads its [`Response`].
+    pub fn call_raw_with_timeout(
+        &mut self,
+        request: &Request,
+        timeout: Duration,
+    ) -> io::Result<Response> {
         #[cfg(unix)]
         {
-            let deadline = Instant::now() + DEADLINE;
+            let timeout = timeout.max(Duration::from_millis(1));
+            let deadline = Instant::now() + timeout;
             let wire = encode_request_line(request)?;
             let rem = remaining_budget(deadline)?;
             self.stream
                 .set_write_timeout(Some(rem.max(Duration::from_millis(1))))?;
             self.stream
                 .write_all(&wire)
-                .map_err(normalize_unix_timeout)?;
-            self.stream.flush().map_err(normalize_unix_timeout)?;
+                .map_err(|err| normalize_unix_timeout_for(err, timeout))?;
+            self.stream
+                .flush()
+                .map_err(|err| normalize_unix_timeout_for(err, timeout))?;
 
             let mut reader = DeadlineUnixReader(&mut self.stream, deadline);
             let line =
-                read_frame_buffered_with_deadline(&mut reader, &mut self.read_buf, deadline)?;
+                read_frame_buffered_with_deadline(&mut reader, &mut self.read_buf, deadline)
+                    .map_err(|err| normalize_unix_timeout_for(err, timeout))?;
             let response = decode_response_line(&line)?;
             if response.id != request.id {
                 return Err(io::Error::new(
@@ -621,7 +666,7 @@ impl PersistentClient {
         }
         #[cfg(windows)]
         {
-            self.pipe.call(request)
+            self.pipe.call_with_deadline(request, timeout)
         }
     }
 
@@ -859,21 +904,49 @@ impl Subscriber {
 /// daemon is running for this root.
 #[cfg(unix)]
 pub fn call(root: &Path, request: &Request) -> io::Result<Response> {
+    call_with_timeout(root, request, DEADLINE)
+}
+
+/// Sends one request to the daemon under `root` with an explicit timeout.
+#[cfg(unix)]
+pub fn call_with_timeout(
+    root: &Path,
+    request: &Request,
+    timeout: Duration,
+) -> io::Result<Response> {
     use std::os::unix::net::UnixStream;
+    let timeout = timeout.max(Duration::from_millis(1));
+    let deadline = Instant::now() + timeout;
     let path = socket_path(root);
     let mut stream = UnixStream::connect(&path)?;
-    stream.set_read_timeout(Some(DEADLINE))?;
-    stream.set_write_timeout(Some(DEADLINE))?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
     let wire = encode_request_line(request)?;
-    stream.write_all(&wire).map_err(normalize_unix_timeout)?;
-    stream.flush().map_err(normalize_unix_timeout)?;
-    let line = read_frame(&mut stream).map_err(normalize_unix_timeout)?;
+    stream
+        .write_all(&wire)
+        .map_err(|err| normalize_unix_timeout_for(err, timeout))?;
+    stream
+        .flush()
+        .map_err(|err| normalize_unix_timeout_for(err, timeout))?;
+    let mut reader = DeadlineUnixReader(&mut stream, deadline);
+    let line = read_frame_with_deadline(&mut reader, deadline)
+        .map_err(|err| normalize_unix_timeout_for(err, timeout))?;
     decode_response_line(&line)
 }
 
 #[cfg(windows)]
 pub fn call(root: &Path, request: &Request) -> io::Result<Response> {
     pipe_windows::call(root, request)
+}
+
+/// Sends one request to the daemon under `root` with an explicit timeout.
+#[cfg(windows)]
+pub fn call_with_timeout(
+    root: &Path,
+    request: &Request,
+    timeout: Duration,
+) -> io::Result<Response> {
+    pipe_windows::call_with_deadline(root, request, timeout)
 }
 
 /// Returns `true` when no daemon control listener appears active at `root`.
@@ -1803,6 +1876,33 @@ mod tests {
         ));
         assert!(sub3.is_closed());
 
+        server.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persistent_client_call_raw_with_timeout_reports_actual_budget() {
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::TempDir::new().unwrap();
+        let sock = dir.path().join("slow.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = read_frame(&mut s).unwrap();
+            std::thread::sleep(Duration::from_millis(250));
+        });
+
+        let mut client = PersistentClient::connect_path(&sock).unwrap();
+        let req = Request {
+            version: PROTOCOL_VERSION,
+            id: 1,
+            method: "status".to_owned(),
+            params: serde_json::json!({}),
+        };
+        let err = client
+            .call_raw_with_timeout(&req, Duration::from_millis(40))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         server.join().unwrap();
     }
 }

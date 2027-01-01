@@ -198,6 +198,7 @@ pub struct WatcherBackend {
     /// `IN_Q_OVERFLOW` / `IN_UNMOUNT` seen; next cycle reconciles fully.
     full_reconcile: bool,
     last_reconcile: Option<Instant>,
+    last_root_rules_refresh: Option<Instant>,
     /// The initial import has been emitted to a sink.
     imported: bool,
     /// Monotonic scheduling sequence for pending work.
@@ -259,6 +260,7 @@ impl WatcherBackend {
             scan_queue: VecDeque::new(),
             full_reconcile: false,
             last_reconcile: None,
+            last_root_rules_refresh: None,
             imported: false,
             next_seq: 0,
         };
@@ -433,6 +435,20 @@ impl WatcherBackend {
 
     fn drain_and_refresh_root_rules(&mut self) -> io::Result<()> {
         self.classifier.refresh_root_rules();
+        self.last_root_rules_refresh = Some(Instant::now());
+        self.drain_events()?;
+        self.note_rule_changes();
+        Ok(())
+    }
+
+    fn drain_and_maybe_refresh_root_rules(&mut self, max_interval: Duration) -> io::Result<()> {
+        let should_refresh = self
+            .last_root_rules_refresh
+            .is_none_or(|last| last.elapsed() >= max_interval);
+        if should_refresh {
+            self.classifier.refresh_root_rules();
+            self.last_root_rules_refresh = Some(Instant::now());
+        }
         self.drain_events()?;
         self.note_rule_changes();
         Ok(())
@@ -1914,7 +1930,7 @@ impl CaptureBackend for WatcherBackend {
     ) -> io::Result<()> {
         let start = Instant::now();
         loop {
-            self.drain_and_refresh_root_rules()?;
+            self.drain_and_maybe_refresh_root_rules(Duration::from_millis(500))?;
             if !self.imported {
                 self.emit_import(sink)?;
                 self.imported = true;

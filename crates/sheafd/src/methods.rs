@@ -56,8 +56,16 @@ const DEFAULT_LOG_LIMIT: usize = 200;
 const MAX_LOG_LIMIT: usize = 10_000;
 /// Hard bound on `diff` files per response.
 const MAX_DIFF_FILES: usize = 2_000;
-/// Total inline projection text across one `diff` response.
-const MAX_DIFF_TEXT_BYTES: usize = 4 * 1024 * 1024;
+/// Total inline projection text across one range `diff` response.
+const MAX_DIFF_TEXT_BYTES: usize = 256 * 1024;
+/// Total unified diff bytes across one range `diff` response.
+const MAX_DIFF_UNIFIED_BYTES: usize = 512 * 1024;
+/// Cap on cumulative serialized `files[]` bytes in a range `diff` response.
+const MAX_DIFF_TOTAL_BYTES: usize = 768 * 1024;
+/// Maximum omitted changed paths listed when a range `diff` truncates.
+const MAX_OMITTED_DIFF_PATHS: usize = 200;
+/// Single-sheet `diff` budget (generous since only one file is returned).
+const MAX_SHEET_DIFF_TEXT_BYTES: usize = 4 * 1024 * 1024;
 
 fn parse_params<'de, T: serde::Deserialize<'de>>(params: &'de Value) -> Result<T, sheaf_protocol::RpcError> {
     T::deserialize(params)
@@ -609,6 +617,8 @@ impl Runtime {
             ),
             None => None,
         };
+        let include_unchanged = params.include_unchanged.unwrap_or(false);
+        let include_content = params.include_content.unwrap_or(true);
         let from_paths = timeline
             .path_state_at(0, from)
             .map_err(|err| internal(format!("path state unavailable: {err}")))?;
@@ -616,16 +626,34 @@ impl Runtime {
             .path_state_at(0, to)
             .map_err(|err| internal(format!("path state unavailable: {err}")))?;
         let mut files = Vec::new();
-        let mut text_budget: i64 = MAX_DIFF_TEXT_BYTES as i64;
-        let mut diff_budget: i64 = MAX_DIFF_TEXT_BYTES as i64;
+        let mut omitted_paths = Vec::new();
+        let mut omitted_count: usize = 0;
+        let mut text_budget: i64 = if include_content {
+            MAX_DIFF_TEXT_BYTES as i64
+        } else {
+            0
+        };
+        let mut diff_budget: i64 = MAX_DIFF_UNIFIED_BYTES as i64;
+        let mut total_bytes: usize = 0;
         let mut truncated = false;
         for file in timeline.file_ids() {
-            if files.len() >= MAX_DIFF_FILES {
-                truncated = true;
-                break;
-            }
             let from_path = from_paths.path_of(file);
             let to_path = to_paths.path_of(file);
+            let display = to_path.or(from_path);
+            let path_str = display.map(|path| path.as_str());
+            if let Some(filter) = &filter {
+                let under = display.is_some_and(|path| path.starts_with(filter));
+                if !under {
+                    continue;
+                }
+            }
+            if !include_unchanged && from_path == to_path {
+                let from_mask = timeline.mask_at(0, file, from).unwrap_or_default();
+                let to_mask = timeline.mask_at(0, file, to).unwrap_or_default();
+                if from_mask == to_mask {
+                    continue;
+                }
+            }
             let before = if from_path.is_none() {
                 None
             } else {
@@ -639,37 +667,55 @@ impl Runtime {
             if before.is_none() && after.is_none() {
                 continue;
             }
-            let display = to_path.or(from_path);
-            let path_str = display.map(|path| path.as_str());
-            if let Some(filter) = &filter {
-                let under = display.is_some_and(|path| path.starts_with(filter));
-                if !under {
-                    continue;
-                }
-            }
             let changed = before != after || from_path != to_path;
+            if !changed && !include_unchanged {
+                continue;
+            }
+            if files.len() >= MAX_DIFF_FILES || total_bytes >= MAX_DIFF_TOTAL_BYTES {
+                truncated = true;
+                omitted_count += 1;
+                if omitted_paths.len() < MAX_OMITTED_DIFF_PATHS {
+                    omitted_paths.push(path_str.map(|p| json!(p)).unwrap_or(Value::Null));
+                }
+                continue;
+            }
             let unified = if changed {
                 let display_path = path_str.unwrap_or("<unlinked>");
                 views::unified_diff(display_path, before.as_ref(), after.as_ref(), &mut diff_budget)
             } else {
                 None
             };
-            files.push(json!({
+            let entry = json!({
                 "path": path_str.map(|p| json!(p)).unwrap_or(Value::Null),
                 "file_id": file,
                 "changed": changed,
-                "before": views::image_json(before.as_ref(), &mut text_budget),
-                "after": views::image_json(after.as_ref(), &mut text_budget),
+                "before": if include_content {
+                    views::image_json(before.as_ref(), &mut text_budget)
+                } else {
+                    Value::Null
+                },
+                "after": if include_content {
+                    views::image_json(after.as_ref(), &mut text_budget)
+                } else {
+                    Value::Null
+                },
                 "unified_diff": unified,
-            }));
+            });
+            total_bytes += serde_json::to_vec(&entry).map(|v| v.len()).unwrap_or(0);
+            files.push(entry);
         }
-        Ok(json!({
+        let mut out = json!({
             "root": root_json(self.root()),
             "from": from,
             "to": to,
             "files": files,
             "truncated": truncated,
-        }))
+        });
+        if truncated {
+            out["omitted_count"] = json!(omitted_count);
+            out["omitted_paths"] = json!(omitted_paths);
+        }
+        Ok(out)
     }
 
     /// Projects the exact before (`sheet.parents`) and after (`sheet.parents ∪ {sheet_id}`)
@@ -715,8 +761,8 @@ impl Runtime {
         );
         let path_str = paths.path_of(file).map(|p| p.as_str());
         let changed = before != after;
-        let mut text_budget: i64 = MAX_DIFF_TEXT_BYTES as i64;
-        let mut diff_budget: i64 = MAX_DIFF_TEXT_BYTES as i64;
+        let mut text_budget: i64 = MAX_SHEET_DIFF_TEXT_BYTES as i64;
+        let mut diff_budget: i64 = MAX_SHEET_DIFF_TEXT_BYTES as i64;
         let unified = if changed {
             let display_path = path_str.unwrap_or("<unlinked>");
             views::unified_diff(display_path, before.as_ref(), after.as_ref(), &mut diff_budget)
@@ -1706,9 +1752,14 @@ impl Runtime {
             &query,
             &view_names,
         );
+        self.clear_trigram_warmup_cursor();
         if index.indexed_lsn != prev_lsn {
-            let idx_path = root.join(".sheaf").join("derived").join("index").join("trigrams.idx");
-            let _ = index.save(&idx_path);
+            let idx_path = self.trigram_index_path();
+            if index.save(&idx_path).is_ok() {
+                self.trigram_dirty = false;
+            } else {
+                self.trigram_dirty = true;
+            }
         }
         self.trigram_index = index;
         result.map_err(|msg| invalid_params(msg, None))

@@ -485,7 +485,11 @@ impl HubRuntime {
                 wait = wait.min(WATCHER_ACTIVE_POLL);
             }
             if slot.runtime.is_store_loaded() {
-                wait = wait.min(Duration::from_millis(50));
+                if !slot.runtime.is_git_idle() || slot.runtime.watcher_pending_count() > 0 {
+                    wait = wait.min(Duration::from_millis(50));
+                } else {
+                    wait = wait.min(Duration::from_millis(500));
+                }
             }
         }
 
