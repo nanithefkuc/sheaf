@@ -100,6 +100,10 @@ pub enum Command {
         /// Unfold Chapters collapsed into Git CommitFrames instead of showing folded summaries.
         #[arg(long)]
         expand: bool,
+
+        /// Filter entries to one or more record kinds (`sheet`, `dirop`, `chapter`, `branch`, `commit_frame`). Repeatable or comma-separated.
+        #[arg(long = "kind", value_name = "KIND")]
+        kind: Vec<String>,
     },
 
     /// Delta between two references, or a reference and the live state
@@ -127,10 +131,24 @@ pub enum Command {
         path: Option<String>,
     },
 
-    /// Stamp a chapter boundary with this label (mutating; requires daemon).
+    /// Stamp a chapter boundary with this label (mutating; requires daemon),
+    /// or list Chapters read-only with `--list` / `sheaf chapter list`.
     Chapter {
-        /// Chapter label.
-        label: String,
+        /// Chapter label (or `list` when passed without stamp flags).
+        #[arg(required_unless_present = "list")]
+        label: Option<String>,
+
+        /// List Chapters read-only instead of stamping a new Chapter.
+        #[arg(long, conflicts_with_all = ["scope", "pin", "at_lsn", "external_ref"])]
+        list: bool,
+
+        /// Maximum chapters to return when listing.
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+
+        /// When listing, return only open/uncommitted Chapters.
+        #[arg(long)]
+        uncommitted: bool,
 
         /// Scope of the chapter: `all` (default), `actor:<name>`, or `session:<key>`.
         #[arg(long, value_name = "SCOPE")]
@@ -427,20 +445,28 @@ pub enum Command {
     /// Record a Sheaf commit frame and invoke `git commit` (or commit selected Chapters cleanly).
     Commit {
         /// Optional timeline range `<from>..<to>` (defaults to last commit frame..@).
-        #[arg(value_name = "RANGE", conflicts_with_all = ["chapters", "from", "to"])]
+        #[arg(value_name = "RANGE", conflicts_with_all = ["chapters", "groups", "from", "to"])]
         range: Option<String>,
 
         /// Range start reference (alternative to `<RANGE>`).
-        #[arg(long, value_name = "REF", conflicts_with_all = ["range", "chapters"])]
+        #[arg(long, value_name = "REF", conflicts_with_all = ["range", "chapters", "groups"])]
         from: Option<String>,
 
         /// Range end reference (alternative to `<RANGE>`).
-        #[arg(long, value_name = "REF", conflicts_with_all = ["range", "chapters"])]
+        #[arg(long, value_name = "REF", conflicts_with_all = ["range", "chapters", "groups"])]
         to: Option<String>,
 
         /// Commit selected Sheaf Chapters directly from their masks without touching `.git/index` or the live worktree (repeatable).
-        #[arg(long = "chapter", value_name = "LABEL", conflicts_with_all = ["range", "from", "to"])]
+        #[arg(long = "chapter", value_name = "LABEL", group = "chapter_plan", conflicts_with_all = ["range", "from", "to", "groups"])]
         chapters: Vec<String>,
+
+        /// Grouped multi-commit Chapter plan: comma-separated Chapter labels/IDs per commit (repeatable).
+        #[arg(long = "group", value_name = "CH1,CH2,...", group = "chapter_plan", conflicts_with_all = ["range", "from", "to", "chapters", "stack", "squash"])]
+        groups: Vec<String>,
+
+        /// Optional per-group commit message matching repeatable `--group` entries in order.
+        #[arg(long = "group-message", value_name = "MSG", requires = "groups")]
+        group_messages: Vec<String>,
 
         /// Create one Git commit per selected Chapter in order (default when `--chapter` is passed).
         #[arg(long, conflicts_with = "squash", requires = "chapters")]
@@ -451,19 +477,19 @@ pub enum Command {
         squash: bool,
 
         /// Include edits by all actors within each selected Chapter span.
-        #[arg(long = "all-actors", requires = "chapters")]
+        #[arg(long = "all-actors", requires = "chapter_plan")]
         all_actors: bool,
 
         /// Physically compact contiguous Sheets inside each committed Chapter when safe.
-        #[arg(long = "compact-chapters", requires = "chapters")]
+        #[arg(long = "compact-chapters", requires = "chapter_plan")]
         compact_chapters: bool,
 
         /// Physically squash Sheet history across all selected Chapters when safe.
-        #[arg(long = "squash-history", requires = "chapters")]
+        #[arg(long = "squash-history", requires = "chapter_plan")]
         squash_history: bool,
 
         /// Allow committing selected Chapters even when `.git/index` already has staged changes.
-        #[arg(long = "allow-staged", requires = "chapters")]
+        #[arg(long = "allow-staged", requires = "chapter_plan")]
         allow_staged: bool,
 
         /// Preview the commit span and changed files without running `git commit`.
@@ -1040,7 +1066,7 @@ mod tests {
                 external_ref,
                 ..
             } => {
-                assert_eq!(label, "cp1");
+                assert_eq!(label.as_deref(), Some("cp1"));
                 assert_eq!(at_lsn, Some(42));
                 assert_eq!(external_ref.as_deref(), Some("gh:org/repo#1"));
             }
@@ -1267,6 +1293,7 @@ mod tests {
                 allow_staged,
                 dry_run,
                 git_args,
+                ..
             } => {
                 assert!(range.is_none());
                 assert!(from.is_none());

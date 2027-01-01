@@ -80,6 +80,7 @@ enum ArgType {
     StringArray,
     StringMap,
     RefOrInteger,
+    ChapterGroupArray,
     Enum(&'static [&'static str]),
 }
 
@@ -113,6 +114,18 @@ impl ArgSpec {
                     { "type": "integer", "minimum": 0 },
                     { "type": "string" }
                 ]
+            }),
+            ArgType::ChapterGroupArray => json!({
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "chapters": { "type": "array", "items": { "type": "string" } },
+                        "message": { "type": "string" }
+                    },
+                    "required": ["chapters"],
+                    "additionalProperties": false
+                }
             }),
             ArgType::Enum(values) => json!({
                 "type": "string",
@@ -239,6 +252,12 @@ fn read_only_tools() -> Vec<Tool> {
                     kind: ArgType::Boolean,
                     required: false,
                     description: "When true, unfold Chapters collapsed under Git commit frames as top-level timeline entries.",
+                },
+                ArgSpec {
+                    name: "kinds",
+                    kind: ArgType::StringArray,
+                    required: false,
+                    description: "Optional filter restricting returned entry kinds to any subset of `sheet`, `dirop`, `chapter`, `branch`, `commit_frame`.",
                 },
             ],
             enforce_policy: false,
@@ -608,13 +627,31 @@ fn write_tools() -> Vec<Tool> {
         Tool {
             name: "sheaf_v2_chapter",
             method: "chapter",
-            description: "Stamp a named Chapter boundary on the timeline (recommended at the start of every agent turn so the whole turn can be inspected or undone cleanly).",
+            description: "Stamp a named Chapter boundary on the timeline (recommended at the start of every agent turn so the whole turn can be inspected or undone cleanly), or list Chapters read-only via `action: \"list\"`.",
             args: vec![
+                ArgSpec {
+                    name: "action",
+                    kind: ArgType::Enum(&["stamp", "list"]),
+                    required: false,
+                    description: "Action: \"stamp\" (default, creates a Chapter) or \"list\" (read-only list of Chapters).",
+                },
                 ArgSpec {
                     name: "label",
                     kind: ArgType::String,
-                    required: true,
-                    description: "Non-empty Chapter label (e.g. \"before-auth-refactor\").",
+                    required: false,
+                    description: "Non-empty Chapter label (required for \"stamp\", e.g. \"before-auth-refactor\").",
+                },
+                ArgSpec {
+                    name: "limit",
+                    kind: ArgType::Integer,
+                    required: false,
+                    description: "For `list`: maximum Chapters to return (default 200, max 10000).",
+                },
+                ArgSpec {
+                    name: "uncommitted_only",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "For `list`: when true, return only open/uncommitted Chapters.",
                 },
                 ArgSpec {
                     name: "scope",
@@ -1232,7 +1269,13 @@ fn write_tools() -> Vec<Tool> {
                     name: "chapters",
                     kind: ArgType::StringArray,
                     required: false,
-                    description: "Chapter labels or IDs to commit into Git in order (cannot be combined with `range`, `from`, or `to`).",
+                    description: "Chapter labels or IDs to commit into Git in order (cannot be combined with `range`, `from`, `to`, or `chapter_groups`).",
+                },
+                ArgSpec {
+                    name: "chapter_groups",
+                    kind: ArgType::ChapterGroupArray,
+                    required: false,
+                    description: "Grouped multi-commit Chapter plan: each item `{ chapters: [...], message?: \"...\" }` becomes one Git commit (mutually exclusive with `chapters`, `mode`, `range`, `from`, `to`).",
                 },
                 ArgSpec {
                     name: "mode",
@@ -2089,6 +2132,61 @@ fn validate_arguments(tool: &Tool, arguments: &Value) -> Result<Value, String> {
                     ));
                 }
             }
+            ArgType::ChapterGroupArray => match value.as_array() {
+                Some(items) => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for (idx, item) in items.iter().enumerate() {
+                        let Some(obj) = item.as_object() else {
+                            return Err(format!(
+                                "invalid params: `{key}[{idx}]` must be an object with `chapters` and optional `message`"
+                            ));
+                        };
+                        for k in obj.keys() {
+                            if k != "chapters" && k != "message" {
+                                return Err(format!(
+                                    "invalid params: unknown field `{k}` in `{key}[{idx}]`"
+                                ));
+                            }
+                        }
+                        let Some(chs) = obj.get("chapters").and_then(Value::as_array) else {
+                            return Err(format!(
+                                "invalid params: `{key}[{idx}].chapters` must be a non-empty array of strings"
+                            ));
+                        };
+                        if chs.is_empty() {
+                            return Err(format!(
+                                "invalid params: `{key}[{idx}].chapters` must not be empty"
+                            ));
+                        }
+                        let mut ch_out = Vec::with_capacity(chs.len());
+                        for c in chs {
+                            let Some(s) = c.as_str() else {
+                                return Err(format!(
+                                    "invalid params: `{key}[{idx}].chapters` entries must be strings"
+                                ));
+                            };
+                            ch_out.push(s.to_owned());
+                        }
+                        let mut g_obj = serde_json::Map::new();
+                        g_obj.insert("chapters".to_owned(), json!(ch_out));
+                        if let Some(msg) = obj.get("message") {
+                            let Some(s) = msg.as_str() else {
+                                return Err(format!(
+                                    "invalid params: `{key}[{idx}].message` must be a string"
+                                ));
+                            };
+                            g_obj.insert("message".to_owned(), json!(s));
+                        }
+                        out.push(Value::Object(g_obj));
+                    }
+                    validated.insert(key.clone(), json!(out));
+                }
+                None => {
+                    return Err(format!(
+                        "invalid params: `{key}` must be an array of `{{ chapters, message? }}` objects"
+                    ));
+                }
+            },
         }
     }
     Ok(Value::Object(validated))
@@ -2902,6 +3000,7 @@ mod tests {
         }
         for field in [
             "chapters",
+            "chapter_groups",
             "mode",
             "all_actors",
             "compact_chapters",
@@ -2915,6 +3014,55 @@ mod tests {
                 "missing description for `{field}` on sheaf_v2_commit"
             );
         }
+        assert_eq!(commit_props["chapter_groups"]["type"], json!("array"));
+    }
+
+    #[test]
+    fn wave2_mcp_chapter_list_log_kinds_and_chapter_groups_validate() {
+        let cfg = test_config(true);
+        let tools = tool_definitions(&cfg);
+        let ch_tool = tools
+            .iter()
+            .find(|t| t.name == "sheaf_v2_chapter")
+            .unwrap();
+        let ch_list = validate_arguments(
+            ch_tool,
+            &json!({ "action": "list", "uncommitted_only": true, "limit": 20 }),
+        )
+        .expect("valid chapter list");
+        assert_eq!(ch_list["action"], "list");
+
+        let log_tool = tools.iter().find(|t| t.name == "sheaf_v2_log").unwrap();
+        let log_v = validate_arguments(log_tool, &json!({ "kinds": ["chapter"] }))
+            .expect("valid log kinds");
+        assert_eq!(log_v["kinds"], json!(["chapter"]));
+
+        let commit_tool = tools.iter().find(|t| t.name == "sheaf_v2_commit").unwrap();
+        let cg = validate_arguments(
+            commit_tool,
+            &json!({
+                "chapter_groups": [
+                    { "chapters": ["c1", "c2"], "message": "feat: one" },
+                    { "chapters": ["c3"] }
+                ]
+            }),
+        )
+        .expect("valid chapter_groups");
+        assert_eq!(cg["chapter_groups"].as_array().unwrap().len(), 2);
+        assert!(
+            validate_arguments(
+                commit_tool,
+                &json!({ "chapter_groups": [{ "chapters": [] }] })
+            )
+            .is_err()
+        );
+        assert!(
+            validate_arguments(
+                commit_tool,
+                &json!({ "chapter_groups": [{ "chapters": ["c1"], "bogus": 1 }] })
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -111,6 +111,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             git_branch,
             external_ref,
             expand,
+            kind,
         } => {
             let mut params = serde_json::Map::new();
             if let Some(path) = path {
@@ -130,6 +131,20 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             }
             if *expand {
                 params.insert("expand".to_owned(), json!(true));
+            }
+            if !kind.is_empty() {
+                let mut kinds = Vec::new();
+                for item in kind {
+                    for part in item.split(',') {
+                        let trimmed = part.trim();
+                        if !trimmed.is_empty() {
+                            kinds.push(trimmed.to_owned());
+                        }
+                    }
+                }
+                if !kinds.is_empty() {
+                    params.insert("kinds".to_owned(), json!(kinds));
+                }
             }
             let root = root::resolve_store_root(single_root)?;
             let result = protocol::call_read_only(&root, "log", Value::Object(params))?;
@@ -159,11 +174,50 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         }
         Command::Chapter {
             label,
+            list,
+            limit,
+            uncommitted,
             scope,
             pin,
             at_lsn,
             external_ref,
         } => {
+            let is_bare_list = label.as_deref() == Some("list")
+                && scope.is_none()
+                && !*pin
+                && at_lsn.is_none()
+                && external_ref.is_none();
+            if *list || is_bare_list {
+                if *list && label.is_some() {
+                    return Err(CliError::new(
+                        "invalid_params",
+                        "`sheaf chapter --list` does not accept a label",
+                    ));
+                }
+                let mut params = serde_json::Map::new();
+                params.insert("action".to_owned(), json!("list"));
+                if let Some(n) = limit {
+                    params.insert("limit".to_owned(), json!(n));
+                }
+                if *uncommitted {
+                    params.insert("uncommitted_only".to_owned(), json!(true));
+                }
+                let root = root::resolve_store_root(single_root)?;
+                let result = protocol::call_read_only(&root, "chapter", Value::Object(params))?;
+                return report::print_result("chapter", &result, cli.json);
+            }
+            if limit.is_some() || *uncommitted {
+                return Err(CliError::new(
+                    "invalid_params",
+                    "`--limit` and `--uncommitted` are only valid with `sheaf chapter --list`",
+                ));
+            }
+            let Some(label) = label else {
+                return Err(CliError::new(
+                    "invalid_params",
+                    "chapter label is required (or pass `--list`)",
+                ));
+            };
             let mut params = serde_json::Map::new();
             params.insert("label".to_owned(), json!(label));
             if let Some(scope) = scope {
@@ -890,6 +944,8 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             from,
             to,
             chapters,
+            groups,
+            group_messages,
             stack,
             squash,
             all_actors,
@@ -899,23 +955,35 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             dry_run,
             git_args,
         } => {
-            if chapters.is_empty() {
+            if chapters.is_empty() && groups.is_empty() {
                 if *stack
                     || *squash
                     || *all_actors
                     || *compact_chapters
                     || *squash_history
                     || *allow_staged
+                    || !group_messages.is_empty()
                 {
                     return Err(CliError::new(
                         "invalid_params",
-                        "`--stack`, `--squash`, `--all-actors`, `--compact-chapters`, `--squash-history`, and `--allow-staged` require `--chapter`",
+                        "`--stack`, `--squash`, `--all-actors`, `--compact-chapters`, `--squash-history`, and `--allow-staged` require `--chapter` or `--group`",
                     ));
                 }
                 if range.is_some() && (from.is_some() || to.is_some()) {
                     return Err(CliError::new(
                         "invalid_params",
                         "commit `<RANGE>` cannot be combined with `--from` or `--to`",
+                    ));
+                }
+            } else if !groups.is_empty() {
+                if !group_messages.is_empty() && group_messages.len() != groups.len() {
+                    return Err(CliError::new(
+                        "invalid_params",
+                        format!(
+                            "`--group-message` count ({}) must match `--group` count ({})",
+                            group_messages.len(),
+                            groups.len()
+                        ),
                     ));
                 }
             } else {
@@ -939,6 +1007,30 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 }
             }
 
+            let chapter_groups = if groups.is_empty() {
+                None
+            } else {
+                let mut built = Vec::with_capacity(groups.len());
+                for (idx, raw) in groups.iter().enumerate() {
+                    let chs: Vec<String> = raw
+                        .split(',')
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if chs.is_empty() {
+                        return Err(CliError::new(
+                            "invalid_params",
+                            format!("commit `--group` #{idx} must contain at least one chapter label or ID"),
+                        ));
+                    }
+                    built.push(sheaf_protocol::dto::CommitChapterGroup {
+                        chapters: chs,
+                        message: group_messages.get(idx).cloned(),
+                    });
+                }
+                Some(built)
+            };
+
             let params = CommitParams {
                 range: range.clone(),
                 from: from.as_deref().map(ref_param_value),
@@ -954,6 +1046,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 } else {
                     Some(chapters.clone())
                 },
+                chapter_groups,
                 mode: if chapters.is_empty() {
                     None
                 } else if *squash {

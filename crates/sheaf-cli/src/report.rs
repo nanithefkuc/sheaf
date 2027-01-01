@@ -503,6 +503,43 @@ fn format_recover(value: &Value) -> String {
 }
 
 fn format_chapter(value: &Value) -> String {
+    if let Some(chapters) = value.get("chapters").and_then(Value::as_array) {
+        if chapters.is_empty() {
+            return "no chapters recorded".to_owned();
+        }
+        let mut lines = Vec::with_capacity(chapters.len() + 1);
+        for ch in chapters {
+            let label = get_str(ch, "label").unwrap_or("?");
+            let id = ch.get("id").cloned().unwrap_or(Value::Null);
+            let lsn = ch.get("lsn").cloned().unwrap_or(Value::Null);
+            let scope = get_str(ch, "scope").unwrap_or("?");
+            let pinned = if ch.get("pinned").and_then(Value::as_bool).unwrap_or(false) {
+                " [pinned]"
+            } else {
+                ""
+            };
+            let collapsed = if ch.get("collapsed").and_then(Value::as_bool).unwrap_or(false) {
+                match get_str(ch, "commit_sha") {
+                    Some(sha) => format!(" [collapsed in {}]", &sha[..sha.len().min(8)]),
+                    None => " [collapsed]".to_owned(),
+                }
+            } else {
+                String::new()
+            };
+            let ref_suffix = match get_str(ch, "external_ref").filter(|s| !s.is_empty()) {
+                Some(ext) => format!(" [ref={ext}]"),
+                None => String::new(),
+            };
+            lines.push(format!(
+                "ch_{id}  lsn {lsn}  {label:?}  scope={scope}{pinned}{collapsed}{ref_suffix}"
+            ));
+        }
+        if value.get("truncated").and_then(Value::as_bool) == Some(true) {
+            let total = value.get("total").and_then(Value::as_u64).unwrap_or(0);
+            lines.push(format!("... ({} of {total} shown)", chapters.len()));
+        }
+        return lines.join("\n");
+    }
     match value.get("chapter") {
         Some(chapter) => {
             let label = get_str(chapter, "label").unwrap_or("?");

@@ -30,6 +30,10 @@ pub struct LogParams {
     pub external_ref: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expand: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kinds: Option<Vec<String>>,
 }
 
 /// Parameters for `diff`.
@@ -61,10 +65,13 @@ pub struct RecoverParams {
 }
 
 /// Parameters for `chapter`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct ChapterParams {
-    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pinned: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -75,18 +82,33 @@ pub struct ChapterParams {
     pub external_ref: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<BTreeMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uncommitted_only: Option<bool>,
 }
 
 impl ChapterParams {
-    /// Creates `chapter` params with a required label and all optional fields unset.
+    /// Creates `chapter` stamp params with a label and all optional fields unset.
     pub fn new(label: impl Into<String>) -> Self {
         Self {
-            label: label.into(),
+            action: None,
+            label: Some(label.into()),
             pinned: None,
             scope: None,
             at_lsn: None,
             external_ref: None,
             metadata: None,
+            limit: None,
+            uncommitted_only: None,
+        }
+    }
+
+    /// Creates read-only `chapter` list params.
+    pub fn list() -> Self {
+        Self {
+            action: Some("list".to_owned()),
+            ..Self::default()
         }
     }
 }
@@ -480,6 +502,16 @@ pub struct VerifyParams {
     pub view: Option<String>,
 }
 
+/// One explicit group of Chapters to squash into a single Git commit inside
+/// [`CommitParams::chapter_groups`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CommitChapterGroup {
+    pub chapters: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
 /// Parameters for `commit`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -496,6 +528,8 @@ pub struct CommitParams {
     pub dry_run: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chapters: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chapter_groups: Option<Vec<CommitChapterGroup>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1257,7 +1291,11 @@ mod tests {
 
     #[test]
     fn required_field_request_params_stay_strict_and_omit_none() {
-        assert!(serde_json::from_value::<ChapterParams>(json!({})).is_err());
+        assert!(serde_json::from_value::<ChapterParams>(json!({"bogus": 1})).is_err());
+        assert_eq!(
+            serde_json::from_value::<ChapterParams>(json!({"action": "list"})).unwrap(),
+            ChapterParams::list()
+        );
         assert!(serde_json::from_value::<RegisterSessionParams>(json!({"session": "s"})).is_err());
         assert!(serde_json::from_value::<DirtyBuffersParams>(json!({"session": "s"})).is_err());
         assert!(serde_json::from_value::<DraftParams>(json!({})).is_err());

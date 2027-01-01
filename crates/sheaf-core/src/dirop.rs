@@ -48,6 +48,22 @@ impl RelPath {
         &self.0
     }
 
+    /// Parses a repo-relative directory/file prefix filter, tolerating leading
+    /// `./` prefixes and trailing `/` slashes (e.g. `"crates/foo/src/"` ->
+    /// `"crates/foo/src"`), while still rejecting absolute paths (`"/"`,
+    /// `"/src/"`), empty interior segments (`"a//b/"`), `.` / `..`, and NULs.
+    pub fn from_prefix_filter(raw: &str) -> Result<Self, RelPathError> {
+        if raw.starts_with('/') {
+            return RelPath::new(raw);
+        }
+        let mut s = raw;
+        while let Some(rest) = s.strip_prefix("./") {
+            s = rest;
+        }
+        let trimmed = s.trim_end_matches('/');
+        RelPath::new(trimmed)
+    }
+
     /// Joins normalized non-empty components with `/` into a validated [`RelPath`].
     pub fn from_components<'a>(
         components: impl IntoIterator<Item = &'a str>,

@@ -54,6 +54,7 @@ pub fn serve(root: &Path, method: &str, params: &Value) -> Result<Value, CliErro
         "doctor" => Ok(doctor(&store, root)),
         "recover" => recover(&store, root, params),
         "branch" => branch_list(&store, root, params),
+        "chapter" => chapter_list(&store, root, params),
         "grep" => grep(&store, root, params),
         "usage" => usage(&store, params),
         other => Err(CliError::new(
@@ -278,6 +279,105 @@ fn attach_annotation(obj: &mut Value, info: Option<&AnnotationInfo>) {
     }
 }
 
+fn parse_log_kinds_offline(
+    params: &Value,
+) -> Result<Option<std::collections::BTreeSet<String>>, CliError> {
+    let mut out = std::collections::BTreeSet::new();
+    let mut any = false;
+    if let Some(k) = params.get("kind").and_then(Value::as_str) {
+        any = true;
+        for part in k.split(',') {
+            let trimmed = part.trim();
+            if !matches!(
+                trimmed,
+                "sheet" | "dirop" | "chapter" | "branch" | "commit_frame"
+            ) {
+                return Err(CliError::new(
+                    "invalid_params",
+                    format!("unknown log kind {trimmed:?}; expected sheet, dirop, chapter, branch, or commit_frame"),
+                ));
+            }
+            out.insert(trimmed.to_owned());
+        }
+    }
+    if let Some(list) = params.get("kinds").and_then(Value::as_array) {
+        any = true;
+        if list.is_empty() {
+            return Err(CliError::new("invalid_params", "log `kinds` must not be empty"));
+        }
+        for item in list {
+            let Some(trimmed) = item.as_str().map(str::trim) else {
+                return Err(CliError::new("invalid_params", "log `kinds` entries must be strings"));
+            };
+            if !matches!(
+                trimmed,
+                "sheet" | "dirop" | "chapter" | "branch" | "commit_frame"
+            ) {
+                return Err(CliError::new(
+                    "invalid_params",
+                    format!("unknown log kind {trimmed:?}; expected sheet, dirop, chapter, branch, or commit_frame"),
+                ));
+            }
+            out.insert(trimmed.to_owned());
+        }
+    }
+    if any {
+        Ok(Some(out))
+    } else {
+        Ok(None)
+    }
+}
+
+fn chapter_list(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, CliError> {
+    if params.get("action").and_then(Value::as_str) != Some("list") {
+        return Err(CliError::new(
+            "invalid_params",
+            "offline `chapter` supports only read-only action \"list\"",
+        ));
+    }
+    let limit = params
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|n| n.min(MAX_LOG_LIMIT as u64) as usize)
+        .unwrap_or(DEFAULT_LOG_LIMIT);
+    let uncommitted_only = params
+        .get("uncommitted_only")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let timeline = store.timeline();
+    let actors = timeline.actors();
+    let fold = sheafd::git_interop::commit_frame_fold_info(store.records());
+    let mut chapters = Vec::new();
+    for ch in timeline.chapters().iter().rev() {
+        let commit_sha = fold.collapsed_chapters.get(&ch.id);
+        if uncommitted_only && commit_sha.is_some() {
+            continue;
+        }
+        let mut entry = json!({
+            "id": ch.id,
+            "lsn": ch.lsn,
+            "view": ch.view_id,
+            "label": ch.label,
+            "scope": views::scope_json(&ch.scope, actors),
+            "pinned": ch.pinned,
+            "collapsed": commit_sha.is_some(),
+        });
+        if let Some(sha) = commit_sha {
+            entry["commit_sha"] = json!(sha);
+        }
+        attach_annotation(&mut entry, timeline.chapter_annotation(ch.id));
+        chapters.push(entry);
+    }
+    let total = chapters.len();
+    chapters.truncate(limit);
+    Ok(json!({
+        "root": sheafd::error::root_json(root),
+        "chapters": chapters,
+        "total": total,
+        "truncated": total > chapters.len(),
+    }))
+}
+
 fn log(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, CliError> {
     let limit = match params.get("limit") {
         None => DEFAULT_LOG_LIMIT,
@@ -290,10 +390,18 @@ fn log(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, CliE
     };
     let follow = params.get("follow").and_then(Value::as_bool).unwrap_or(false);
     let expand = params.get("expand").and_then(Value::as_bool).unwrap_or(false);
+    let kind_filter = parse_log_kinds_offline(params)?;
+    let want_sheets = kind_filter.as_ref().is_none_or(|k| k.contains("sheet"));
+    let want_dirops = kind_filter.as_ref().is_none_or(|k| k.contains("dirop"));
+    let want_chapters = kind_filter.as_ref().is_none_or(|k| k.contains("chapter"));
+    let want_branches = kind_filter.as_ref().is_none_or(|k| k.contains("branch"));
+    let want_commit_frames = kind_filter
+        .as_ref()
+        .is_none_or(|k| k.contains("commit_frame"));
     let filter = match params.get("path").and_then(Value::as_str) {
         None => None,
         Some(path) => Some(
-            RelPath::new(path)
+            RelPath::from_prefix_filter(path)
                 .map_err(|err| CliError::new("invalid_params", format!("invalid log path: {err}")))?,
         ),
     };
@@ -330,111 +438,125 @@ fn log(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, CliE
         None
     };
     let mut entries: Vec<Value> = Vec::new();
-    for file in timeline.file_ids() {
-        let path = paths.path_of(file).map(|path| path.as_str().to_owned());
-        let live_mask = timeline.mask(0, file).unwrap_or_default();
-        let Some(dag) = timeline.file_dag(file) else {
-            continue;
-        };
-        for sheet in dag.iter() {
-            let eff_actor = timeline.sheet_effective_actor(sheet);
-            let mut entry = json!({
-                "lsn": sheet.id,
-                "kind": "sheet",
-                "file_id": file,
-                "path": path,
-                "on": live_mask.contains(sheet.id),
-                "actor": actors.name(eff_actor),
-                "timestamp_ns": sheet.timestamp_ns,
-                "op_group": timeline.op_group_of(sheet.id).or(sheet.op_group),
-                "flags": {
-                    "stale_write": sheet.flags.contains(SheetFlags::STALE_WRITE),
-                    "conflict": sheet.flags.contains(SheetFlags::CONFLICT),
-                },
-                "content_kind": views::content_kind_name(&sheet.payload),
-                "size": views::sheet_size(sheet),
-                "diff_stats": views::sheet_diff_stats(sheet),
-            });
-            attach_annotation(&mut entry, timeline.sheet_annotation(sheet.id));
-            entries.push(entry);
+    if want_sheets {
+        for file in timeline.file_ids() {
+            let path = paths.path_of(file).map(|path| path.as_str().to_owned());
+            let live_mask = timeline.mask(0, file).unwrap_or_default();
+            let Some(dag) = timeline.file_dag(file) else {
+                continue;
+            };
+            for sheet in dag.iter() {
+                let eff_actor = timeline.sheet_effective_actor(sheet);
+                let mut entry = json!({
+                    "lsn": sheet.id,
+                    "kind": "sheet",
+                    "file_id": file,
+                    "path": path,
+                    "on": live_mask.contains(sheet.id),
+                    "actor": actors.name(eff_actor),
+                    "timestamp_ns": sheet.timestamp_ns,
+                    "op_group": timeline.op_group_of(sheet.id).or(sheet.op_group),
+                    "flags": {
+                        "stale_write": sheet.flags.contains(SheetFlags::STALE_WRITE),
+                        "conflict": sheet.flags.contains(SheetFlags::CONFLICT),
+                    },
+                    "content_kind": views::content_kind_name(&sheet.payload),
+                    "size": views::sheet_size(sheet),
+                    "diff_stats": views::sheet_diff_stats(sheet),
+                });
+                attach_annotation(&mut entry, timeline.sheet_annotation(sheet.id));
+                entries.push(entry);
+            }
         }
     }
-    for op in timeline.dir_log().ops() {
-        let mut entry = json!({
-            "lsn": op.id,
-            "kind": "dirop",
-            "file_id": op.file_id,
-            "path": views::dirop_path(op),
-            "op": views::dirop_kind_name(op),
-            "on": dir_mask.contains(op.id),
-        });
-        attach_annotation(&mut entry, timeline.dirop_annotation(op.id));
-        entries.push(entry);
+    if want_dirops {
+        for op in timeline.dir_log().ops() {
+            let mut entry = json!({
+                "lsn": op.id,
+                "kind": "dirop",
+                "file_id": op.file_id,
+                "path": views::dirop_path(op),
+                "op": views::dirop_kind_name(op),
+                "on": dir_mask.contains(op.id),
+            });
+            attach_annotation(&mut entry, timeline.dirop_annotation(op.id));
+            entries.push(entry);
+        }
     }
     let mut chapter_entries_by_id: std::collections::BTreeMap<u64, Value> =
         std::collections::BTreeMap::new();
-    for chapter in timeline.chapters() {
-        let mut entry = json!({
-            "lsn": chapter.lsn,
-            "kind": "chapter",
-            "id": chapter.id,
-            "view": chapter.view_id,
-            "label": chapter.label,
-            "scope": views::scope_json(&chapter.scope, actors),
-            "pinned": chapter.pinned,
-        });
-        attach_annotation(&mut entry, timeline.chapter_annotation(chapter.id));
-        chapter_entries_by_id.insert(chapter.id, entry.clone());
-        if let Some(commit_sha) = fold.collapsed_chapters.get(&chapter.id) {
-            if expand {
-                entry["collapsed"] = json!(true);
-                entry["commit_sha"] = json!(commit_sha);
-                entries.push(entry);
+    if want_chapters || want_commit_frames {
+        for chapter in timeline.chapters() {
+            let mut entry = json!({
+                "lsn": chapter.lsn,
+                "kind": "chapter",
+                "id": chapter.id,
+                "view": chapter.view_id,
+                "label": chapter.label,
+                "scope": views::scope_json(&chapter.scope, actors),
+                "pinned": chapter.pinned,
+            });
+            attach_annotation(&mut entry, timeline.chapter_annotation(chapter.id));
+            if want_commit_frames {
+                chapter_entries_by_id.insert(chapter.id, entry.clone());
             }
-        } else {
+            if want_chapters {
+                if let Some(commit_sha) = fold.collapsed_chapters.get(&chapter.id) {
+                    if expand {
+                        entry["collapsed"] = json!(true);
+                        entry["commit_sha"] = json!(commit_sha);
+                        entries.push(entry);
+                    }
+                } else {
+                    entries.push(entry);
+                }
+            }
+        }
+    }
+    if want_branches {
+        for (name, branch) in timeline.branches() {
+            let mut entry = json!({
+                "lsn": branch.at,
+                "kind": "branch",
+                "name": name,
+                "view": branch.view,
+                "files": branch.masks.len(),
+            });
+            attach_annotation(&mut entry, timeline.branch_annotation(name));
             entries.push(entry);
         }
     }
-    for (name, branch) in timeline.branches() {
-        let mut entry = json!({
-            "lsn": branch.at,
-            "kind": "branch",
-            "name": name,
-            "view": branch.view,
-            "files": branch.masks.len(),
-        });
-        attach_annotation(&mut entry, timeline.branch_annotation(name));
-        entries.push(entry);
-    }
-    for frame in &fold.frames {
-        let mut entry = json!({
-            "lsn": frame.lsn,
-            "kind": "commit_frame",
-            "sha": frame.sha,
-            "start_lsn": frame.start_lsn,
-            "end_lsn": frame.end_lsn,
-            "git_branch": frame.branch,
-            "message": frame.message,
-            "amended": frame.amended,
-        });
-        attach_annotation(&mut entry, timeline.commit_frame_annotation(frame.lsn));
-        if let Some(cids) = fold.chapters_by_commit.get(&frame.sha) {
-            let mut folded_chapters = Vec::with_capacity(cids.len());
-            let mut labels = Vec::with_capacity(cids.len());
-            for cid in cids {
-                if let Some(ch_val) = chapter_entries_by_id.get(cid) {
-                    if let Some(lbl) = ch_val["label"].as_str() {
-                        labels.push(lbl.to_owned());
+    if want_commit_frames {
+        for frame in &fold.frames {
+            let mut entry = json!({
+                "lsn": frame.lsn,
+                "kind": "commit_frame",
+                "sha": frame.sha,
+                "start_lsn": frame.start_lsn,
+                "end_lsn": frame.end_lsn,
+                "git_branch": frame.branch,
+                "message": frame.message,
+                "amended": frame.amended,
+            });
+            attach_annotation(&mut entry, timeline.commit_frame_annotation(frame.lsn));
+            if let Some(cids) = fold.chapters_by_commit.get(&frame.sha) {
+                let mut folded_chapters = Vec::with_capacity(cids.len());
+                let mut labels = Vec::with_capacity(cids.len());
+                for cid in cids {
+                    if let Some(ch_val) = chapter_entries_by_id.get(cid) {
+                        if let Some(lbl) = ch_val["label"].as_str() {
+                            labels.push(lbl.to_owned());
+                        }
+                        folded_chapters.push(ch_val.clone());
                     }
-                    folded_chapters.push(ch_val.clone());
                 }
+                entry["collapsed_chapter_ids"] = json!(cids);
+                entry["collapsed_chapter_labels"] = json!(labels);
+                entry["collapsed_chapters"] = json!(folded_chapters);
+                entry["folded"] = json!(!expand);
             }
-            entry["collapsed_chapter_ids"] = json!(cids);
-            entry["collapsed_chapter_labels"] = json!(labels);
-            entry["collapsed_chapters"] = json!(folded_chapters);
-            entry["folded"] = json!(!expand);
+            entries.push(entry);
         }
-        entries.push(entry);
     }
     // Newest first.
     entries.sort_by_key(|entry| entry["lsn"].as_u64().unwrap_or(0));
@@ -577,7 +699,7 @@ fn diff(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, Cli
     let filter = match params.get("path").and_then(Value::as_str) {
         None => None,
         Some(path) => Some(
-            RelPath::new(path)
+            RelPath::from_prefix_filter(path)
                 .map_err(|err| CliError::new("invalid_params", format!("invalid diff path: {err}")))?,
         ),
     };

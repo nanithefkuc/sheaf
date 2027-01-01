@@ -30,6 +30,39 @@ fn rel_path_rejects_every_non_normalized_form() {
 }
 
 #[test]
+fn rel_path_prefix_filter_strips_trailing_slash_and_leading_dot_slash() {
+    assert_eq!(RelPath::from_prefix_filter("src/").unwrap().as_str(), "src");
+    assert_eq!(
+        RelPath::from_prefix_filter("crates/foo/src///")
+            .unwrap()
+            .as_str(),
+        "crates/foo/src"
+    );
+    assert_eq!(
+        RelPath::from_prefix_filter("././src/lib/").unwrap().as_str(),
+        "src/lib"
+    );
+    assert_eq!(
+        RelPath::from_prefix_filter("src/lib.rs").unwrap().as_str(),
+        "src/lib.rs"
+    );
+    for (bad, reason) in [
+        ("/", "absolute"),
+        ("/src/", "absolute"),
+        ("", "empty"),
+        ("./", "empty"),
+        ("a//b/", "empty, `.`, or `..` component"),
+        ("../src/", "empty, `.`, or `..` component"),
+        ("src/./", "empty, `.`, or `..` component"),
+        ("src/../", "empty, `.`, or `..` component"),
+        ("a\0b/", "contains NUL"),
+    ] {
+        let err = RelPath::from_prefix_filter(bad).expect_err(bad);
+        assert_eq!(err.reason, reason, "{bad:?}");
+    }
+}
+
+#[test]
 fn rel_path_prefix_is_component_wise() {
     let dir = RelPath::new("a/b").unwrap();
     assert!(RelPath::new("a/b").unwrap().starts_with(&dir));

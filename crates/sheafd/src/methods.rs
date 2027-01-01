@@ -50,6 +50,57 @@ use crate::runtime::Runtime;
 use crate::watchdog;
 use crate::views;
 
+fn parse_log_kinds(
+    single: Option<&str>,
+    many: Option<&[String]>,
+) -> Result<Option<std::collections::BTreeSet<String>>, sheaf_protocol::RpcError> {
+    let mut out = std::collections::BTreeSet::new();
+    let mut any = false;
+    if let Some(k) = single {
+        any = true;
+        for part in k.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                return Err(invalid_params("log `kind` must not be empty", None));
+            }
+            if !matches!(
+                trimmed,
+                "sheet" | "dirop" | "chapter" | "branch" | "commit_frame"
+            ) {
+                return Err(invalid_params(
+                    format!("unknown log kind {trimmed:?}; expected sheet, dirop, chapter, branch, or commit_frame"),
+                    None,
+                ));
+            }
+            out.insert(trimmed.to_owned());
+        }
+    }
+    if let Some(list) = many {
+        any = true;
+        if list.is_empty() {
+            return Err(invalid_params("log `kinds` must not be empty", None));
+        }
+        for k in list {
+            let trimmed = k.trim();
+            if !matches!(
+                trimmed,
+                "sheet" | "dirop" | "chapter" | "branch" | "commit_frame"
+            ) {
+                return Err(invalid_params(
+                    format!("unknown log kind {trimmed:?}; expected sheet, dirop, chapter, branch, or commit_frame"),
+                    None,
+                ));
+            }
+            out.insert(trimmed.to_owned());
+        }
+    }
+    if any {
+        Ok(Some(out))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Default `log` limit.
 const DEFAULT_LOG_LIMIT: usize = 200;
 /// Hard bound on `log` entries per response.
@@ -314,9 +365,17 @@ impl Runtime {
         let limit = params.limit.unwrap_or(DEFAULT_LOG_LIMIT).min(MAX_LOG_LIMIT);
         let follow = params.follow.unwrap_or(false);
         let expand = params.expand.unwrap_or(false);
+        let kind_filter = parse_log_kinds(params.kind.as_deref(), params.kinds.as_deref())?;
+        let want_sheets = kind_filter.as_ref().is_none_or(|k| k.contains("sheet"));
+        let want_dirops = kind_filter.as_ref().is_none_or(|k| k.contains("dirop"));
+        let want_chapters = kind_filter.as_ref().is_none_or(|k| k.contains("chapter"));
+        let want_branches = kind_filter.as_ref().is_none_or(|k| k.contains("branch"));
+        let want_commit_frames = kind_filter
+            .as_ref()
+            .is_none_or(|k| k.contains("commit_frame"));
         let filter = match params.path.as_deref() {
             Some(path) => Some(
-                RelPath::new(path)
+                RelPath::from_prefix_filter(path)
                     .map_err(|err| invalid_params(format!("invalid log path: {err}"), None))?,
             ),
             None => None,
@@ -359,114 +418,128 @@ impl Runtime {
         };
 
         let mut entries: Vec<Value> = Vec::new();
-        for file in timeline.file_ids() {
-            let path = paths.path_of(file).map(|path| path.as_str().to_owned());
-            let live_mask = timeline.mask(0, file).unwrap_or_default();
-            let Some(dag) = timeline.file_dag(file) else {
-                continue;
-            };
-            for sheet in dag.iter() {
-                let eff_actor = timeline.sheet_effective_actor(sheet);
-                let mut entry = json!({
-                    "lsn": sheet.id,
-                    "kind": "sheet",
-                    "file_id": file,
-                    "path": path,
-                    "on": live_mask.contains(sheet.id),
-                    "actor": actors.name(eff_actor),
-                    "timestamp_ns": sheet.timestamp_ns,
-                    "op_group": timeline.op_group_of(sheet.id).or(sheet.op_group),
-                    "flags": {
-                        "stale_write": sheet.flags.contains(SheetFlags::STALE_WRITE),
-                        "conflict": sheet.flags.contains(SheetFlags::CONFLICT),
-                    },
-                    "content_kind": views::content_kind_name(&sheet.payload),
-                    "size": views::sheet_size(sheet),
-                    "diff_stats": views::sheet_diff_stats(sheet),
-                });
-                attach_annotation(&mut entry, timeline.sheet_annotation(sheet.id));
-                entries.push(entry);
+        if want_sheets {
+            for file in timeline.file_ids() {
+                let path = paths.path_of(file).map(|path| path.as_str().to_owned());
+                let live_mask = timeline.mask(0, file).unwrap_or_default();
+                let Some(dag) = timeline.file_dag(file) else {
+                    continue;
+                };
+                for sheet in dag.iter() {
+                    let eff_actor = timeline.sheet_effective_actor(sheet);
+                    let mut entry = json!({
+                        "lsn": sheet.id,
+                        "kind": "sheet",
+                        "file_id": file,
+                        "path": path,
+                        "on": live_mask.contains(sheet.id),
+                        "actor": actors.name(eff_actor),
+                        "timestamp_ns": sheet.timestamp_ns,
+                        "op_group": timeline.op_group_of(sheet.id).or(sheet.op_group),
+                        "flags": {
+                            "stale_write": sheet.flags.contains(SheetFlags::STALE_WRITE),
+                            "conflict": sheet.flags.contains(SheetFlags::CONFLICT),
+                        },
+                        "content_kind": views::content_kind_name(&sheet.payload),
+                        "size": views::sheet_size(sheet),
+                        "diff_stats": views::sheet_diff_stats(sheet),
+                    });
+                    attach_annotation(&mut entry, timeline.sheet_annotation(sheet.id));
+                    entries.push(entry);
+                }
             }
         }
-        for op in timeline.dir_log().ops() {
-            let mut entry = json!({
-                "lsn": op.id,
-                "kind": "dirop",
-                "file_id": op.file_id,
-                "path": views::dirop_path(op),
-                "op": views::dirop_kind_name(op),
-                "on": dir_mask.contains(op.id),
-            });
-            attach_annotation(&mut entry, timeline.dirop_annotation(op.id));
-            entries.push(entry);
+        if want_dirops {
+            for op in timeline.dir_log().ops() {
+                let mut entry = json!({
+                    "lsn": op.id,
+                    "kind": "dirop",
+                    "file_id": op.file_id,
+                    "path": views::dirop_path(op),
+                    "op": views::dirop_kind_name(op),
+                    "on": dir_mask.contains(op.id),
+                });
+                attach_annotation(&mut entry, timeline.dirop_annotation(op.id));
+                entries.push(entry);
+            }
         }
 
         let mut chapter_entries_by_id: std::collections::BTreeMap<u64, Value> =
             std::collections::BTreeMap::new();
-        for chapter in timeline.chapters() {
-            let mut entry = json!({
-                "lsn": chapter.lsn,
-                "kind": "chapter",
-                "id": chapter.id,
-                "view": chapter.view_id,
-                "label": chapter.label,
-                "scope": views::scope_json(&chapter.scope, actors),
-                "pinned": chapter.pinned,
-            });
-            attach_annotation(&mut entry, timeline.chapter_annotation(chapter.id));
-            chapter_entries_by_id.insert(chapter.id, entry.clone());
-            if let Some(commit_sha) = fold.collapsed_chapters.get(&chapter.id) {
-                if expand {
-                    entry["collapsed"] = json!(true);
-                    entry["commit_sha"] = json!(commit_sha);
-                    entries.push(entry);
+        if want_chapters || want_commit_frames {
+            for chapter in timeline.chapters() {
+                let mut entry = json!({
+                    "lsn": chapter.lsn,
+                    "kind": "chapter",
+                    "id": chapter.id,
+                    "view": chapter.view_id,
+                    "label": chapter.label,
+                    "scope": views::scope_json(&chapter.scope, actors),
+                    "pinned": chapter.pinned,
+                });
+                attach_annotation(&mut entry, timeline.chapter_annotation(chapter.id));
+                if want_commit_frames {
+                    chapter_entries_by_id.insert(chapter.id, entry.clone());
                 }
-            } else {
+                if want_chapters {
+                    if let Some(commit_sha) = fold.collapsed_chapters.get(&chapter.id) {
+                        if expand {
+                            entry["collapsed"] = json!(true);
+                            entry["commit_sha"] = json!(commit_sha);
+                            entries.push(entry);
+                        }
+                    } else {
+                        entries.push(entry);
+                    }
+                }
+            }
+        }
+
+        if want_branches {
+            for (name, branch) in timeline.branches() {
+                let mut entry = json!({
+                    "lsn": branch.at,
+                    "kind": "branch",
+                    "name": name,
+                    "view": branch.view,
+                    "files": branch.masks.len(),
+                });
+                attach_annotation(&mut entry, timeline.branch_annotation(name));
                 entries.push(entry);
             }
         }
 
-        for (name, branch) in timeline.branches() {
-            let mut entry = json!({
-                "lsn": branch.at,
-                "kind": "branch",
-                "name": name,
-                "view": branch.view,
-                "files": branch.masks.len(),
-            });
-            attach_annotation(&mut entry, timeline.branch_annotation(name));
-            entries.push(entry);
-        }
-
-        for frame in &fold.frames {
-            let mut entry = json!({
-                "lsn": frame.lsn,
-                "kind": "commit_frame",
-                "sha": frame.sha,
-                "start_lsn": frame.start_lsn,
-                "end_lsn": frame.end_lsn,
-                "git_branch": frame.branch,
-                "message": frame.message,
-                "amended": frame.amended,
-            });
-            attach_annotation(&mut entry, timeline.commit_frame_annotation(frame.lsn));
-            if let Some(cids) = fold.chapters_by_commit.get(&frame.sha) {
-                let mut folded_chapters = Vec::with_capacity(cids.len());
-                let mut labels = Vec::with_capacity(cids.len());
-                for cid in cids {
-                    if let Some(ch_val) = chapter_entries_by_id.get(cid) {
-                        if let Some(lbl) = ch_val["label"].as_str() {
-                            labels.push(lbl.to_owned());
+        if want_commit_frames {
+            for frame in &fold.frames {
+                let mut entry = json!({
+                    "lsn": frame.lsn,
+                    "kind": "commit_frame",
+                    "sha": frame.sha,
+                    "start_lsn": frame.start_lsn,
+                    "end_lsn": frame.end_lsn,
+                    "git_branch": frame.branch,
+                    "message": frame.message,
+                    "amended": frame.amended,
+                });
+                attach_annotation(&mut entry, timeline.commit_frame_annotation(frame.lsn));
+                if let Some(cids) = fold.chapters_by_commit.get(&frame.sha) {
+                    let mut folded_chapters = Vec::with_capacity(cids.len());
+                    let mut labels = Vec::with_capacity(cids.len());
+                    for cid in cids {
+                        if let Some(ch_val) = chapter_entries_by_id.get(cid) {
+                            if let Some(lbl) = ch_val["label"].as_str() {
+                                labels.push(lbl.to_owned());
+                            }
+                            folded_chapters.push(ch_val.clone());
                         }
-                        folded_chapters.push(ch_val.clone());
                     }
+                    entry["collapsed_chapter_ids"] = json!(cids);
+                    entry["collapsed_chapter_labels"] = json!(labels);
+                    entry["collapsed_chapters"] = json!(folded_chapters);
+                    entry["folded"] = json!(!expand);
                 }
-                entry["collapsed_chapter_ids"] = json!(cids);
-                entry["collapsed_chapter_labels"] = json!(labels);
-                entry["collapsed_chapters"] = json!(folded_chapters);
-                entry["folded"] = json!(!expand);
+                entries.push(entry);
             }
-            entries.push(entry);
         }
 
         // Newest first.
@@ -612,7 +685,7 @@ impl Runtime {
         }
         let filter = match params.path.as_deref() {
             Some(path) => Some(
-                RelPath::new(path)
+                RelPath::from_prefix_filter(path)
                     .map_err(|err| invalid_params(format!("invalid diff path: {err}"), None))?,
             ),
             None => None,
@@ -962,12 +1035,60 @@ impl Runtime {
 
     // -- chapter ----------------------------------------------------------------
 
-    /// Stamps a Chapter boundary; persisted as a durable Chapter record.
+    /// Stamps a Chapter boundary, or lists Chapters read-only when `action == "list"`.
     fn method_chapter(&mut self, params: &Value) -> Result<Value, sheaf_protocol::RpcError> {
         let params: ChapterParams = parse_params(params)?;
-        if params.label.trim().is_empty() {
-            return Err(invalid_params("chapter label must not be empty", None));
+        match params.action.as_deref() {
+            Some("list") => {
+                let limit = params.limit.unwrap_or(DEFAULT_LOG_LIMIT).min(MAX_LOG_LIMIT);
+                let uncommitted_only = params.uncommitted_only.unwrap_or(false);
+                let timeline = self.store().timeline();
+                let actors = timeline.actors();
+                let fold = crate::git_interop::commit_frame_fold_info(self.store().records());
+                let mut chapters: Vec<Value> = Vec::new();
+                for ch in timeline.chapters().iter().rev() {
+                    let commit_sha = fold.collapsed_chapters.get(&ch.id);
+                    if uncommitted_only && commit_sha.is_some() {
+                        continue;
+                    }
+                    let mut entry = json!({
+                        "id": ch.id,
+                        "lsn": ch.lsn,
+                        "view": ch.view_id,
+                        "label": ch.label,
+                        "scope": views::scope_json(&ch.scope, actors),
+                        "pinned": ch.pinned,
+                        "collapsed": commit_sha.is_some(),
+                    });
+                    if let Some(sha) = commit_sha {
+                        entry["commit_sha"] = json!(sha);
+                    }
+                    attach_annotation(&mut entry, timeline.chapter_annotation(ch.id));
+                    chapters.push(entry);
+                }
+                let total = chapters.len();
+                chapters.truncate(limit);
+                return Ok(json!({
+                    "root": root_json(self.root()),
+                    "chapters": chapters,
+                    "total": total,
+                    "truncated": total > chapters.len(),
+                }));
+            }
+            None | Some("stamp") => {}
+            Some(other) => {
+                return Err(invalid_params(
+                    format!("invalid chapter action {other:?}; expected \"stamp\" or \"list\""),
+                    None,
+                ));
+            }
         }
+        let label = params
+            .label
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| invalid_params("chapter label must not be empty", None))?
+            .to_owned();
         if let Some(ref ext) = params.external_ref {
             if ext.trim().is_empty() {
                 return Err(invalid_params("external_ref must not be empty", None));
@@ -1004,7 +1125,7 @@ impl Runtime {
             .store_mut()
             .stamp_chapter_full(
                 0,
-                &params.label,
+                &label,
                 scope,
                 pinned,
                 params.at_lsn,
@@ -1225,7 +1346,7 @@ impl Runtime {
         let target = build_target(&params)?;
         let path_prefix = match params.path.as_deref() {
             Some(path) => Some(
-                RelPath::new(path)
+                RelPath::from_prefix_filter(path)
                     .map_err(|err| invalid_params(format!("invalid path: {err}"), None))?,
             ),
             None => None,
@@ -1361,7 +1482,7 @@ impl Runtime {
                 .plan_rewind(0, target_lsn, &ctx)
                 .map_err(|err| plan_error_to_rpc_with_timeline(err, timeline))?,
             Some(prefix) => {
-                let prefix_rel = RelPath::new(prefix)
+                let prefix_rel = RelPath::from_prefix_filter(prefix)
                     .map_err(|err| invalid_params(format!("invalid rewind path: {err}"), None))?;
                 let paths_now = timeline
                     .path_state(0)
@@ -1496,7 +1617,7 @@ impl Runtime {
         };
         let path_filter = match params.path.as_deref() {
             Some(p) => Some(
-                RelPath::new(p)
+                RelPath::from_prefix_filter(p)
                     .map_err(|err| invalid_params(format!("invalid compact path: {err}"), None))?,
             ),
             None => None,
@@ -2379,7 +2500,7 @@ impl Runtime {
                     .ok_or_else(|| invalid_params(format!("unknown view {name:?}"), None))?;
                 let path_filter = match params.path.as_deref() {
                     Some(p) => Some(
-                        RelPath::new(p)
+                        RelPath::from_prefix_filter(p)
                             .map_err(|err| invalid_params(format!("invalid path: {err}"), None))?,
                     ),
                     None => None,
@@ -2883,6 +3004,14 @@ impl Runtime {
 
     fn method_commit(&mut self, params: &Value) -> Result<Value, sheaf_protocol::RpcError> {
         let params: CommitParams = parse_params(params)?;
+        let has_chapters = params.chapters.is_some();
+        let has_groups = params.chapter_groups.is_some();
+        if has_chapters && has_groups {
+            return Err(invalid_params(
+                "commit `chapters` and `chapter_groups` are mutually exclusive",
+                None,
+            ));
+        }
         if let Some(ref chapters) = params.chapters {
             if chapters.is_empty() {
                 return Err(invalid_params(
@@ -2902,6 +3031,31 @@ impl Runtime {
                     None,
                 ));
             }
+        } else if let Some(ref groups) = params.chapter_groups {
+            if groups.is_empty() {
+                return Err(invalid_params(
+                    "commit `chapter_groups` must not be empty",
+                    None,
+                ));
+            }
+            if params.range.is_some()
+                || params.from.is_some()
+                || params.to.is_some()
+                || params.mode.is_some()
+            {
+                return Err(invalid_params(
+                    "commit `chapter_groups` cannot be combined with `range`, `from`, `to`, or `mode`",
+                    None,
+                ));
+            }
+            for (gi, g) in groups.iter().enumerate() {
+                if g.chapters.is_empty() || g.chapters.iter().any(|c| c.trim().is_empty()) {
+                    return Err(invalid_params(
+                        format!("commit `chapter_groups[{gi}].chapters` must be non-empty strings"),
+                        None,
+                    ));
+                }
+            }
         } else if params.mode.is_some()
             || params.all_actors == Some(true)
             || params.compact_chapters == Some(true)
@@ -2909,7 +3063,7 @@ impl Runtime {
             || params.allow_staged == Some(true)
         {
             return Err(invalid_params(
-                "commit `mode`, `all_actors`, `compact_chapters`, `squash_history`, and `allow_staged` require `chapters`",
+                "commit `mode`, `all_actors`, `compact_chapters`, `squash_history`, and `allow_staged` require `chapters` or `chapter_groups`",
                 None,
             ));
         }
@@ -2927,10 +3081,18 @@ impl Runtime {
             None
         };
 
-        if let Some(chapters) = params.chapters.filter(|c| !c.is_empty()) {
+        if has_chapters || has_groups {
+            let chapters = params.chapters.unwrap_or_default();
+            let chapter_groups = params.chapter_groups.unwrap_or_default();
+            let mode = if !chapter_groups.is_empty() {
+                "grouped".to_owned()
+            } else {
+                params.mode.unwrap_or_else(|| "stack".to_owned())
+            };
             let opts = crate::git_interop::ChapterCommitOpts {
                 chapters,
-                mode: params.mode.unwrap_or_else(|| "stack".to_owned()),
+                chapter_groups,
+                mode,
                 all_actors: params.all_actors.unwrap_or(false),
                 compact_chapters: params.compact_chapters.unwrap_or(false),
                 squash_history: params.squash_history.unwrap_or(false),

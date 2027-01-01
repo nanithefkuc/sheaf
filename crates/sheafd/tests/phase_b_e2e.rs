@@ -1364,6 +1364,141 @@ fn p8_commit_chapters_and_log_folding_e2e() {
     shutdown_daemon(client_ver, guard_ver);
 }
 
+#[test]
+fn wave2_gitignored_chapter_commit_grouped_plans_chapter_list_and_slash_filters() {
+    use sheaf_protocol::dto::{CommitChapterGroup, LogParams};
+
+    let repo = init_git_sheaf_repo(
+        &[
+            (".gitignore", "local.secret.toml\n"),
+            ("src/a.rs", "pub fn a() -> i32 { 0 }\n"),
+            ("local.secret.toml", "token = \"local-only\"\n"),
+        ],
+        20,
+        "",
+    );
+    let root = repo.path();
+    // Force Sheaf to track the gitignored file in its baseline (mirroring #36).
+    fs::write(root.join(".sheaf").join("ignore"), "!local.secret.toml\n").unwrap();
+    let guard = DaemonGuard::spawn_watcher(root);
+    let mut client = connect_daemon_ready(root);
+    wait_watching(&mut client, 3);
+
+    // Stamp 4 granular chapters, editing both tracked files and the gitignored local file.
+    client.chapter(&ChapterParams::new("g1")).unwrap();
+    fs::write(root.join("src/a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+    fs::write(root.join("local.secret.toml"), "token = \"local-v2\"\n").unwrap();
+    client.reconcile().unwrap();
+
+    client.chapter(&ChapterParams::new("g2")).unwrap();
+    fs::write(root.join("src/b.rs"), "pub fn b() -> i32 { 2 }\n").unwrap();
+    client.reconcile().unwrap();
+
+    client.chapter(&ChapterParams::new("g3")).unwrap();
+    fs::write(root.join("src/c.rs"), "pub fn c() -> i32 { 3 }\n").unwrap();
+    client.reconcile().unwrap();
+
+    client.chapter(&ChapterParams::new("g4")).unwrap();
+    fs::write(root.join("src/d.rs"), "pub fn d() -> i32 { 4 }\n").unwrap();
+    client.reconcile().unwrap();
+
+    // #41: lightweight chapter listing + log `kinds` filter.
+    let ch_list: Value = client
+        .call_method("chapter", &ChapterParams::list())
+        .expect("chapter list");
+    assert_eq!(ch_list["chapters"].as_array().unwrap().len(), 4);
+    let log_ch = client
+        .log(&LogParams {
+            kinds: Some(vec!["chapter".into()]),
+            ..Default::default()
+        })
+        .expect("log kinds=chapter");
+    assert_eq!(log_ch.entries.len(), 4);
+    assert!(log_ch.entries.iter().all(|e| e["kind"] == "chapter"));
+
+    // #46: trailing slash on directory prefix filters works across diff, grep, and log.
+    let diff_slash: Value = client
+        .call_method("diff", &json!({ "from": 0, "to": "@", "path": "src/" }))
+        .expect("diff trailing slash");
+    assert!(diff_slash["files"].as_array().unwrap().len() >= 4);
+    let grep_slash: Value = client
+        .call_method("grep", &json!({ "pattern": "pub fn a", "path": "./src/" }))
+        .expect("grep trailing slash");
+    assert_eq!(grep_slash["count"], 1);
+    let log_slash = client
+        .log(&LogParams {
+            path: Some("src/".into()),
+            kinds: Some(vec!["sheet".into()]),
+            ..Default::default()
+        })
+        .expect("log trailing slash");
+    assert!(!log_slash.entries.is_empty());
+
+    // #36 & #33: grouped commit succeeds despite gitignored local file in baseline,
+    // produces 2 commits with per-group messages, and never commits local.secret.toml.
+    let grouped_res: Value = client
+        .call_method(
+            "commit",
+            &CommitParams {
+                chapter_groups: Some(vec![
+                    CommitChapterGroup {
+                        chapters: vec!["g1".into(), "g2".into()],
+                        message: Some("feat: group one".into()),
+                    },
+                    CommitChapterGroup {
+                        chapters: vec!["g3".into(), "g4".into()],
+                        message: Some("feat: group two".into()),
+                    },
+                ]),
+                ..Default::default()
+            },
+        )
+        .expect("grouped commit succeeds with gitignored baseline file");
+    assert_eq!(grouped_res["committed"], json!(true));
+    let commits = grouped_res["commits"].as_array().unwrap();
+    assert_eq!(commits.len(), 2);
+    assert!(commits[0]["message"].as_str().unwrap().contains("feat: group one"));
+    assert!(commits[1]["message"].as_str().unwrap().contains("feat: group two"));
+    let committed_tree = git_stdout(root, &["ls-tree", "-r", "--name-only", "HEAD"]);
+    assert!(
+        !committed_tree.contains("local.secret.toml"),
+        "gitignored file leaked into Git commit: {committed_tree}"
+    );
+    assert!(committed_tree.contains("src/a.rs"));
+    assert!(committed_tree.contains("src/d.rs"));
+
+    // #33: follow-up sequential chapter --squash advances CommitFrame cleanly.
+    client.chapter(&ChapterParams::new("g5")).unwrap();
+    fs::write(root.join("src/e.rs"), "pub fn e() -> i32 { 5 }\n").unwrap();
+    client.reconcile().unwrap();
+    let uncommitted: Value = client
+        .call_method(
+            "chapter",
+            &ChapterParams {
+                action: Some("list".into()),
+                uncommitted_only: Some(true),
+                ..Default::default()
+            },
+        )
+        .expect("uncommitted chapter list");
+    assert_eq!(uncommitted["chapters"].as_array().unwrap().len(), 1);
+    assert_eq!(uncommitted["chapters"][0]["label"], "g5");
+
+    let seq_res: Value = client
+        .call_method(
+            "commit",
+            &CommitParams {
+                chapters: Some(vec!["g5".into()]),
+                mode: Some("squash".into()),
+                ..Default::default()
+            },
+        )
+        .expect("sequential chapter squash after grouped commit");
+    assert_eq!(seq_res["committed"], json!(true));
+
+    shutdown_daemon(client, guard);
+}
+
 // ===========================================================================
 // Pillar P9: Multiplexed `sheafd hub`, Streaming `subscribe`, & `undo_batch`
 // ===========================================================================

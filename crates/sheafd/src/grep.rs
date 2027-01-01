@@ -413,7 +413,9 @@ pub fn execute_grep(
     };
 
     let path_filter = match query.path.as_deref() {
-        Some(p) => Some(RelPath::new(p).map_err(|err| format!("invalid grep path: {err}"))?),
+        Some(p) => Some(
+            RelPath::from_prefix_filter(p).map_err(|err| format!("invalid grep path: {err}"))?,
+        ),
         None => None,
     };
 
