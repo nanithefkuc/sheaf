@@ -37,8 +37,10 @@ mutations rather than bypassing it with mutating CLI commands unless asked.
   and never confuse a View directory (`view_root`) with a standalone repository
   (managed Views are excluded from repo enumeration and resolve back to `store_root`).
 - Use `sheaf_v2_status` with `compact: true` (or `sheaf status --compact`) for a
-  fast bounded readiness summary, and pass `run_doctor: true` (`sheaf discover --doctor`)
-  whenever integrity verification is needed.
+  fast bounded readiness summary. It does **not** accept `run_doctor` — for a
+  single repository's integrity check, call `sheaf_v2_doctor` (or `sheaf doctor --json`).
+- For multi-repo integrity sweeps during discovery, pass `run_doctor: true` to
+  `sheaf_v2_discover` (or run `sheaf discover --doctor`).
 
 ## Start a unit of work
 
@@ -216,8 +218,24 @@ subagents to steer the next round.
   preserved, what passed or failed, and the Chapter or Sheet/OpGroup IDs so the
   user can address the work again.
 - **Commit:** Only commit when asked. Review the Git selection separately from
-  the timeline. Preview with `sheaf commit --dry-run -- <git args>` where
-  permitted, and don't include unrelated staged changes.
+  the timeline, and prefer Chapter-based synthesis so uncommitted WIP stays
+  untouched:
+  1. List open/uncommitted Chapters without dumping the full WAL using
+     `sheaf_v2_chapter(action: "list", uncommitted_only: true)` (CLI:
+     `sheaf chapter --list --uncommitted`) or
+     `sheaf_v2_log(kinds: ["chapter", "commit_frame"])` (CLI:
+     `sheaf log --kind chapter --kind commit_frame`).
+  2. Preview first with `dry_run: true`:
+     - Use `chapters: ["c1", "c2"]` with `mode: "stack"` (one Git commit per
+       Chapter, default) or `mode: "squash"` (one combined commit).
+     - When sessions stamped many fine-grained `before-*` checkpoints that do
+       not compile individually, group contiguous Chapter spans into buildable
+       milestone commits via `chapter_groups: [{ chapters: ["c1", "c2"], message: "feat: ..." }, { chapters: ["c3", "c4"], message: "fix: ..." }]`
+       (CLI: `sheaf commit --dry-run --group c1,c2 --group-message "feat: ..." --group c3,c4 --group-message "fix: ..."`).
+  3. After inspecting the preview, run the same selection without `dry_run: true`.
+     Committed Chapters fold cleanly under their `CommitFrame` in `sheaf log`;
+     pass `--expand` (or `expand: true`) to view individual collapsed Chapters.
+     Don't include unrelated staged changes unless explicitly asked (`--allow-staged`).
 - **Retention:** Undo changes what is live; it doesn't erase recorded content.
   Treat `purge`, `gc`, and `doctor --repair` as separate administrative tasks,
   not routine cleanup. If a secret was captured, avoid printing it and recommend

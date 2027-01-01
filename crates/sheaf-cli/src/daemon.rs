@@ -30,6 +30,7 @@ pub fn start(
     root: &Path,
     sheafd: Option<&Path>,
     timeout: Option<Duration>,
+    force: bool,
     json_mode: bool,
 ) -> Result<(), CliError> {
     // Refuse to spawn a second daemon: an existing responder is authoritative.
@@ -59,6 +60,8 @@ pub fn start(
     }
 
     let sheafd_path = resolve_sheafd_path(sheafd)?;
+    let seccomp_status = sheaf_protocol::current_seccomp_status();
+    let seccomp_warning = check_seccomp_launch(seccomp_status, force)?;
 
     let timeout = timeout.unwrap_or(DEFAULT_READY_TIMEOUT);
     let mut child = spawn_sheafd(&sheafd_path, root)?;
@@ -71,7 +74,7 @@ pub fn start(
                 return Err(CliError::new(
                     "daemon_not_ready",
                     format!(
-                        "sheafd exited before becoming ready ({status}); its stderr went to this terminal"
+                        "sheafd exited before becoming ready ({status}); see .sheaf/run/sheafd.log"
                     ),
                 ));
             }
@@ -81,19 +84,20 @@ pub fn start(
         match handshake(root) {
             Ok(()) => {
                 #[cfg(unix)]
-                let ready_report = json!({
+                let mut ready_report = json!({
                     "ready": true,
                     "pid": child.id(),
                     "root": root.display().to_string(),
                     "socket": endpoint_display(root).display().to_string(),
                 });
                 #[cfg(windows)]
-                let ready_report = json!({
+                let mut ready_report = json!({
                     "ready": true,
                     "pid": child.id(),
                     "root": root.display().to_string(),
                     "endpoint": endpoint_display(root).display().to_string(),
                 });
+                attach_seccomp_fields(&mut ready_report, seccomp_status, seccomp_warning.as_deref());
                 report::print_result("daemon_start", &ready_report, json_mode)?;
                 return Ok(());
             }
@@ -148,6 +152,7 @@ pub fn hub_start(
     idle_unload_s: u64,
     sheafd: Option<&Path>,
     timeout: Option<Duration>,
+    force: bool,
     json_mode: bool,
 ) -> Result<(), CliError> {
     let sock = resolve_hub_socket(socket);
@@ -174,6 +179,8 @@ pub fn hub_start(
     }
 
     let sheafd_path = resolve_sheafd_path(sheafd)?;
+    let seccomp_status = sheaf_protocol::current_seccomp_status();
+    let seccomp_warning = check_seccomp_launch(seccomp_status, force)?;
     let timeout = timeout.unwrap_or(DEFAULT_READY_TIMEOUT);
     let (mut child, log_path) = spawn_sheafd_hub(&sheafd_path, &sock, roots, idle_unload_s)?;
     tracing::debug!(pid = child.id(), socket = %sock.display(), "sheafd_hub_spawned");
@@ -195,13 +202,14 @@ pub fn hub_start(
         }
         match hub_call(&sock, "hub_status", status_params.clone()) {
             Ok(status_val) => {
-                let ready_report = json!({
+                let mut ready_report = json!({
                     "ready": true,
                     "pid": child.id(),
                     "socket": sock.display().to_string(),
                     "idle_unload_s": idle_unload_s,
                     "roots": status_val.get("roots").cloned().unwrap_or_else(|| json!([])),
                 });
+                attach_seccomp_fields(&mut ready_report, seccomp_status, seccomp_warning.as_deref());
                 report::print_result("daemon_hub_start", &ready_report, json_mode)?;
                 return Ok(());
             }
@@ -264,6 +272,37 @@ pub fn hub_detach(socket: Option<&Path>, root: &Path, json_mode: bool) -> Result
         .map_err(|e| CliError::new("internal", format!("serialize hub_detach params: {e}")))?;
     let result = hub_call(&sock, "hub_detach", params)?;
     report::print_result("hub_detach", &result, json_mode)
+}
+
+fn check_seccomp_launch(
+    status: Option<sheaf_protocol::SeccompStatus>,
+    force: bool,
+) -> Result<Option<String>, CliError> {
+    let env_allow = std::env::var("SHEAF_ALLOW_SECCOMP_DAEMON").as_deref() == Ok("1");
+    match sheaf_protocol::evaluate_seccomp_daemon_launch(status, force, env_allow) {
+        sheaf_protocol::SeccompLaunchPolicy::Allow => Ok(None),
+        sheaf_protocol::SeccompLaunchPolicy::Warn(msg) => {
+            tracing::warn!("{msg}");
+            Ok(Some(msg))
+        }
+        sheaf_protocol::SeccompLaunchPolicy::Refuse(msg) => {
+            Err(CliError::new("seccomp_sandbox", msg))
+        }
+    }
+}
+
+fn attach_seccomp_fields(
+    report: &mut Value,
+    status: Option<sheaf_protocol::SeccompStatus>,
+    warning: Option<&str>,
+) {
+    if let Some(msg) = warning {
+        if let Some(s) = status {
+            report["seccomp_mode"] = json!(s.mode);
+            report["no_new_privs"] = json!(s.no_new_privs);
+        }
+        report["seccomp_warning"] = json!(msg);
+    }
 }
 
 fn resolve_hub_socket(socket: Option<&Path>) -> PathBuf {

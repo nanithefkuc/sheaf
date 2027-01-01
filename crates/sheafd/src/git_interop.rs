@@ -117,7 +117,9 @@ pub struct CommitFrameFoldInfo {
 #[derive(Clone, Debug, Default)]
 pub struct ChapterCommitOpts {
     pub chapters: Vec<String>,
-    /// `"stack"` (default) or `"squash"`.
+    /// Explicit grouped multi-commit plan (mutually exclusive with `chapters`).
+    pub chapter_groups: Vec<sheaf_protocol::dto::CommitChapterGroup>,
+    /// `"stack"` (default), `"squash"`, or `"grouped"`.
     pub mode: String,
     pub all_actors: bool,
     pub compact_chapters: bool,
@@ -137,6 +139,7 @@ pub struct GitObserver {
     paths: Option<GitPaths>,
     state: GitState,
     last_reflog_raw: Option<String>,
+    last_reflog_stat: Option<(u64, u64, std::time::SystemTime)>,
     last_head_sha: Option<String>,
     last_branch: Option<String>,
 }
@@ -146,12 +149,13 @@ impl GitObserver {
     /// without emitting spurious events for pre-existing history.
     pub fn open(repo_root: &Path) -> Self {
         let paths = locate_gitdir(repo_root);
-        let (last_reflog_raw, last_branch, last_head_sha) = match &paths {
+        let (last_reflog_raw, last_reflog_stat, last_branch, last_head_sha) = match &paths {
             Some(p) => {
                 let (branch, head_sha) = read_head_info(p);
-                (read_last_reflog_line(p), branch, head_sha)
+                let (raw, stat) = read_last_reflog_line_with_stat(p, None, None);
+                (raw, stat, branch, head_sha)
             }
-            None => (None, None, None),
+            None => (None, None, None, None),
         };
         GitObserver {
             repo_root: repo_root.to_path_buf(),
@@ -159,6 +163,7 @@ impl GitObserver {
             paths,
             state: GitState::Idle,
             last_reflog_raw,
+            last_reflog_stat,
             last_head_sha,
             last_branch,
         }
@@ -170,20 +175,24 @@ impl GitObserver {
         self.backing_root = alias;
     }
 
-    fn effective_paths(&self) -> Option<GitPaths> {
-        let paths = self.paths.as_ref()?;
-        let Some(ref alias) = self.backing_root else {
-            return Some(paths.clone());
-        };
-        let remap = |p: &Path| match p.strip_prefix(&self.repo_root) {
-            Ok(rel) if rel.as_os_str().is_empty() => alias.clone(),
+    fn remap_git_paths(repo_root: &Path, alias: &Path, paths: &GitPaths) -> GitPaths {
+        let remap = |p: &Path| match p.strip_prefix(repo_root) {
+            Ok(rel) if rel.as_os_str().is_empty() => alias.to_path_buf(),
             Ok(rel) => alias.join(rel),
             Err(_) => p.to_path_buf(),
         };
-        Some(GitPaths {
+        GitPaths {
             gitdir: remap(&paths.gitdir),
             commondir: remap(&paths.commondir),
-        })
+        }
+    }
+
+    fn effective_paths(&self) -> Option<GitPaths> {
+        let paths = self.paths.as_ref()?;
+        match &self.backing_root {
+            None => Some(paths.clone()),
+            Some(alias) => Some(Self::remap_git_paths(&self.repo_root, alias, paths)),
+        }
     }
 
     pub fn is_git_repo(&self) -> bool {
@@ -216,7 +225,9 @@ impl GitObserver {
         let Some(paths) = self.effective_paths() else {
             return;
         };
-        self.last_reflog_raw = read_last_reflog_line(&paths);
+        let (raw, stat) = read_last_reflog_line_with_stat(&paths, None, None);
+        self.last_reflog_raw = raw;
+        self.last_reflog_stat = stat;
         let (branch, head_sha) = read_head_info(&paths);
         self.last_head_sha = head_sha;
         self.last_branch = branch;
@@ -233,7 +244,15 @@ impl GitObserver {
     /// reflog entry appears), stamps a Git Chapter and (for commits) a
     /// `Record::CommitFrame`.
     pub fn poll(&mut self, store: &mut Store, settle_ms: u64) -> Option<ReflogEntry> {
-        let paths = self.effective_paths()?;
+        let owned_paths;
+        let paths: &GitPaths = match (&self.paths, &self.backing_root) {
+            (None, _) => return None,
+            (Some(p), None) => p,
+            (Some(p), Some(alias)) => {
+                owned_paths = Self::remap_git_paths(&self.repo_root, alias, p);
+                &owned_paths
+            }
+        };
         let has_lock = paths.gitdir.join("index.lock").exists();
         let sequencer = detect_sequencer(&paths.gitdir);
         let now = Instant::now();
@@ -275,8 +294,14 @@ impl GitObserver {
             }
         }
 
-        // Check if `logs/HEAD` advanced.
-        let latest_raw = read_last_reflog_line(&paths);
+        // Check if `logs/HEAD` advanced using stat-guarded tail read so idle
+        // polling performs zero open/read syscalls when the reflog is unchanged.
+        let (latest_raw, latest_stat) = read_last_reflog_line_with_stat(
+            &paths,
+            self.last_reflog_stat,
+            self.last_reflog_raw.as_deref(),
+        );
+        self.last_reflog_stat = latest_stat;
         if latest_raw.is_none() || latest_raw == self.last_reflog_raw {
             return None;
         }
@@ -426,12 +451,74 @@ fn detect_sequencer(gitdir: &Path) -> Option<String> {
     None
 }
 
-fn read_last_reflog_line(paths: &GitPaths) -> Option<String> {
-    let text = fs::read_to_string(paths.gitdir.join("logs").join("HEAD")).ok()?;
-    text.lines()
-        .rev()
-        .find(|l| !l.trim().is_empty())
-        .map(str::to_owned)
+fn read_last_reflog_line_with_stat(
+    paths: &GitPaths,
+    prev_stat: Option<(u64, u64, std::time::SystemTime)>,
+    prev_line: Option<&str>,
+) -> (Option<String>, Option<(u64, u64, std::time::SystemTime)>) {
+    let reflog_path = paths.gitdir.join("logs").join("HEAD");
+    let Ok(meta) = fs::metadata(&reflog_path) else {
+        return (None, None);
+    };
+    let len = meta.len();
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    };
+    #[cfg(not(unix))]
+    let ino = 0u64;
+    let Ok(mtime) = meta.modified() else {
+        return (read_last_reflog_line_tail(&reflog_path, len), None);
+    };
+    let stat = (len, ino, mtime);
+    if prev_stat == Some(stat) {
+        return (prev_line.map(str::to_owned), Some(stat));
+    }
+    (read_last_reflog_line_tail(&reflog_path, len), Some(stat))
+}
+
+fn read_last_reflog_line_tail(path: &Path, len: u64) -> Option<String> {
+    use std::io::{Seek, SeekFrom};
+    const TAIL_BYTES: u64 = 8192;
+    if len == 0 {
+        return None;
+    }
+    let mut file = fs::File::open(path).ok()?;
+    let start = len.saturating_sub(TAIL_BYTES);
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    file.read_to_end(&mut buf).ok()?;
+    // Drop trailing newlines/whitespace, then take the last non-empty line.
+    while buf.last().is_some_and(|b| b.is_ascii_whitespace()) {
+        buf.pop();
+    }
+    if buf.is_empty() {
+        // Tail chunk was all whitespace; fall back to full scan if truncated.
+        if start > 0 {
+            let text = fs::read_to_string(path).ok()?;
+            return text
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .map(str::to_owned);
+        }
+        return None;
+    }
+    if let Some(pos) = buf.iter().rposition(|&b| b == b'\n') {
+        let line = &buf[pos + 1..];
+        return Some(String::from_utf8_lossy(line).into_owned());
+    }
+    if start > 0 {
+        // Final line exceeded the 8 KiB tail window; read full file.
+        let text = fs::read_to_string(path).ok()?;
+        return text
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .map(str::to_owned);
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 /// Parses one `logs/HEAD` line into a classified [`ReflogEntry`].
@@ -801,6 +888,7 @@ pub fn run_sheaf_commit(
 enum ChapterCommitMode {
     Stack,
     Squash,
+    Grouped,
 }
 
 impl ChapterCommitMode {
@@ -808,6 +896,7 @@ impl ChapterCommitMode {
         match self {
             ChapterCommitMode::Stack => "stack",
             ChapterCommitMode::Squash => "squash",
+            ChapterCommitMode::Grouped => "grouped",
         }
     }
 }
@@ -1230,10 +1319,25 @@ fn git_mode_for_resolved(resolved: &Resolved) -> &'static str {
     }
 }
 
-fn scopes_overlap(a: &ActorScope, b: &ActorScope) -> bool {
+fn scopes_overlap(
+    a: &ActorScope,
+    b: &ActorScope,
+    actors: &sheaf_core::timeline::ActorRegistry,
+) -> bool {
     match (a, b) {
         (ActorScope::All, _) | (_, ActorScope::All) => true,
-        (ActorScope::Actor(a), ActorScope::Actor(b)) => a == b,
+        (ActorScope::Actor(a), ActorScope::Actor(b)) => {
+            if a == b {
+                return true;
+            }
+            match (actors.name(*a), actors.name(*b)) {
+                (Some(na), Some(nb)) => {
+                    sheaf_core::chapter::actor_matches_hierarchy(na, nb)
+                        || sheaf_core::chapter::actor_matches_hierarchy(nb, na)
+                }
+                _ => false,
+            }
+        }
         (ActorScope::Session(a), ActorScope::Session(b)) => a == b,
         _ => false,
     }
@@ -1246,7 +1350,7 @@ fn chapter_span_end_bound(timeline: &Timeline, chapter: &Chapter) -> Lsn {
         .filter(|other| {
             other.view_id == 0
                 && other.lsn > chapter.lsn
-                && scopes_overlap(&other.scope, &chapter.scope)
+                && scopes_overlap(&other.scope, &chapter.scope, timeline.actors())
         })
         .map(|other| other.lsn)
         .min()
@@ -1305,17 +1409,27 @@ fn resolve_chapters_for_commit(
                 first.id, first.view_id
             ));
         }
+        let mut ch_selected: Option<&Chapter> = None;
         if v0_matches.len() > 1 {
-            let candidates: Vec<String> = v0_matches
+            let uncollapsed: Vec<&Chapter> = v0_matches
                 .iter()
-                .map(|c| format!("ch_{} (lsn {})", c.id, c.lsn))
+                .copied()
+                .filter(|c| !collapsed.contains_key(&c.id))
                 .collect();
-            return Err(format!(
-                "ambiguous chapter {raw:?}: matches {}; specify by ch_<id> or numeric id",
-                candidates.join(", ")
-            ));
+            if uncollapsed.len() == 1 {
+                ch_selected = Some(uncollapsed[0]);
+            } else {
+                let candidates: Vec<String> = v0_matches
+                    .iter()
+                    .map(|c| format!("ch_{} (lsn {})", c.id, c.lsn))
+                    .collect();
+                return Err(format!(
+                    "ambiguous chapter {raw:?}: matches {}; specify by ch_<id> or numeric id",
+                    candidates.join(", ")
+                ));
+            }
         }
-        let ch = v0_matches[0];
+        let ch = ch_selected.unwrap_or(v0_matches[0]);
         if let Some(existing_sha) = collapsed.get(&ch.id) {
             return Err(format!(
                 "chapter {:?} (id {}) is already collapsed into commit {existing_sha}",
@@ -1459,6 +1573,7 @@ fn reconstruct_commit_frame_state(
                         }
                     }
                 }
+                state.masks.retain(|_, m| !m.is_empty());
             }
             if let Some(raw_dirops) = ann.metadata.get("committed_dirops") {
                 for did in parse_id_list(raw_dirops) {
@@ -1477,7 +1592,131 @@ fn reconstruct_commit_frame_state(
     Ok((state, frame.end_lsn))
 }
 
+/// Materializes only the `.gitignore` rule files of `state`'s projected tree
+/// into a scratch directory, so `git check-ignore` evaluates the ignore rules
+/// the synthesized commit will carry instead of the live worktree's (which may
+/// hold uncommitted rule edits from unselected Chapters).
+fn materialize_ignore_rules_scratch(
+    store: &Store,
+    state: &TimelineState,
+) -> Result<ScratchVerifyGuard, String> {
+    let scratch_path = next_volatile_path(store.sheaf_dir(), "ignore-rules")?;
+    fs::create_dir(&scratch_path)
+        .map_err(|err| format!("create scratch dir {}: {err}", scratch_path.display()))?;
+    let guard = ScratchVerifyGuard { path: scratch_path };
+
+    let timeline = store.timeline();
+    let paths = timeline
+        .dir_log()
+        .path_state(&state.dir)
+        .map_err(|err| format!("ignore-rule scratch path_state failed: {err}"))?;
+    for (fid, entry) in paths.iter() {
+        if entry.entry == EntryKind::Dir {
+            continue;
+        }
+        let rel = entry.path.as_str();
+        if rel != ".gitignore" && !rel.ends_with("/.gitignore") {
+            continue;
+        }
+        let mask = state.masks.get(&fid).cloned().unwrap_or_default();
+        if mask.is_empty() {
+            continue;
+        }
+        let resolved = timeline
+            .resolve_mask(fid, &mask, store.blobs())
+            .map_err(|err| format!("resolve ignore rules {rel:?}: {err}"))?;
+        let dst = join_rel_path(guard.path(), &entry.path);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("create scratch parent {}: {err}", parent.display()))?;
+        }
+        // Git does not follow symlinked .gitignore files.
+        if resolved.kind != ContentKind::Symlink {
+            fs::write(&dst, &resolved.bytes)
+                .map_err(|err| format!("write scratch {}: {err}", dst.display()))?;
+        }
+    }
+    Ok(guard)
+}
+
+/// Feeds `candidates` to `git check-ignore --no-index -z --stdin` rooted at
+/// `work_tree` (holding the projected rule files); `gitdir` supplies Git's
+/// external excludes (`.git/info/exclude`, `core.excludesFile`).
+///
+/// Stdin is fed from a dedicated thread while stdout is drained concurrently,
+/// so candidate lists larger than the pipe buffers cannot deadlock the
+/// synchronous daemon event loop. Stdin write failures are propagated.
+fn run_git_check_ignore(
+    work_tree: &Path,
+    gitdir: &Path,
+    candidates: &[String],
+) -> Result<BTreeSet<String>, String> {
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(work_tree)
+        .arg("--git-dir")
+        .arg(gitdir)
+        .arg("--work-tree")
+        .arg(work_tree)
+        .args(["check-ignore", "--no-index", "-z", "--stdin"])
+        .env_remove("GIT_INDEX_FILE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("failed to spawn git check-ignore: {err}"))?;
+
+    let stdin = child.stdin.take().expect("piped stdin");
+    let (output, written) = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || -> std::io::Result<()> {
+            let mut input = std::io::BufWriter::new(stdin);
+            for path in candidates {
+                input.write_all(path.as_bytes())?;
+                input.write_all(&[0])?;
+            }
+            input.flush()
+        });
+        // Drain stdout and stderr concurrently, even when both pipes fill.
+        (child.wait_with_output(), writer.join())
+    });
+    let output = output.map_err(|e| format!("git check-ignore failed: {e}"))?;
+    if !matches!(output.status.code(), Some(0 | 1)) {
+        return Err(format!("git check-ignore failed: {}", String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    written.map_err(|_| "git check-ignore input writer panicked")?
+        .map_err(|e| format!("write git check-ignore input: {e}"))?;
+    // Both input and output are NUL-delimited Git paths. A backslash is
+    // a literal filename byte on POSIX, not a separator.
+    let paths = std::str::from_utf8(&output.stdout).map_err(|e| e.to_string())?;
+    Ok(paths.split_terminator('\0').map(str::to_owned).collect())
+}
+
+/// Evaluates Git's ignore rules for repo-relative `candidates` against the
+/// `.gitignore` files contained in `state`'s projected tree plus Git's
+/// external excludes. The live working tree — its uncommitted rule edits and
+/// `.sheaf/ignore` overrides — is never consulted, so the result describes
+/// what Git will do with the synthesized commit rather than what the checkout
+/// currently looks like.
+fn git_ignored_paths_in_state(
+    repo_root: &Path,
+    gitdir: &Path,
+    store: &Store,
+    state: &TimelineState,
+    candidates: &[String],
+) -> Result<BTreeSet<String>, String> {
+    if candidates.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let mut gitdir = gitdir.to_path_buf();
+    if !gitdir.is_absolute() {
+        gitdir = repo_root.join(&gitdir);
+    }
+    let scratch = materialize_ignore_rules_scratch(store, state)?;
+    run_git_check_ignore(scratch.path(), &gitdir, candidates)
+}
+
 fn verify_state_matches_git_head(
+    repo_root: &Path,
     store: &Store,
     state: &TimelineState,
     head_tree: &BTreeMap<String, GitTreeEntry>,
@@ -1507,8 +1746,32 @@ fn verify_state_matches_git_head(
         expected_files.insert(entry.path.as_str().to_owned(), (mode, resolved.bytes));
     }
 
+    // Batch-check only mismatched paths against Git's own ignore rules as the
+    // projected baseline carries them — its `.gitignore` files plus Git's
+    // external excludes — never the live worktree's rule files or
+    // `.sheaf/ignore` overrides.
+    let mut mismatch_candidates: Vec<String> = Vec::new();
+    for path in expected_files.keys() {
+        if !head_tree.contains_key(path) {
+            mismatch_candidates.push(path.clone());
+        }
+    }
+    for path in head_tree.keys() {
+        if !expected_files.contains_key(path) {
+            mismatch_candidates.push(path.clone());
+        }
+    }
+    let gitdir = locate_gitdir(repo_root)
+        .ok_or_else(|| "repository is not a Git repository".to_owned())?
+        .gitdir;
+    let ignored_mismatches =
+        git_ignored_paths_in_state(repo_root, &gitdir, store, state, &mismatch_candidates)?;
+
     for (path, (exp_mode, exp_bytes)) in &expected_files {
         let Some(git_entry) = head_tree.get(path) else {
+            if ignored_mismatches.contains(path) {
+                continue;
+            }
             return Err(format!(
                 "tracked baseline file {path:?} is missing from Git HEAD"
             ));
@@ -1527,6 +1790,9 @@ fn verify_state_matches_git_head(
     }
     for path in head_tree.keys() {
         if !expected_files.contains_key(path) {
+            if ignored_mismatches.contains(path) {
+                continue;
+            }
             return Err(format!(
                 "Git HEAD tracks {path:?}, which is absent from Sheaf's baseline"
             ));
@@ -1539,7 +1805,7 @@ fn resolve_head_anchor(
     store: &Store,
     head_sha: Option<&str>,
     first_chapter: &Chapter,
-) -> Result<(TimelineState, Lsn), String> {
+) -> Result<(TimelineState, Lsn, BTreeSet<String>), String> {
     let frames = commit_frames(store.records());
     let Some(sha) = head_sha else {
         if !frames.is_empty() {
@@ -1553,10 +1819,12 @@ fn resolve_head_anchor(
                 dir: Mask::new(),
             },
             0,
+            BTreeSet::new(),
         ));
     };
 
     let head_tree = read_git_head_tree(store.root())?;
+    let head_tracked: BTreeSet<String> = head_tree.keys().cloned().collect();
 
     if !frames.is_empty() {
         if !frames.iter().any(|f| f.sha == sha) {
@@ -1570,10 +1838,10 @@ fn resolve_head_anchor(
         let mut visited = BTreeSet::new();
         let (state, anchor_lsn) =
             reconstruct_commit_frame_state(store, &frames, sha, &aliases, &mut visited)?;
-        verify_state_matches_git_head(store, &state, &head_tree).map_err(|err| {
+        verify_state_matches_git_head(store.root(), store, &state, &head_tree).map_err(|err| {
             format!("Git HEAD ({sha}) drifted from Sheaf CommitFrame anchor: {err}")
         })?;
-        return Ok((state, anchor_lsn));
+        return Ok((state, anchor_lsn, head_tracked));
     }
 
     // No CommitFrames yet: check Import marker and baseline before first_chapter.
@@ -1610,10 +1878,12 @@ fn resolve_head_anchor(
     let mut last_err = None;
     for cand_lsn in candidates {
         match state_at_lsn(store.timeline(), cand_lsn) {
-            Ok(state) => match verify_state_matches_git_head(store, &state, &head_tree) {
-                Ok(()) => return Ok((state, cand_lsn)),
-                Err(err) => last_err = Some(err),
-            },
+            Ok(state) => {
+                match verify_state_matches_git_head(store.root(), store, &state, &head_tree) {
+                    Ok(()) => return Ok((state, cand_lsn, head_tracked)),
+                    Err(err) => last_err = Some(err),
+                }
+            }
             Err(err) => last_err = Some(err),
         }
     }
@@ -1814,7 +2084,10 @@ struct PlannedCommitStep {
     chapters: Vec<Chapter>,
     from_lsn: Lsn,
     to_lsn: Lsn,
-    commit_state: TimelineState,
+    /// Git-visible projection of the commit state: Sheaf's local commit state
+    /// minus untracked files its own ignore rules exclude. Drives the verify
+    /// hook so it validates exactly the tree Git will build.
+    git_state: TimelineState,
     committed_sheets: Vec<SheetId>,
     committed_off_sheets: Vec<SheetId>,
     committed_dirops: Vec<DirOpId>,
@@ -1825,25 +2098,7 @@ struct PlannedCommitStep {
     updated_files: Vec<MaterializedFileUpdate>,
     message: String,
     single_external_ref: Option<String>,
-}
-
-fn states_equal(a: &TimelineState, b: &TimelineState) -> bool {
-    if a.dir != b.dir {
-        return false;
-    }
-    let a_non_empty: BTreeMap<FileId, &Mask> = a
-        .masks
-        .iter()
-        .filter(|(_, m)| !m.is_empty())
-        .map(|(&f, m)| (f, m))
-        .collect();
-    let b_non_empty: BTreeMap<FileId, &Mask> = b
-        .masks
-        .iter()
-        .filter(|(_, m)| !m.is_empty())
-        .map(|(&f, m)| (f, m))
-        .collect();
-    a_non_empty == b_non_empty
+    external_refs: Vec<String>,
 }
 
 fn validate_step_hazards_and_diff(
@@ -1851,6 +2106,7 @@ fn validate_step_hazards_and_diff(
     prev: &TimelineState,
     commit: &TimelineState,
     live: &TimelineState,
+    git_tracked: &BTreeSet<String>,
 ) -> Result<(Vec<String>, Vec<String>, Vec<MaterializedFileUpdate>), String> {
     let timeline = store.timeline();
 
@@ -2015,7 +2271,7 @@ fn validate_step_hazards_and_diff(
     let mut updated_files: Vec<MaterializedFileUpdate> = Vec::new();
 
     for path in prev_file_map.keys() {
-        if !commit_file_map.contains_key(path) {
+        if git_tracked.contains(path) && !commit_file_map.contains_key(path) {
             removed_paths.push(path.clone());
             changed_set.insert(path.clone());
         }
@@ -2030,7 +2286,12 @@ fn validate_step_hazards_and_diff(
         let needs_update = match prev_file_map.get(path) {
             None => true,
             Some((prev_fid, prev_mask)) => {
-                if prev_fid == fid && prev_mask == commit_mask {
+                if !git_tracked.contains(path) {
+                    // Git does not track this path yet (e.g. its ignore rule
+                    // was removed by this commit): stage it even when Sheaf's
+                    // mask is unchanged, or it would never reach HEAD.
+                    true
+                } else if prev_fid == fid && prev_mask == commit_mask {
                     false
                 } else if prev_mask.is_empty() {
                     true
@@ -2067,7 +2328,8 @@ fn build_commit_message(
     mode: ChapterCommitMode,
     total_commits: usize,
     parsed_args: &ParsedChapterGitArgs,
-) -> Result<(String, Option<String>), String> {
+    override_message: Option<&str>,
+) -> Result<(String, Option<String>, Vec<String>), String> {
     let mut unique_ext_refs: Vec<String> = Vec::new();
     for ch in chapters {
         if let Some(ext_ref) = store
@@ -2087,7 +2349,9 @@ fn build_commit_message(
         None
     };
 
-    let base_body = if let Some(ref file_path) = parsed_args.message_file {
+    let base_body = if let Some(explicit) = override_message {
+        explicit.to_owned()
+    } else if let Some(ref file_path) = parsed_args.message_file {
         let p = Path::new(file_path);
         let full = if p.is_absolute() {
             p.to_path_buf()
@@ -2136,7 +2400,7 @@ fn build_commit_message(
     for ext in &unique_ext_refs {
         msg.push_str(&format!("Sheaf-External-Ref: {ext}\n"));
     }
-    Ok((msg, single_external_ref))
+    Ok((msg, single_external_ref, unique_ext_refs))
 }
 
 fn check_compaction_safety_preflight(
@@ -2273,7 +2537,7 @@ fn materialize_scratch_commit_tree(
 
     let stub = guard.path().join(".git");
     if !stub.exists() {
-        fs::write(&stub, crate::view_mgr::STUB_GIT_FILE_CONTENT)
+        crate::view_mgr::write_stub_git_boundary(guard.path())
             .map_err(|err| format!("write scratch .git stub: {err}"))?;
     }
 
@@ -2634,13 +2898,20 @@ pub fn run_sheaf_commit_chapters(
         return Err("git index.lock is present; another git operation is active".to_owned());
     }
 
-    let mode = match opts.mode.trim() {
-        "" | "stack" => ChapterCommitMode::Stack,
-        "squash" => ChapterCommitMode::Squash,
-        other => {
-            return Err(format!(
-                "unsupported chapter commit mode {other:?}; expected \"stack\" or \"squash\""
-            ));
+    let mode = if !opts.chapter_groups.is_empty() {
+        ChapterCommitMode::Grouped
+    } else {
+        match opts.mode.trim() {
+            "" | "stack" => ChapterCommitMode::Stack,
+            "squash" => ChapterCommitMode::Squash,
+            "grouped" => {
+                return Err("mode \"grouped\" requires non-empty `chapter_groups`".to_owned());
+            }
+            other => {
+                return Err(format!(
+                    "unsupported chapter commit mode {other:?}; expected \"stack\" or \"squash\""
+                ));
+            }
         }
     };
 
@@ -2654,19 +2925,97 @@ pub fn run_sheaf_commit_chapters(
     }
 
     let existing_collapsed = collapsed_chapter_ids(store.records());
-    let selected_chapters =
-        resolve_chapters_for_commit(store.timeline(), &opts.chapters, &existing_collapsed)?;
+    let (grouped_chapters, anchor_chapter): (Vec<(Vec<Chapter>, Option<String>)>, Chapter) =
+        match mode {
+            ChapterCommitMode::Grouped => {
+                if !opts.chapters.is_empty() {
+                    return Err(
+                        "commit `chapter_groups` cannot be combined with `chapters`".to_owned(),
+                    );
+                }
+                let has_group_msg = opts.chapter_groups.iter().any(|g| g.message.is_some());
+                if has_group_msg
+                    && (!parsed_args.messages.is_empty()
+                        || parsed_args.message_file.is_some()
+                        || parsed_args.uses_external_msg_source)
+                {
+                    return Err(
+                        "per-group `message` cannot be combined with top-level `-m`/`-F` or external message sources (`-C`, `-c`, `--reuse-message`, `--reedit-message`, `--fixup`, `--squash`, `--template`) in git_args; the previewed group message would be silently ignored by the commit"
+                            .to_owned(),
+                    );
+                }
+                let mut seen_ids: BTreeSet<ChapterId> = BTreeSet::new();
+                let mut groups_out = Vec::with_capacity(opts.chapter_groups.len());
+                let mut earliest: Option<Chapter> = None;
+                for (gi, g) in opts.chapter_groups.iter().enumerate() {
+                    if g.chapters.is_empty() {
+                        return Err(format!("chapter_groups[{gi}] must not be empty"));
+                    }
+                    let chs = resolve_chapters_for_commit(
+                        store.timeline(),
+                        &g.chapters,
+                        &existing_collapsed,
+                    )?;
+                    for ch in &chs {
+                        if !seen_ids.insert(ch.id) {
+                            return Err(format!(
+                                "chapter {:?} (id {}) appears more than once across chapter_groups",
+                                ch.label, ch.id
+                            ));
+                        }
+                        if earliest
+                            .as_ref()
+                            .is_none_or(|e| (ch.lsn, ch.id) < (e.lsn, e.id))
+                        {
+                            earliest = Some(ch.clone());
+                        }
+                    }
+                    groups_out.push((chs, g.message.clone()));
+                }
+                (groups_out, earliest.expect("at least one chapter"))
+            }
+            ChapterCommitMode::Stack => {
+                let selected_chapters = resolve_chapters_for_commit(
+                    store.timeline(),
+                    &opts.chapters,
+                    &existing_collapsed,
+                )?;
+                let earliest = selected_chapters[0].clone();
+                let groups_out = selected_chapters
+                    .into_iter()
+                    .map(|ch| (vec![ch], None))
+                    .collect();
+                (groups_out, earliest)
+            }
+            ChapterCommitMode::Squash => {
+                let selected_chapters = resolve_chapters_for_commit(
+                    store.timeline(),
+                    &opts.chapters,
+                    &existing_collapsed,
+                )?;
+                let earliest = selected_chapters[0].clone();
+                (vec![(selected_chapters, None)], earliest)
+            }
+        };
 
-    let (anchor_state, anchor_lsn) =
-        resolve_head_anchor(store, orig_head_sha.as_deref(), &selected_chapters[0])?;
+    let (anchor_state, anchor_lsn, mut git_tracked) =
+        resolve_head_anchor(store, orig_head_sha.as_deref(), &anchor_chapter)?;
 
-    let mut deltas = Vec::with_capacity(selected_chapters.len());
-    for ch in &selected_chapters {
-        deltas.push(select_chapter_delta(store, ch, opts.all_actors)?);
+    let mut grouped_deltas: Vec<(Vec<ChapterDelta>, Option<String>)> =
+        Vec::with_capacity(grouped_chapters.len());
+    for (chs, msg) in &grouped_chapters {
+        let mut ds = Vec::with_capacity(chs.len());
+        for ch in chs {
+            ds.push(select_chapter_delta(store, ch, opts.all_actors)?);
+        }
+        grouped_deltas.push((ds, msg.clone()));
     }
 
     if opts.compact_chapters || opts.squash_history {
-        check_compaction_safety_preflight(store, &selected_chapters, &deltas, opts.squash_history)?;
+        for (ds, _) in &grouped_deltas {
+            let chs: Vec<Chapter> = ds.iter().map(|d| d.chapter.clone()).collect();
+            check_compaction_safety_preflight(store, &chs, ds, opts.squash_history)?;
+        }
     }
 
     let live_state = TimelineState {
@@ -2682,110 +3031,148 @@ pub fn run_sheaf_commit_chapters(
     };
 
     let mut steps: Vec<PlannedCommitStep> = Vec::new();
-    match mode {
-        ChapterCommitMode::Stack => {
-            let mut running = anchor_state.clone();
-            let total = deltas.len();
-            for delta in &deltas {
-                let prev_state = running.clone();
-                apply_chapter_delta(store.timeline(), &mut running, delta)?;
-                let commit_state = running.clone();
-                let (changed_files, removed_paths, updated_files) =
-                    validate_step_hazards_and_diff(store, &prev_state, &commit_state, &live_state)?;
-                if changed_files.is_empty() && !parsed_args.allow_empty {
-                    return Err(format!(
-                        "chapter {:?} (id {}) produces an empty Git commit (pass --allow-empty to force)",
-                        delta.chapter.label, delta.chapter.id
-                    ));
-                }
-                let (message, single_external_ref) = build_commit_message(
-                    store,
-                    std::slice::from_ref(&delta.chapter),
-                    changed_files.len(),
-                    mode,
-                    total,
-                    &parsed_args,
-                )?;
-                let mut per_chapter_sheets = BTreeMap::new();
-                per_chapter_sheets.insert(delta.chapter.id, delta.on_sheets.clone());
-                steps.push(PlannedCommitStep {
-                    chapters: vec![delta.chapter.clone()],
-                    from_lsn: delta.from_lsn,
-                    to_lsn: delta.to_lsn,
-                    commit_state,
-                    committed_sheets: delta.on_sheets.clone(),
-                    committed_off_sheets: delta.off_sheets.clone(),
-                    committed_dirops: delta.on_dirops.clone(),
-                    committed_off_dirops: delta.off_dirops.clone(),
-                    per_chapter_sheets,
-                    changed_files,
-                    removed_paths,
-                    updated_files,
-                    message,
-                    single_external_ref,
-                });
+    let total_groups = grouped_deltas.len();
+    let mut running = anchor_state.clone();
+    for (ds, group_msg) in &grouped_deltas {
+        let prev_state = running.clone();
+        let mut per_chapter_sheets = BTreeMap::new();
+        let mut group_chapters = Vec::with_capacity(ds.len());
+        for delta in ds {
+            apply_chapter_delta(store.timeline(), &mut running, delta)?;
+            per_chapter_sheets.insert(delta.chapter.id, delta.on_sheets.clone());
+            group_chapters.push(delta.chapter.clone());
+        }
+
+        let commit_state = running.clone();
+        let (mut changed_files, removed_paths, mut updated_files) =
+            validate_step_hazards_and_diff(
+                store,
+                &prev_state,
+                &commit_state,
+                &live_state,
+                &git_tracked,
+            )?;
+
+        // Never force-stage or report gitignored local-only files that are not
+        // already tracked in Git (`head_tree` / prior synthesized commits).
+        // Evaluate the ignore rules the synthesized commit itself carries — its
+        // projected `.gitignore` files plus Git's external excludes — never the
+        // live worktree's rule files, so an unselected Chapter's rule edit
+        // cannot change what this commit stages or drops.
+        let mut untracked_candidates: Vec<String> = Vec::new();
+        for u in &updated_files {
+            if !git_tracked.contains(&u.path) {
+                untracked_candidates.push(u.path.clone());
             }
         }
-        ChapterCommitMode::Squash => {
-            let prev_state = anchor_state.clone();
-            let mut commit_state = anchor_state.clone();
-            let mut committed_sheets = Vec::new();
-            let mut committed_off_sheets = Vec::new();
-            let mut committed_dirops = Vec::new();
-            let mut committed_off_dirops = Vec::new();
-            let mut per_chapter_sheets = BTreeMap::new();
-            for delta in &deltas {
-                apply_chapter_delta(store.timeline(), &mut commit_state, delta)?;
-                committed_sheets.extend(delta.on_sheets.iter().copied());
-                committed_off_sheets.extend(delta.off_sheets.iter().copied());
-                committed_dirops.extend(delta.on_dirops.iter().copied());
-                committed_off_dirops.extend(delta.off_dirops.iter().copied());
-                per_chapter_sheets.insert(delta.chapter.id, delta.on_sheets.clone());
-            }
-            committed_sheets.sort_unstable();
-            committed_sheets.dedup();
-            committed_off_sheets.sort_unstable();
-            committed_off_sheets.dedup();
-            committed_dirops.sort_unstable();
-            committed_dirops.dedup();
-            committed_off_dirops.sort_unstable();
-            committed_off_dirops.dedup();
+        let ignored_untracked = git_ignored_paths_in_state(
+            &repo_root,
+            &paths.gitdir,
+            store,
+            &commit_state,
+            &untracked_candidates,
+        )?;
+        if !ignored_untracked.is_empty() {
+            updated_files.retain(|u| !ignored_untracked.contains(&u.path));
+            changed_files.retain(|p| !ignored_untracked.contains(p));
+        }
+        for p in &removed_paths {
+            git_tracked.remove(p);
+        }
+        for u in &updated_files {
+            git_tracked.insert(u.path.clone());
+        }
 
-            let (changed_files, removed_paths, updated_files) =
-                validate_step_hazards_and_diff(store, &prev_state, &commit_state, &live_state)?;
-            if changed_files.is_empty() && !parsed_args.allow_empty {
-                return Err(
-                    "selected chapters produce an empty Git commit (pass --allow-empty to force)"
-                        .to_owned(),
-                );
+        // Persist the NET mask/dir transitions between the group's starting
+        // and ending states. A group may contain an edit together with its
+        // undo and redo; per-chapter raw lists would then record the same
+        // Sheet on both sides, and CommitFrame replay (all additions before
+        // all removals) would reconstruct a stale mask that fails the next
+        // commit's HEAD drift verification.
+        let mut committed_sheets = Vec::new();
+        let mut committed_off_sheets = Vec::new();
+        let mut touched_files: BTreeSet<&FileId> = prev_state.masks.keys().collect();
+        touched_files.extend(commit_state.masks.keys());
+        for fid in touched_files {
+            let empty = Mask::new();
+            let before = prev_state.masks.get(fid).unwrap_or(&empty);
+            let after = commit_state.masks.get(fid).unwrap_or(&empty);
+            if before == after {
+                continue;
             }
-            let from_lsn = deltas[0].from_lsn;
-            let to_lsn = deltas.last().map(|d| d.to_lsn).unwrap_or(from_lsn);
-            let (message, single_external_ref) = build_commit_message(
-                store,
-                &selected_chapters,
-                changed_files.len(),
-                mode,
-                1,
-                &parsed_args,
-            )?;
-            steps.push(PlannedCommitStep {
-                chapters: selected_chapters.clone(),
-                from_lsn,
-                to_lsn,
-                commit_state,
-                committed_sheets,
-                committed_off_sheets,
-                committed_dirops,
-                committed_off_dirops,
-                per_chapter_sheets,
-                changed_files,
-                removed_paths,
-                updated_files,
-                message,
-                single_external_ref,
+            committed_sheets.extend(after.difference(before).iter());
+            committed_off_sheets.extend(before.difference(after).iter());
+        }
+        let committed_dirops: Vec<DirOpId> = commit_state
+            .dir
+            .difference(&prev_state.dir)
+            .iter()
+            .collect();
+        let committed_off_dirops: Vec<DirOpId> = prev_state
+            .dir
+            .difference(&commit_state.dir)
+            .iter()
+            .collect();
+
+        // Git-visible projection of this commit: Sheaf's local commit state
+        // minus untracked files the commit's own ignore rules exclude. The
+        // verify hook must validate exactly the tree Git will build — a hook
+        // requiring a gitignored generated file has to fail.
+        let mut git_state = commit_state;
+        if !ignored_untracked.is_empty() {
+            let commit_paths = store
+                .timeline()
+                .dir_log()
+                .path_state(&git_state.dir)
+                .map_err(|err| format!("commit path state invalid: {err}"))?;
+            for (fid, entry) in commit_paths.iter() {
+                if entry.entry != EntryKind::Dir
+                    && ignored_untracked.contains(entry.path.as_str())
+                {
+                    git_state.masks.remove(&fid);
+                }
+            }
+        }
+
+        if changed_files.is_empty() && !parsed_args.allow_empty {
+            return Err(if group_chapters.len() == 1 {
+                format!(
+                    "chapter {:?} (id {}) produces an empty Git commit (pass --allow-empty to force)",
+                    group_chapters[0].label, group_chapters[0].id
+                )
+            } else {
+                "selected chapters produce an empty Git commit (pass --allow-empty to force)"
+                    .to_owned()
             });
         }
+        let from_lsn = ds[0].from_lsn;
+        let to_lsn = ds.last().map(|d| d.to_lsn).unwrap_or(from_lsn);
+        let (message, single_external_ref, external_refs) = build_commit_message(
+            store,
+            &group_chapters,
+            changed_files.len(),
+            mode,
+            total_groups,
+            &parsed_args,
+            group_msg.as_deref(),
+        )?;
+        steps.push(PlannedCommitStep {
+            chapters: group_chapters,
+            from_lsn,
+            to_lsn,
+            git_state,
+            committed_sheets,
+            committed_off_sheets,
+            committed_dirops,
+            committed_off_dirops,
+            per_chapter_sheets,
+            changed_files,
+            removed_paths,
+            updated_files,
+            message,
+            single_external_ref,
+            external_refs,
+        });
     }
 
     if opts.dry_run {
@@ -2828,17 +3215,11 @@ pub fn run_sheaf_commit_chapters(
     if !parsed_args.no_verify && !verify_cfg.command.trim().is_empty() {
         let cmd = verify_cfg.command.trim();
         for step in &steps {
-            let vres = if states_equal(&step.commit_state, &live_state) {
-                crate::view_mgr::run_verify_hook(&repo_root, &repo_root, cmd, verify_cfg.timeout_s)?
-            } else {
-                let scratch = materialize_scratch_commit_tree(store, &step.commit_state)?;
-                crate::view_mgr::run_verify_hook(
-                    scratch.path(),
-                    &repo_root,
-                    cmd,
-                    verify_cfg.timeout_s,
-                )?
-            };
+            // Even equal Sheaf masks say nothing about untracked files on disk.
+            let scratch = materialize_scratch_commit_tree(store, &step.git_state)?;
+            let vres = crate::view_mgr::run_verify_hook(
+                scratch.path(), &repo_root, cmd, verify_cfg.timeout_s,
+            )?;
             if !vres.passed {
                 let detail = if vres.stderr.trim().is_empty() {
                     vres.stdout.trim()
@@ -2905,7 +3286,7 @@ pub fn run_sheaf_commit_chapters(
                 cmd.arg("--trailer")
                     .arg(format!("Sheaf-Chapter: {}", ch.label));
             }
-            if let Some(ref ext) = step.single_external_ref {
+            for ext in &step.external_refs {
                 cmd.arg("--trailer")
                     .arg(format!("Sheaf-External-Ref: {ext}"));
             }
@@ -3103,7 +3484,11 @@ pub fn run_sheaf_commit_chapters(
         .map_err(|err| format!("publish CommitFrame batch: {err}"))?;
 
     let compacted_runs = if opts.compact_chapters || opts.squash_history {
-        run_physical_chapter_compaction(store, &deltas, opts.squash_history)?
+        let mut total_compacted = 0usize;
+        for (ds, _) in &grouped_deltas {
+            total_compacted += run_physical_chapter_compaction(store, ds, opts.squash_history)?;
+        }
+        total_compacted
     } else {
         0
     };
@@ -3155,6 +3540,16 @@ mod tests {
     use std::sync::Arc;
     use sheaf_store::fs::RealFs;
     use tempfile::TempDir;
+
+    #[test]
+    fn check_ignore_drains_results_larger_than_the_pipe_buffers() {
+        let dir = TempDir::new().unwrap();
+        run_git(dir.path(), &["init", "-b", "main"]);
+        fs::write(dir.path().join(".gitignore"), "gen/**\n").unwrap();
+        let candidates: Vec<_> = (0..5000).map(|i| format!("gen/generated-file-{i:06}.data")).collect();
+        let ignored = run_git_check_ignore(dir.path(), &dir.path().join(".git"), &candidates).unwrap();
+        assert_eq!(ignored, candidates.into_iter().collect());
+    }
 
     #[test]
     fn classifies_git_reflog_messages() {
@@ -3739,5 +4134,40 @@ mod tests {
                 .any(|r| matches!(r.record, Record::Compact { .. })),
             "expected Record::Compact in WAL"
         );
+    }
+
+    #[test]
+    fn reflog_stat_cache_reuses_unchanged_line_and_reads_tail_on_update() {
+        let dir = TempDir::new().unwrap();
+        let reflog = dir.path().join("logs").join("HEAD");
+        fs::create_dir_all(reflog.parent().unwrap()).unwrap();
+        let line1 = "0000000000000000000000000000000000000000 1111111111111111111111111111111111111111 a <a@b> 1 +0000\tcommit (initial): first";
+        fs::write(&reflog, format!("{line1}\n")).unwrap();
+        let paths = GitPaths {
+            gitdir: dir.path().to_path_buf(),
+            commondir: dir.path().to_path_buf(),
+        };
+
+        let (got1, stat1) = read_last_reflog_line_with_stat(&paths, None, None);
+        assert_eq!(got1.as_deref(), Some(line1));
+        assert!(stat1.is_some());
+
+        // Passing the same stat returns the sentinel cached string without re-reading.
+        let (got_cached, stat_cached) =
+            read_last_reflog_line_with_stat(&paths, stat1, Some("SENTINEL_CACHED"));
+        assert_eq!(got_cached.as_deref(), Some("SENTINEL_CACHED"));
+        assert_eq!(stat_cached, stat1);
+
+        // Appending > 8 KiB still reads the newest final line via tail read.
+        let filler = format!(
+            "1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 a <a@b> 2 +0000\tcommit: {}\n",
+            "x".repeat(10_000)
+        );
+        let line2 = "2222222222222222222222222222222222222222 3333333333333333333333333333333333333333 a <a@b> 3 +0000\tcommit: latest";
+        fs::write(&reflog, format!("{line1}\n{filler}{line2}\n")).unwrap();
+        let (got2, stat2) =
+            read_last_reflog_line_with_stat(&paths, stat1, Some("SENTINEL_CACHED"));
+        assert_eq!(got2.as_deref(), Some(line2));
+        assert_ne!(stat2, stat1);
     }
 }

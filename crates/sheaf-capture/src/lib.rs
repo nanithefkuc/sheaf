@@ -66,6 +66,10 @@ pub struct CaptureOptions {
     /// Heavy trees excluded from the ring (§4.3 `volatile.exclude`). Entries
     /// are path prefixes; a trailing `/` matches the directory tree.
     pub volatile_exclude: Vec<String>,
+    /// Optional per-path coalescing interval in milliseconds for repeated
+    /// updates to an already-mirrored volatile file (`volatile.coalesce_ms`).
+    /// `0` (default) writes every changed image immediately.
+    pub volatile_coalesce_ms: u64,
     /// A session writing more than this many distinct files within the window
     /// joins one OpGroup (§4.4). Default 5.
     pub opgroup_min_files: usize,
@@ -90,6 +94,7 @@ impl Default for CaptureOptions {
                 "dist/".to_string(),
                 "build/".to_string(),
             ],
+            volatile_coalesce_ms: 0,
             opgroup_min_files: 5,
             opgroup_window_ms: 500,
         }
@@ -196,12 +201,54 @@ pub enum CaptureEvent {
     },
 }
 
+/// Outcome of delivering a contiguous prefix of events through
+/// [`CaptureSink::capture_batch`].
+///
+/// `acknowledged` is the count of leading events (`0..acknowledged`) that were
+/// durably committed and may advance backend state. Any trailing suffix
+/// (`acknowledged..`) was not acknowledged and MUST be retained in order by
+/// the backend.
+#[derive(Debug)]
+pub struct BatchDeliveryResult {
+    pub acknowledged: usize,
+    pub error: Option<std::io::Error>,
+}
+
+impl BatchDeliveryResult {
+    pub fn ok(acknowledged: usize) -> Self {
+        Self {
+            acknowledged,
+            error: None,
+        }
+    }
+
+    pub fn partial(acknowledged: usize, error: std::io::Error) -> Self {
+        Self {
+            acknowledged,
+            error: Some(error),
+        }
+    }
+}
+
 /// Consumer of capture events. Returning `Ok(())` acknowledges the
 /// observation; a backend MUST NOT drop an observed image if the sink fails —
 /// failed events are retained and retried before any newer event. The sink
 /// may block until the durable store commit.
 pub trait CaptureSink: Send {
     fn capture(&mut self, event: CaptureEvent) -> std::io::Result<()>;
+
+    /// Delivers a bounded ordered slice of capture events so implementations
+    /// can amortize WAL publication via group commit. Backends advance state
+    /// only for the acknowledged prefix `0..result.acknowledged` and retain
+    /// `result.acknowledged..` verbatim on error.
+    fn capture_batch(&mut self, events: &[CaptureEvent]) -> BatchDeliveryResult {
+        for (idx, event) in events.iter().enumerate() {
+            if let Err(err) = self.capture(event.clone()) {
+                return BatchDeliveryResult::partial(idx, err);
+            }
+        }
+        BatchDeliveryResult::ok(events.len())
+    }
 }
 
 /// A capture backend drives observation of the worktree.

@@ -174,7 +174,7 @@ fn actor_allowed(target_actor: &str, caller_actor: Option<&str>, allowed: &[Stri
         }
         if rule == "self" {
             if let Some(caller) = caller_actor {
-                if caller == target_actor {
+                if sheaf_core::chapter::actor_matches_hierarchy(caller, target_actor) {
                     return true;
                 }
             }
@@ -200,15 +200,33 @@ pub fn dry_run_plan_json(
     planned: &Planned,
     actors_involved: &[String],
 ) -> Value {
-    let paths = timeline.path_state(planned.plan.view).ok();
+    let pre_paths = timeline.path_state(planned.plan.view).ok();
+    // Compute post-transaction PathState so newly created or restored files
+    // (absent from pre-apply View 0) populate `files[].path` instead of `null`.
+    // Keep `pre_paths` first so `undo` of a file creation still resolves its path.
+    let post_paths = timeline.dir_mask(planned.plan.view).ok().and_then(|base_dir| {
+        let mut post_log = timeline.dir_log().clone();
+        for op in &planned.dirops {
+            let _ = post_log.append(op.clone());
+        }
+        let mut post_mask = base_dir;
+        for &did in &planned.plan.dir.off {
+            post_mask.remove(did);
+        }
+        for &did in &planned.plan.dir.on {
+            post_mask.insert(did);
+        }
+        post_log.path_state(&post_mask).ok()
+    });
     let files: Vec<Value> = planned
         .plan
         .files
         .iter()
         .map(|fp| {
-            let path = paths
+            let path = pre_paths
                 .as_ref()
                 .and_then(|ps| ps.path_of(fp.file))
+                .or_else(|| post_paths.as_ref().and_then(|ps| ps.path_of(fp.file)))
                 .map(|p| p.as_str().to_owned());
             json!({
                 "file_id": fp.file,

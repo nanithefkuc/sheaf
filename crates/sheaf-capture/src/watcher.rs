@@ -198,6 +198,7 @@ pub struct WatcherBackend {
     /// `IN_Q_OVERFLOW` / `IN_UNMOUNT` seen; next cycle reconciles fully.
     full_reconcile: bool,
     last_reconcile: Option<Instant>,
+    last_root_rules_refresh: Option<Instant>,
     /// The initial import has been emitted to a sink.
     imported: bool,
     /// Monotonic scheduling sequence for pending work.
@@ -259,6 +260,7 @@ impl WatcherBackend {
             scan_queue: VecDeque::new(),
             full_reconcile: false,
             last_reconcile: None,
+            last_root_rules_refresh: None,
             imported: false,
             next_seq: 0,
         };
@@ -329,6 +331,7 @@ impl WatcherBackend {
         self.fast_queue_barrier(sink)?;
         self.classifier.refresh_dir_rules();
         self.reconcile_walk(sink)?;
+        self.ring.flush_all()?;
         self.full_reconcile = false;
         self.last_reconcile = Some(Instant::now());
         Ok(())
@@ -358,6 +361,7 @@ impl WatcherBackend {
             self.imported = true;
         }
         self.process_deadlines(sink, true)?;
+        self.ring.flush_all()?;
         Ok(())
     }
 
@@ -433,6 +437,20 @@ impl WatcherBackend {
 
     fn drain_and_refresh_root_rules(&mut self) -> io::Result<()> {
         self.classifier.refresh_root_rules();
+        self.last_root_rules_refresh = Some(Instant::now());
+        self.drain_events()?;
+        self.note_rule_changes();
+        Ok(())
+    }
+
+    fn drain_and_maybe_refresh_root_rules(&mut self, max_interval: Duration) -> io::Result<()> {
+        let should_refresh = self
+            .last_root_rules_refresh
+            .is_none_or(|last| last.elapsed() >= max_interval);
+        if should_refresh {
+            self.classifier.refresh_root_rules();
+            self.last_root_rules_refresh = Some(Instant::now());
+        }
         self.drain_events()?;
         self.note_rule_changes();
         Ok(())
@@ -877,8 +895,8 @@ impl WatcherBackend {
             }
             PathClass::Volatile => {
                 // The ring mirrors regular files only; volatile directories
-                // are neither watched nor mirrored.
-                if !meta.is_dir() {
+                // and excluded heavy trees are neither watched nor mirrored.
+                if !meta.is_dir() && !self.classifier.ring_excluded(rel) {
                     self.schedule(rel, PendingKind::AwaitRing);
                 }
                 Ok(())
@@ -899,7 +917,9 @@ impl WatcherBackend {
     }
 
     /// Schedule (or refresh) the content capture for a changed path. Dir
-    /// metadata changes re-emit `Mkdir` with the new mode.
+    /// metadata changes re-emit `Mkdir` with the new mode. Always consults
+    /// live classification so ignored/volatile/litter paths never leak into
+    /// tracked upserts.
     fn schedule_content(&mut self, rel: &Path) -> io::Result<()> {
         let abs = self.root.join(rel);
         let meta = match fs::symlink_metadata(&abs) {
@@ -914,6 +934,29 @@ impl WatcherBackend {
                 }
             }
             return Ok(());
+        }
+        self.classifier.refresh_root_rules();
+        match self.classifier.classify(&abs, false) {
+            PathClass::HardIgnored => return Ok(()),
+            PathClass::Volatile => {
+                // Never schedule tracked upserts for gitignored/volatile paths.
+                // Previously tracked paths transitioning to volatile are
+                // handled by rule-invalidation reconciliation.
+                if !self.files.contains_key(rel) && !self.classifier.ring_excluded(rel) {
+                    self.schedule(rel, PendingKind::AwaitRing);
+                }
+                return Ok(());
+            }
+            PathClass::Litter => {
+                // Litter stays within grace until promoted, unless already tracked.
+                if !self.files.contains_key(rel) {
+                    self.litter
+                        .entry(rel.to_path_buf())
+                        .or_insert_with(Instant::now);
+                    return Ok(());
+                }
+            }
+            PathClass::Tracked => {}
         }
         self.schedule(rel, PendingKind::AwaitUpsert);
         Ok(())
@@ -1171,19 +1214,62 @@ impl WatcherBackend {
             // Content observations emit before rename resolution: an observed
             // image for a path that is about to move or vanish must reach the
             // sink first, with the lifecycle event following in order.
+            // Contiguous ready upserts are delivered via `capture_batch` so the
+            // store can coalesce their durability barrier via group commit.
+            const MAX_WATCHER_BATCH_ITEMS: usize = 64;
+            const MAX_WATCHER_BATCH_BYTES: u64 = 4 * 1024 * 1024;
             let mut due_iter = due.into_iter();
+            let mut upsert_batch: Vec<(PathBuf, Pending)> = Vec::new();
+            let mut batch_bytes: u64 = 0;
+
             while let Some((rel, mut p)) = due_iter.next() {
-                if let Err(e) = self.process_pending(sink, &rel, &mut p) {
-                    // Restore failed item (with observed image once prepared)
-                    // plus any remaining due items: verbatim retry without
-                    // dropping queued work.
-                    self.pending.entry(rel).or_default().push(p);
-                    for (rem_rel, rem_p) in due_iter {
-                        self.pending.entry(rem_rel).or_default().push(rem_p);
+                let result = (|| {
+                    // A retained image may be followed by a new observation
+                    // of the same path. Compare the latter to the acknowledged
+                    // image, not to stale state from before the failed batch.
+                    if matches!(p.kind, PendingKind::AwaitUpsert)
+                        && upsert_batch.iter().any(|(path, _)| *path == rel)
+                    {
+                        self.flush_upsert_batch(sink, &mut upsert_batch)?;
+                        batch_bytes = 0;
                     }
-                    return Err(e);
+                    match self.prepare_pending(&rel, &mut p) {
+                        Ok(false) => return Ok(false),
+                        Ok(true) => {}
+                        Err(e) => {
+                            self.flush_upsert_batch(sink, &mut upsert_batch)?;
+                            return Err(e);
+                        }
+                    }
+                    if let PendingKind::ReadyUpsert { bytes, .. } = &p.kind {
+                        let sz = bytes.len() as u64;
+                        if upsert_batch.len() >= MAX_WATCHER_BATCH_ITEMS
+                            || batch_bytes.saturating_add(sz) > MAX_WATCHER_BATCH_BYTES
+                        {
+                            self.flush_upsert_batch(sink, &mut upsert_batch)?;
+                            batch_bytes = 0;
+                        }
+                        batch_bytes = batch_bytes.saturating_add(sz);
+                        return Ok(true);
+                    }
+                    self.flush_upsert_batch(sink, &mut upsert_batch)?;
+                    batch_bytes = 0;
+                    self.emit_pending(sink, &rel, &p)?;
+                    Ok(false)
+                })();
+                match result {
+                    Ok(true) => upsert_batch.push((rel, p)),
+                    Ok(false) => {}
+                    Err(e) => {
+                        self.pending.entry(rel).or_default().push(p);
+                        for (rem_rel, rem_p) in due_iter {
+                            self.pending.entry(rem_rel).or_default().push(rem_p);
+                        }
+                        return Err(e);
+                    }
                 }
             }
+            self.flush_upsert_batch(sink, &mut upsert_batch)?;
             let due_moves: Vec<u32> = self
                 .pending_moves
                 .iter()
@@ -1207,21 +1293,59 @@ impl WatcherBackend {
         Ok(())
     }
 
-    /// Process one due pending item. On `Err` the caller restores `p` —
-    /// possibly advanced to a `Ready` kind carrying the exact observed
-    /// image — so a failed emission is retried verbatim, never re-read.
-    fn process_pending(
+    /// Deliver a contiguous slice of prepared `ReadyUpsert` items through
+    /// `CaptureSink::capture_batch`, advancing observed file state ONLY for the
+    /// acknowledged prefix and restoring any unacknowledged suffix verbatim.
+    fn flush_upsert_batch(
         &mut self,
         sink: &mut dyn CaptureSink,
-        rel: &Path,
-        p: &mut Pending,
+        batch: &mut Vec<(PathBuf, Pending)>,
     ) -> io::Result<()> {
-        if !self.prepare_pending(rel, p)? {
-            // Raced away, reclassified, or the image is unchanged: consumed
-            // without emitting.
+        if batch.is_empty() {
             return Ok(());
         }
-        self.emit_pending(sink, rel, p)
+        let mut drained = std::mem::take(batch);
+        if drained.len() == 1 {
+            let (rel, p) = drained.pop().unwrap();
+            if let Err(e) = self.emit_pending(sink, &rel, &p) {
+                self.pending.entry(rel).or_default().push(p);
+                return Err(e);
+            }
+            return Ok(());
+        }
+        let events: Vec<CaptureEvent> = drained
+            .iter()
+            .map(|(rel, p)| match &p.kind {
+                PendingKind::ReadyUpsert { state, bytes } => CaptureEvent::Upsert {
+                    path: rel.clone(),
+                    bytes: bytes.clone(),
+                    is_symlink: state.is_symlink,
+                    mode: state.mode,
+                    meta: CaptureMeta::unknown(),
+                },
+                _ => unreachable!("flush_upsert_batch only accepts ReadyUpsert"),
+            })
+            .collect();
+        let res = sink.capture_batch(&events);
+        let acked = res.acknowledged.min(drained.len());
+        let rest = drained.split_off(acked);
+        for (rel, p) in drained {
+            if let PendingKind::ReadyUpsert { state, .. } = p.kind {
+                self.files.insert(rel, state);
+            }
+        }
+        if !rest.is_empty() || res.error.is_some() {
+            for (rel, p) in rest {
+                self.pending.entry(rel).or_default().push(p);
+            }
+            return Err(res.error.unwrap_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Other,
+                    "watcher capture_batch returned partial acknowledgement without error",
+                )
+            }));
+        }
+        Ok(())
     }
 
     /// Advance `Await*` items to `Ready*` by reading the observed image.
@@ -1239,6 +1363,21 @@ impl WatcherBackend {
             if meta.is_dir() {
                 return Ok(false);
             }
+            self.classifier.refresh_root_rules();
+            match self.classifier.classify(&abs, false) {
+                PathClass::HardIgnored | PathClass::Volatile => return Ok(false),
+                PathClass::Litter if !self.files.contains_key(rel) => {
+                    let grace = Duration::from_millis(self.options.litter_grace_ms);
+                    let survived = self
+                        .litter
+                        .get(rel)
+                        .is_some_and(|first| first.elapsed() >= grace);
+                    if !survived {
+                        return Ok(false);
+                    }
+                }
+                PathClass::Litter | PathClass::Tracked => {}
+            }
             let (state, bytes) = self.read_image(rel)?;
             if self.files.get(rel).map(|s| s.same_as(&state)).unwrap_or(false) {
                 // Image unchanged since observation (e.g. the walk already
@@ -1255,6 +1394,12 @@ impl WatcherBackend {
                 Err(e) => return Err(e),
             };
             if meta.is_dir() || meta.is_symlink() {
+                return Ok(false);
+            }
+            self.classifier.refresh_root_rules();
+            if self.classifier.classify(&abs, false) != PathClass::Volatile
+                || self.classifier.ring_excluded(rel)
+            {
                 return Ok(false);
             }
             if meta.len() > self.options.max_volatile_file_bytes {
@@ -1763,6 +1908,7 @@ impl CaptureBackend for WatcherBackend {
             self.full_reconcile = false;
             self.last_reconcile = Some(Instant::now());
         }
+        self.ring.flush_all()?;
         Ok(())
     }
 
@@ -1773,12 +1919,13 @@ impl CaptureBackend for WatcherBackend {
     ) -> io::Result<()> {
         let start = Instant::now();
         loop {
-            self.drain_and_refresh_root_rules()?;
+            self.drain_and_maybe_refresh_root_rules(Duration::from_millis(500))?;
             if !self.imported {
                 self.emit_import(sink)?;
                 self.imported = true;
             }
             self.process_deadlines(sink, false)?;
+            self.ring.flush_coalesced()?;
             if self.due_walk() {
                 self.classifier.refresh_dir_rules();
                 self.reconcile_walk(sink)?;
@@ -1898,6 +2045,25 @@ mod tests {
                 .any(|e| matches!(e, CaptureEvent::Upsert { path, bytes, .. } if path == Path::new("untouched.log") && bytes == b"LOG")),
             "subsequent mutation_barrier runs full walk and catches untouched.log"
         );
+    }
+
+    #[test]
+    fn retry_then_revert_delivers_both_images_in_order() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("a.md");
+        fs::write(&path, b"original").unwrap();
+        let mut w = test_backend(dir.path(), 60_000);
+        w.reconcile(&mut TestSink::default()).unwrap();
+        fs::write(&path, b"edit").unwrap();
+        let mut sink = TestSink { fail_first: 1, ..Default::default() };
+        assert!(w.fast_queue_barrier(&mut sink).is_err());
+        fs::write(&path, b"original").unwrap();
+        w.fast_queue_barrier(&mut sink).unwrap();
+        let images: Vec<_> = sink.events.iter().filter_map(|e| match e {
+            CaptureEvent::Upsert { bytes, .. } => Some(bytes.as_slice()),
+            _ => None,
+        }).collect();
+        assert_eq!(images, [b"edit".as_slice(), b"original".as_slice()]);
     }
 
     #[test]

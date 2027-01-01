@@ -46,6 +46,7 @@ struct VolatileSection {
     ring_bytes: Option<u64>,
     max_file_bytes: Option<u64>,
     exclude: Option<Vec<String>>,
+    coalesce_ms: Option<u64>,
 }
 
 #[derive(Deserialize, Default)]
@@ -94,6 +95,7 @@ impl CaptureOptions {
                 .max_file_bytes
                 .unwrap_or(defaults.max_volatile_file_bytes),
             volatile_exclude: volatile.exclude.unwrap_or(defaults.volatile_exclude),
+            volatile_coalesce_ms: volatile.coalesce_ms.unwrap_or(defaults.volatile_coalesce_ms),
             opgroup_min_files: opgroup.min_files.unwrap_or(defaults.opgroup_min_files),
             opgroup_window_ms: opgroup.window_ms.unwrap_or(defaults.opgroup_window_ms),
         })

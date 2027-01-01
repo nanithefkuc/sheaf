@@ -238,6 +238,9 @@ pub enum ViewLifecycleState {
     AppliedFull,
     Abandoned,
     Finished,
+    /// Backing directory disappeared (e.g., `tmpfs` View cleared across reboot)
+    /// while WAL history and/or View registration remains active.
+    BackingMissing,
 }
 
 impl ViewLifecycleState {
@@ -248,6 +251,7 @@ impl ViewLifecycleState {
             ViewLifecycleState::AppliedFull => "applied_full",
             ViewLifecycleState::Abandoned => "abandoned",
             ViewLifecycleState::Finished => "finished",
+            ViewLifecycleState::BackingMissing => "backing_missing",
         }
     }
 }

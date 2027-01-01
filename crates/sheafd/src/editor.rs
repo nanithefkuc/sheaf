@@ -91,6 +91,10 @@ impl DirtyBufferRegistry {
     pub fn is_empty(&self) -> bool {
         self.by_session.is_empty()
     }
+
+    pub fn len(&self) -> usize {
+        self.by_session.values().map(BTreeSet::len).sum()
+    }
 }
 
 // ---------------------------------------------------------------------------

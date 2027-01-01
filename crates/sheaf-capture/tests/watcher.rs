@@ -1113,3 +1113,63 @@ fn sync_observed_path_prevents_duplicates_across_barriers_and_reconcile() {
         _ => panic!("unsynced file in synced dir must still capture: {:?}", sink.events),
     }
 }
+
+#[test]
+fn volatile_log_appends_excluded_files_and_litter_never_leak_into_tracked_upserts() {
+    let dir = tempfile::TempDir::new().unwrap();
+    write(&dir.path().join(".gitignore"), b"*.log\n*.excluded\n");
+    write(&dir.path().join("kept.txt"), b"v1");
+
+    let mut options = opts(10, 400);
+    options.volatile_exclude.push("skip.excluded".to_owned());
+    let mut w = backend(dir.path(), options);
+    let mut sink = RecordingSink::default();
+    w.reconcile(&mut sink).unwrap();
+    sink.events.clear();
+
+    // 1. Create and repeatedly append to a gitignored log in a watched directory.
+    write(&dir.path().join("agent.log"), b"line1\n");
+    sleep(25);
+    w.poll(Duration::from_millis(20), &mut sink).unwrap();
+    {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join("agent.log"))
+            .unwrap();
+        f.write_all(b"line2\n").unwrap();
+    }
+    sleep(25);
+    w.poll(Duration::from_millis(20), &mut sink).unwrap();
+
+    assert!(
+        !sink.events.iter().any(is_upsert_path("agent.log")),
+        "modified volatile log must never leak into tracked upserts: {:?}",
+        sink.events
+    );
+    assert_eq!(
+        w.ring_mut().get(Path::new("agent.log")).unwrap().unwrap(),
+        b"line1\nline2\n"
+    );
+
+    // 2. Create & modify a volatile file whose name is in volatile.exclude:
+    //    must neither error on ring insert nor leak into tracked upserts.
+    write(&dir.path().join("skip.excluded"), b"discard-me");
+    sleep(25);
+    w.poll(Duration::from_millis(20), &mut sink)
+        .expect("excluded volatile file must not error the watcher poll");
+    assert!(!sink.events.iter().any(is_upsert_path("skip.excluded")));
+    assert!(!w.ring().contains(Path::new("skip.excluded")));
+
+    // 3. Create & modify a litter file well within litter_grace_ms (400ms):
+    //    MODIFY/CLOSE_WRITE must NOT bypass the grace window.
+    write(&dir.path().join("ephemeral~"), b"tmp1");
+    write(&dir.path().join("ephemeral~"), b"tmp2");
+    sleep(25);
+    w.poll(Duration::from_millis(20), &mut sink).unwrap();
+    assert!(
+        !sink.events.iter().any(is_upsert_path("ephemeral~")),
+        "modifying litter within grace window must not leak an Upsert: {:?}",
+        sink.events
+    );
+}

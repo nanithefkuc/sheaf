@@ -14,6 +14,7 @@
 //!   frozen View copy so `on_fail = "revert"` can reject broken changes before
 //!   they touch the main workspace.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
@@ -25,14 +26,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use sheaf_core::blob::{BlobSource, hash_bytes, hash_hex};
+use sheaf_capture::CaptureOptions;
+use sheaf_capture::classifier::{Classifier, PathClass};
+use sheaf_core::blob::{BlobError, BlobHash, BlobSource, hash_bytes, hash_hex};
 use sheaf_core::content::Resolved;
 use sheaf_core::dirop::{EntryKind, RelPath};
 use sheaf_core::ids::{ActorId, FileId, Lsn, OpGroupId, SheetId, ViewId};
 use sheaf_core::mask::Mask;
 use sheaf_core::pathmap::check_transition;
 use sheaf_core::sheet::ContentKind;
-use sheaf_core::timeline::{Planned, Timeline, TimelineError, ViewApplyFileSpec};
+use sheaf_core::timeline::{PlanCtx, Planned, Timeline, TimelineError, ViewApplyFileSpec};
 use sheaf_protocol::dto::ViewRefreshResult;
 use sheaf_protocol::{RpcError, codes};
 pub use sheaf_store::record::{
@@ -48,8 +51,67 @@ use crate::editor::{DirtyBufferRegistry, DirtyHazard};
 use crate::error::{plan_error_to_rpc_with_timeline, root_json};
 use crate::views::{self, DiffHunk};
 
-/// Stub `.git` file content placed in non-worktree Views to stop upward Git discovery (§5.2).
+/// Legacy stub `.git` file content (still recognized on existing Views).
 pub const STUB_GIT_FILE_CONTENT: &str = "gitdir: /nonexistent-sheaf-view-boundary\n";
+
+/// Marker file placed inside isolated minimal `.git/` boundary directories so
+/// Sheaf discovery and runtime logic distinguish managed Views from standalone
+/// Git repositories.
+pub const STUB_GIT_BOUNDARY_MARKER: &str = "SHEAF_VIEW_BOUNDARY";
+
+/// Creates an isolated minimal `.git/` directory (`bare = false`) at
+/// `<view_root>/.git` so `git rev-parse --show-toplevel` resolves to
+/// `<view_root>` while remaining completely isolated from the parent repository.
+pub fn write_stub_git_boundary(view_root: &Path) -> std::io::Result<()> {
+    let dot_git = view_root.join(".git");
+    if let Ok(meta) = fs::symlink_metadata(&dot_git) {
+        if meta.file_type().is_file() || meta.file_type().is_symlink() {
+            fs::remove_file(&dot_git)?;
+        }
+    }
+    fs::create_dir_all(dot_git.join("objects"))?;
+    fs::create_dir_all(dot_git.join("refs"))?;
+    let head = dot_git.join("HEAD");
+    if !head.exists() {
+        fs::write(&head, "ref: refs/heads/sheaf-view-isolated\n")?;
+    }
+    let config = dot_git.join("config");
+    if !config.exists() {
+        fs::write(
+            &config,
+            "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+        )?;
+    }
+    fs::write(
+        dot_git.join(STUB_GIT_BOUNDARY_MARKER),
+        "sheaf-stub-boundary\n",
+    )?;
+    Ok(())
+}
+
+/// Snapshot of view materialization and verification scratch I/O volume.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ViewIoSnapshot {
+    pub view_materialize_files: u64,
+    pub view_materialize_bytes: u64,
+    pub verify_scratch_files: u64,
+    pub verify_scratch_bytes: u64,
+}
+
+static VIEW_MAT_FILES: AtomicU64 = AtomicU64::new(0);
+static VIEW_MAT_BYTES: AtomicU64 = AtomicU64::new(0);
+static VERIFY_SCRATCH_FILES: AtomicU64 = AtomicU64::new(0);
+static VERIFY_SCRATCH_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Returns cumulative view materialization and verification scratch I/O counters.
+pub fn view_io_stats() -> ViewIoSnapshot {
+    ViewIoSnapshot {
+        view_materialize_files: VIEW_MAT_FILES.load(Ordering::Relaxed),
+        view_materialize_bytes: VIEW_MAT_BYTES.load(Ordering::Relaxed),
+        verify_scratch_files: VERIFY_SCRATCH_FILES.load(Ordering::Relaxed),
+        verify_scratch_bytes: VERIFY_SCRATCH_BYTES.load(Ordering::Relaxed),
+    }
+}
 
 /// Active or historical View metadata reconstructed from WAL records.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,6 +124,9 @@ pub struct ViewMeta {
     pub root: PathBuf,
     pub owner_session: Option<String>,
     pub owner_actor: Option<String>,
+    /// Immutable actor bound to this View via `AnnotationTarget::View` (`"view_actor"`).
+    /// When `None`, falls back to `owner_actor`.
+    pub actor: Option<String>,
     pub owner_pid: Option<u32>,
     pub policy: ViewPolicy,
     pub purpose: Option<String>,
@@ -74,9 +139,28 @@ pub struct ViewMeta {
     pub delegated_workers: Vec<ViewWorkerRecord>,
     pub last_verification: Option<ViewVerificationRecord>,
     pub lifecycle_state: ViewLifecycleState,
+    /// Backing storage class (`"disk"`, `"tmpfs"`, or `"overlayfs"`), carried via View Annotation.
+    pub backing: String,
+    /// View capture policy (`"normal"` or `"deferred"`), carried via View Annotation.
+    pub capture_policy: String,
+    /// Whether initial tree materialization completed before publication.
+    pub materialized_ready: bool,
+    /// Recorded `.git/worktrees/<admin>` path for identity-checked cleanup.
+    pub git_worktree_admin_dir: Option<PathBuf>,
+    /// Content-addressed immutable lower snapshot digest for `"overlayfs"` Views.
+    pub overlay_lower_digest: Option<String>,
+    /// RAM (`tmpfs`) directory holding `upper/` and `work/` for `"overlayfs"` Views.
+    pub overlay_backing_dir: Option<PathBuf>,
+    /// Mount driver used for `"overlayfs"` Views (`"fuse-overlayfs"` or `"kernel-overlay"`).
+    pub overlay_driver: Option<String>,
 }
 
 impl ViewMeta {
+    /// Returns the View's bound actor (explicit `actor`, else `owner_actor`).
+    pub fn effective_actor(&self) -> Option<&str> {
+        self.actor.as_deref().or(self.owner_actor.as_deref())
+    }
+
     pub fn to_record(&self) -> ViewMetaRecord {
         ViewMetaRecord {
             view: self.id,
@@ -98,7 +182,65 @@ impl ViewMeta {
         }
     }
 
+    /// True when the View is logically live but its backing directory/mount has
+    /// vanished (e.g., a `tmpfs` or `overlayfs` View after a reboot).
+    pub fn is_backing_missing(&self) -> bool {
+        let live = matches!(
+            self.lifecycle_state,
+            ViewLifecycleState::Active
+                | ViewLifecycleState::AppliedPartial
+                | ViewLifecycleState::AppliedFull
+                | ViewLifecycleState::BackingMissing
+        );
+        if !live {
+            return false;
+        }
+        self.backing_missing_checked().unwrap_or(false)
+    }
+
+    /// Missing, invalid and inaccessible are distinct: only a confirmed
+    /// absence may skip capture, and a replacement must never be removed.
+    fn backing_missing_checked(&self) -> Result<bool, String> {
+        match fs::symlink_metadata(&self.root) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Err(e) => return Err(format!("inspect view {}: {e}", self.root.display())),
+            Ok(m) if !m.is_dir() => return Err(format!("view root {} is not a directory", self.root.display())),
+            Ok(_) => {}
+        }
+        if self.backing == "overlayfs" && !crate::overlay::is_overlay_mounted(&self.root) {
+            return Ok(true);
+        }
+        if !self.is_legacy_unowned {
+            let git = self.root.join(".git");
+            let valid = match self.git_mode {
+                ViewGitMode::StubBoundary if fs::symlink_metadata(&git).is_ok_and(|m| m.is_dir()) => {
+                    fs::symlink_metadata(git.join(STUB_GIT_BOUNDARY_MARKER)).is_ok_and(|m| m.is_file())
+                }
+                ViewGitMode::StubBoundary => read_git_pointer(&git)
+                    .is_some_and(|s| s.trim() == STUB_GIT_FILE_CONTENT.trim()),
+                ViewGitMode::LinkedWorktree => read_git_pointer(&git).is_some_and(|content| {
+                    content.strip_prefix("gitdir:").is_some_and(|path| {
+                        self.git_worktree_admin_dir.as_deref().is_none_or(|admin| Path::new(path.trim()) == admin)
+                    })
+                }),
+            };
+            if !valid || !self.materialized_ready {
+                return Err(format!("view {:?} backing is incomplete or was replaced", self.name));
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn effective_lifecycle_state(&self) -> ViewLifecycleState {
+        if self.is_backing_missing() {
+            ViewLifecycleState::BackingMissing
+        } else {
+            self.lifecycle_state
+        }
+    }
+
     pub fn to_json(&self) -> Value {
+        let effective_state = self.effective_lifecycle_state();
         json!({
             "id": self.id,
             "view_uid": self.view_uid,
@@ -108,6 +250,7 @@ impl ViewMeta {
             "root": self.root.display().to_string(),
             "owner_session": self.owner_session,
             "owner_actor": self.owner_actor,
+            "actor": self.effective_actor(),
             "owner_pid": self.owner_pid,
             "policy": self.policy.as_str(),
             "purpose": self.purpose,
@@ -119,7 +262,13 @@ impl ViewMeta {
             "last_activity_ns": self.last_activity_ns,
             "delegated_workers": self.delegated_workers.iter().map(worker_to_json).collect::<Vec<_>>(),
             "last_verification": self.last_verification.as_ref().map(verification_to_json),
-            "lifecycle_state": self.lifecycle_state.as_str(),
+            "lifecycle_state": effective_state.as_str(),
+            "backing": self.backing,
+            "capture_policy": self.capture_policy,
+            "materialized_ready": self.materialized_ready,
+            "backing_missing": self.is_backing_missing(),
+            "overlay_lower_digest": self.overlay_lower_digest,
+            "overlay_driver": self.overlay_driver,
         })
     }
 }
@@ -154,10 +303,18 @@ pub fn verification_to_json(v: &ViewVerificationRecord) -> Value {
 #[derive(Clone, Debug, Default)]
 pub struct SpawnViewOpts {
     pub no_git_worktree: bool,
+    /// Explicit caller override for `no_git_worktree` (when `Some`, overrides
+    /// `[views].git_mode` and `backing == "tmpfs"` defaults).
+    pub no_git_worktree_explicit: Option<bool>,
     pub policy: Option<ViewPolicy>,
     pub purpose: Option<String>,
     pub owner_session: Option<String>,
     pub owner_actor: Option<String>,
+    /// Optional explicit immutable View actor (must satisfy hierarchy under `owner_actor` when policy-enforced).
+    pub actor: Option<String>,
+    /// Optional child label creating `<owner_actor>.<child>` immutable View actor.
+    pub child: Option<String>,
+    pub enforce_agent_policy: bool,
     pub owner_pid: Option<u32>,
     pub external_ref: Option<String>,
     pub lease_id: Option<String>,
@@ -246,17 +403,34 @@ pub fn validate_view_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn infer_git_mode_from_disk(view_root: &Path) -> ViewGitMode {
-    let dot_git = view_root.join(".git");
-    let Ok(meta) = fs::symlink_metadata(&dot_git) else {
-        return ViewGitMode::StubBoundary;
-    };
-    if !meta.file_type().is_file() {
-        return ViewGitMode::StubBoundary;
+/// The View can change while it is being inspected. In particular, never
+/// wait for a FIFO writer or follow a replacement symlink during status.
+fn read_git_pointer(path: &Path) -> Option<String> {
+    use std::io::Read;
+    if !fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
     }
-    match fs::read_to_string(&dot_git) {
-        Ok(content) if content.trim() == STUB_GIT_FILE_CONTENT.trim() => ViewGitMode::StubBoundary,
-        Ok(content) if content.starts_with("gitdir:") => ViewGitMode::LinkedWorktree,
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut content = String::new();
+    const MAX_POINTER_BYTES: u64 = 64 * 1024;
+    let size = file.take(MAX_POINTER_BYTES + 1).read_to_string(&mut content).ok()?;
+    (size <= MAX_POINTER_BYTES as usize).then_some(content)
+}
+
+fn infer_git_mode_from_disk(view_root: &Path) -> ViewGitMode {
+    match read_git_pointer(&view_root.join(".git")) {
+        Some(content) if content.trim() == STUB_GIT_FILE_CONTENT.trim() => ViewGitMode::StubBoundary,
+        Some(content) if content.starts_with("gitdir:") => ViewGitMode::LinkedWorktree,
         _ => ViewGitMode::StubBoundary,
     }
 }
@@ -278,14 +452,7 @@ fn view_root_owned_by_failed_worktree(repo_root: &Path, view_root: &Path) -> boo
     if entries.len() != 1 || entries[0].file_name() != ".git" {
         return false;
     }
-    let dot_git = view_root.join(".git");
-    let Ok(git_meta) = fs::symlink_metadata(&dot_git) else {
-        return false;
-    };
-    if !git_meta.file_type().is_file() {
-        return false;
-    }
-    let Ok(content) = fs::read_to_string(&dot_git) else {
+    let Some(content) = read_git_pointer(&view_root.join(".git")) else {
         return false;
     };
     let Some(gitdir) = content.trim().strip_prefix("gitdir:").map(str::trim) else {
@@ -316,7 +483,9 @@ pub fn all_views_history(records: &[WalRecord]) -> Vec<ViewHistoryEntry> {
                 root,
             } => {
                 let root_path = PathBuf::from(root);
-                let git_mode = infer_git_mode_from_disk(&root_path);
+                // Defer `infer_git_mode_from_disk` until after the WAL pass so
+                // dropped views and modern `ViewMeta`-backed views never hit disk.
+                let git_mode = ViewGitMode::StubBoundary;
                 let meta = ViewMeta {
                     id: *view,
                     view_uid: format!("legacy-{view}"),
@@ -326,18 +495,26 @@ pub fn all_views_history(records: &[WalRecord]) -> Vec<ViewHistoryEntry> {
                     root: root_path,
                     owner_session: None,
                     owner_actor: None,
+                    actor: None,
                     owner_pid: None,
                     policy: ViewPolicy::Persistent,
                     purpose: None,
                     is_legacy_unowned: true,
                     git_mode,
-                    git_worktree_requested: git_mode == ViewGitMode::LinkedWorktree,
+                    git_worktree_requested: false,
                     git_fallback_reason: None,
                     created_at_ns: 0,
                     last_activity_ns: 0,
                     delegated_workers: Vec::new(),
                     last_verification: None,
                     lifecycle_state: ViewLifecycleState::Active,
+                    backing: "disk".to_owned(),
+                    capture_policy: "normal".to_owned(),
+                    materialized_ready: true,
+                    git_worktree_admin_dir: None,
+                    overlay_lower_digest: None,
+                    overlay_backing_dir: None,
+                    overlay_driver: None,
                 };
                 let idx = entries.len();
                 entries.push(ViewHistoryEntry {
@@ -382,10 +559,43 @@ pub fn all_views_history(records: &[WalRecord]) -> Vec<ViewHistoryEntry> {
                                 entries[idx].meta.at_lsn = parsed;
                             }
                         }
+                        if let Some(backing) = ann.metadata.get("backing") {
+                            entries[idx].meta.backing = backing.clone();
+                        }
+                        if let Some(cap) = ann.metadata.get("capture_policy") {
+                            entries[idx].meta.capture_policy = cap.clone();
+                        }
+                        if let Some(ready) = ann.metadata.get("materialized_ready") {
+                            entries[idx].meta.materialized_ready = ready == "true";
+                        }
+                        if let Some(admin) = ann.metadata.get("git_worktree_admin_dir") {
+                            entries[idx].meta.git_worktree_admin_dir = Some(PathBuf::from(admin));
+                        }
+                        if let Some(digest) = ann.metadata.get("overlay_lower_digest") {
+                            entries[idx].meta.overlay_lower_digest = Some(digest.clone());
+                        }
+                        if let Some(bdir) = ann.metadata.get("overlay_backing_dir") {
+                            entries[idx].meta.overlay_backing_dir = Some(PathBuf::from(bdir));
+                        }
+                        if let Some(drv) = ann.metadata.get("overlay_driver") {
+                            entries[idx].meta.overlay_driver = Some(drv.clone());
+                        }
+                        if let Some(vactor) = ann.metadata.get("view_actor") {
+                            if !vactor.trim().is_empty() {
+                                entries[idx].meta.actor = Some(vactor.clone());
+                            }
+                        }
                     }
                 }
             }
             _ => {}
+        }
+    }
+    for entry in &mut entries {
+        if entry.active && entry.meta.is_legacy_unowned {
+            let git_mode = infer_git_mode_from_disk(&entry.meta.root);
+            entry.meta.git_mode = git_mode;
+            entry.meta.git_worktree_requested = git_mode == ViewGitMode::LinkedWorktree;
         }
     }
     entries
@@ -415,13 +625,27 @@ pub fn next_view_id(records: &[WalRecord]) -> ViewId {
 
 /// Resolves the on-disk directory path for a View from `config.views.root`.
 pub fn resolve_view_root(repo_root: &Path, template: &str, name: &str) -> PathBuf {
+    resolve_view_root_with_store(repo_root, None, template, name)
+}
+
+/// Resolves a View path template supporting `{repo}`, `{view}`, and `{store_id}`.
+pub fn resolve_view_root_with_store(
+    repo_root: &Path,
+    store_id: Option<u64>,
+    template: &str,
+    name: &str,
+) -> PathBuf {
     let repo_name = repo_root
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("repo");
+    let store_hex = store_id
+        .map(|id| format!("{id:016x}"))
+        .unwrap_or_else(|| repo_name.to_owned());
     let expanded = template
         .replace("{view}", name)
-        .replace("{repo}", repo_name);
+        .replace("{repo}", repo_name)
+        .replace("{store_id}", &store_hex);
     #[cfg(windows)]
     let normalized = expanded.replace('/', "\\");
     #[cfg(not(windows))]
@@ -443,6 +667,68 @@ pub fn resolve_view_root(repo_root: &Path, template: &str, name: &str) -> PathBu
     out
 }
 
+/// Checks whether two paths reside on the same filesystem (`st_dev` match).
+#[cfg(unix)]
+fn same_filesystem(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(ma), Ok(mb)) => ma.dev() == mb.dev(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn same_filesystem(_a: &Path, _b: &Path) -> bool {
+    false
+}
+
+/// Verifies on Linux that `path` (or its nearest existing ancestor) is backed
+/// by a `tmpfs` (or `ramfs`) mount, refusing silent fallback to flash/disk
+/// when `[views].backing = "tmpfs"` is explicitly configured.
+#[cfg(target_os = "linux")]
+pub fn is_tmpfs_path(path: &Path) -> io::Result<bool> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let mut probe = path.to_path_buf();
+    while !probe.exists() {
+        if !probe.pop() {
+            return Ok(false);
+        }
+    }
+    let cpath = CString::new(probe.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statfs(cpath.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    const RAMFS_MAGIC: i64 = 0x8584_58f6u32 as i64;
+    let ftype = stat.f_type as i64;
+    Ok(ftype == libc::TMPFS_MAGIC as i64 || ftype == RAMFS_MAGIC)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn is_tmpfs_path(_path: &Path) -> io::Result<bool> {
+    Ok(false)
+}
+
+/// Reads the recorded `.git/worktrees/<admin>` path from a linked worktree's
+/// `.git` pointer file, if present and owned by `repo_root`.
+fn read_worktree_admin_dir(repo_root: &Path, view_root: &Path) -> Option<PathBuf> {
+    let content = read_git_pointer(&view_root.join(".git"))?;
+    let gitdir = content.trim().strip_prefix("gitdir:").map(str::trim)?;
+    let admin = PathBuf::from(gitdir);
+    let expected = repo_root.join(".git").join("worktrees");
+    let expected_canon = expected.canonicalize().unwrap_or_else(|_| expected.clone());
+    let admin_canon = admin.canonicalize().unwrap_or_else(|_| admin.clone());
+    if admin_canon.starts_with(&expected_canon) || admin.starts_with(&expected) {
+        Some(admin_canon)
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Debug)]
 struct SpawnSource {
     at_lsn: Lsn,
     masks: BTreeMap<FileId, Mask>,
@@ -571,8 +857,217 @@ fn resolve_spawn_source(store: &Store, from_val: &Value) -> Result<SpawnSource, 
     })
 }
 
+/// Resolved, validated, read-only preflight information for spawning a View.
+#[derive(Clone, Debug)]
+struct SpawnPreflight {
+    view_root: PathBuf,
+    views_cfg: sheaf_store::config::ViewsConfig,
+    spawn_source: Option<SpawnSource>,
+    at_lsn: Lsn,
+    file_count: usize,
+    git_worktree_requested: bool,
+    git_mode_preview: ViewGitMode,
+    git_fallback_reason_preview: Option<String>,
+    resolved_view_actor: Option<String>,
+}
+
+fn resolve_spawn_view_actor(opts: &SpawnViewOpts) -> Result<Option<String>, String> {
+    let owner = opts
+        .owner_actor
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let explicit = opts.actor.as_deref().map(str::trim);
+    let child = opts.child.as_deref().map(str::trim);
+    if explicit.is_some() && child.is_some() {
+        return Err("view spawn `actor` and `child` are mutually exclusive".to_owned());
+    }
+    if let Some(raw_actor) = explicit {
+        if raw_actor.is_empty() {
+            return Err("view spawn `actor` must not be empty".to_owned());
+        }
+        if raw_actor.chars().any(char::is_whitespace)
+            || raw_actor.starts_with('.')
+            || raw_actor.ends_with('.')
+            || raw_actor.contains("..")
+        {
+            return Err(format!("invalid view actor {raw_actor:?}"));
+        }
+        if opts.enforce_agent_policy {
+            if let Some(owner_name) = owner {
+                if !sheaf_core::chapter::actor_matches_hierarchy(owner_name, raw_actor) {
+                    return Err(format!(
+                        "forbidden: caller {owner_name:?} cannot bind view actor {raw_actor:?} outside its hierarchy"
+                    ));
+                }
+            }
+        }
+        return Ok(Some(raw_actor.to_owned()));
+    }
+    if let Some(raw_child) = child {
+        if raw_child.is_empty()
+            || raw_child.chars().any(char::is_whitespace)
+            || raw_child.starts_with('.')
+            || raw_child.ends_with('.')
+            || raw_child.contains("..")
+        {
+            return Err(format!("invalid view child label {raw_child:?}"));
+        }
+        return Ok(Some(match owner {
+            Some(owner_name) => format!("{owner_name}.{raw_child}"),
+            None => raw_child.to_owned(),
+        }));
+    }
+    Ok(owner.map(str::to_owned))
+}
+
+/// Validates and computes a read-only preflight plan for `view spawn` with zero
+/// disk or WAL mutations (shared by `preview_spawn_view` and `spawn_view`).
+fn prepare_spawn_preflight(
+    store: &Store,
+    name: &str,
+    opts: &SpawnViewOpts,
+) -> Result<SpawnPreflight, String> {
+    validate_view_name(name)?;
+    let existing = active_views(store.records());
+    if existing.contains_key(name) {
+        return Err(format!("view {name:?} already exists"));
+    }
+    let resolved_view_actor = resolve_spawn_view_actor(opts)?;
+    let repo_root = store.root().to_path_buf();
+    let views_cfg = store.config().views.clone();
+    let template = views_cfg.root.clone();
+    let view_root =
+        resolve_view_root_with_store(&repo_root, Some(store.store_id()), &template, name);
+    if view_root.exists() || fs::symlink_metadata(&view_root).is_ok() {
+        return Err(format!(
+            "view directory {} already exists",
+            view_root.display()
+        ));
+    }
+    if matches!(views_cfg.backing.as_str(), "tmpfs" | "overlayfs") {
+        match is_tmpfs_path(&view_root) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(format!(
+                    "views.backing = {:?} requires views.root ({}) to reside on a tmpfs mount (refusing silent disk fallback)",
+                    views_cfg.backing,
+                    view_root.display()
+                ));
+            }
+            Err(err) => {
+                return Err(format!(
+                    "failed to verify tmpfs backing for {}: {err}",
+                    view_root.display()
+                ));
+            }
+        }
+    }
+
+    let spawn_source = match opts.from.as_ref() {
+        Some(from_val) => Some(resolve_spawn_source(store, from_val)?),
+        None => None,
+    };
+    let at_lsn = spawn_source
+        .as_ref()
+        .map_or_else(|| store.timeline().last_lsn(), |src| src.at_lsn);
+    let file_count = match spawn_source.as_ref() {
+        Some(src) => store
+            .timeline()
+            .dir_log()
+            .path_state(&src.dir)
+            .map(|ps| ps.iter().filter(|(_, e)| e.entry != EntryKind::Dir).count())
+            .unwrap_or(0),
+        None => store
+            .timeline()
+            .path_state(0)
+            .map(|ps| ps.iter().filter(|(_, e)| e.entry != EntryKind::Dir).count())
+            .unwrap_or(0),
+    };
+
+    let effective_no_git_worktree = if views_cfg.backing == "overlayfs" {
+        true
+    } else if let Some(explicit) = opts.no_git_worktree_explicit {
+        explicit
+    } else if opts.no_git_worktree {
+        true
+    } else if let Some(ref mode) = views_cfg.git_mode {
+        mode == "stub"
+    } else {
+        views_cfg.backing == "tmpfs"
+    };
+    let git_worktree_requested = !effective_no_git_worktree;
+    let mut git_mode_preview = ViewGitMode::StubBoundary;
+    let mut git_fallback_reason_preview =
+        if views_cfg.backing == "overlayfs" && opts.no_git_worktree_explicit == Some(false) {
+            Some("overlayfs views use stub .git boundary over shared immutable lower".to_owned())
+        } else {
+            None
+        };
+    if git_worktree_requested {
+        if !repo_root.join(".git").exists() {
+            git_fallback_reason_preview =
+                Some("parent repository has no .git directory".to_owned());
+        } else {
+            let has_head = Command::new("git")
+                .arg("-C")
+                .arg(&repo_root)
+                .args(["rev-parse", "--verify", "HEAD"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if has_head {
+                git_mode_preview = ViewGitMode::LinkedWorktree;
+            } else {
+                git_fallback_reason_preview =
+                    Some("parent repository has no commits (HEAD unborn)".to_owned());
+            }
+        }
+    }
+
+    Ok(SpawnPreflight {
+        view_root,
+        views_cfg,
+        spawn_source,
+        at_lsn,
+        file_count,
+        git_worktree_requested,
+        git_mode_preview,
+        git_fallback_reason_preview,
+        resolved_view_actor,
+    })
+}
+
+/// Returns a read-only dry-run preview JSON payload for `view spawn`.
+pub fn preview_spawn_view(
+    store: &Store,
+    name: &str,
+    opts: &SpawnViewOpts,
+) -> Result<Value, String> {
+    let pf = prepare_spawn_preflight(store, name, opts)?;
+    let policy = opts.policy.unwrap_or(ViewPolicy::Persistent);
+    Ok(json!({
+        "name": name,
+        "view_root": pf.view_root.display().to_string(),
+        "at_lsn": pf.at_lsn,
+        "from_ref": pf.spawn_source.as_ref().map(|s| s.from_ref_label.clone()),
+        "backing": pf.views_cfg.backing,
+        "capture_policy": pf.views_cfg.capture,
+        "git_mode": pf.git_mode_preview.as_str(),
+        "git_worktree_requested": pf.git_worktree_requested,
+        "git_fallback_reason": pf.git_fallback_reason_preview,
+        "policy": policy.as_str(),
+        "actor": pf.resolved_view_actor,
+        "owner_actor": opts.owner_actor.as_deref().filter(|s| !s.trim().is_empty()),
+        "owner_session": opts.owner_session.as_deref().filter(|s| !s.trim().is_empty()),
+        "file_count": pf.file_count,
+    }))
+}
+
 /// Spawns a new View from View 0 (or from an explicit Branch / historical ref
-/// when `opts.from` is set), writes the boundary `.git` file/worktree,
+/// when `opts.from` is set), writes the boundary `.git` dir/worktree,
 /// publishes durable ownership/policy metadata, and materializes its
 /// projections into `view_root` (no hardlinks).
 pub fn spawn_view(
@@ -580,32 +1075,15 @@ pub fn spawn_view(
     name: &str,
     opts: SpawnViewOpts,
 ) -> Result<ViewMeta, String> {
-    validate_view_name(name)?;
-    let existing = active_views(store.records());
-    if existing.contains_key(name) {
-        return Err(format!("view {name:?} already exists"));
-    }
+    let pf = prepare_spawn_preflight(store, name, &opts)?;
     let repo_root = store.root().to_path_buf();
-    let template = store.config().views.root.clone();
-    let view_root = resolve_view_root(&repo_root, &template, name);
-    if view_root.exists() || fs::symlink_metadata(&view_root).is_ok() {
-        return Err(format!(
-            "view directory {} already exists",
-            view_root.display()
-        ));
-    }
-
-    // Resolve `--from` ref and verify target blobs/masks BEFORE creating
-    // `view_root` or publishing any WAL records.
-    let spawn_source = match opts.from.as_ref() {
-        Some(from_val) => Some(resolve_spawn_source(store, from_val)?),
-        None => None,
-    };
+    let views_cfg = pf.views_cfg;
+    let view_root = pf.view_root;
+    let spawn_source = pf.spawn_source;
+    let at_lsn = pf.at_lsn;
+    let resolved_view_actor = pf.resolved_view_actor;
 
     let view_id = next_view_id(store.records());
-    let at_lsn = spawn_source
-        .as_ref()
-        .map_or_else(|| store.timeline().last_lsn(), |src| src.at_lsn);
     let created_at_ns = now_ns();
     let uid_seed = format!(
         "{}:{}:{}:{}",
@@ -622,9 +1100,15 @@ pub fn spawn_view(
         fs::create_dir_all(parent)
             .map_err(|err| format!("failed to create views parent dir: {err}"))?;
     }
-    let git_worktree_requested = !opts.no_git_worktree;
+    let git_worktree_requested = pf.git_worktree_requested;
     let mut git_mode = ViewGitMode::StubBoundary;
-    let mut git_fallback_reason: Option<String> = None;
+    let mut git_fallback_reason: Option<String> = if views_cfg.backing == "overlayfs"
+        && opts.no_git_worktree_explicit == Some(false)
+    {
+        Some("overlayfs views use stub .git boundary over shared immutable lower".to_owned())
+    } else {
+        None
+    };
 
     if git_worktree_requested {
         if !repo_root.join(".git").exists() {
@@ -677,19 +1161,90 @@ pub fn spawn_view(
         }
     }
 
-    if git_mode == ViewGitMode::StubBoundary {
+    let mut overlay_lower_digest: Option<String> = None;
+    let mut overlay_backing_dir: Option<PathBuf> = None;
+    let mut overlay_driver: Option<String> = None;
+
+    let git_worktree_admin_dir = if views_cfg.backing == "overlayfs" {
+        let (dir_mask, masks) = match spawn_source.as_ref() {
+            Some(src) => (src.dir.clone(), src.masks.clone()),
+            None => {
+                let tl = store.timeline();
+                let dm = tl
+                    .dir_mask(0)
+                    .map_err(|err| format!("main dir mask unavailable: {err}"))?
+                    .clone();
+                let ms = tl
+                    .masks(0)
+                    .map_err(|err| format!("main masks unavailable: {err}"))?
+                    .clone();
+                (dm, ms)
+            }
+        };
+        let (digest, lower_dir) = ensure_immutable_lower_snapshot(store, &dir_mask, &masks)?;
+        let parent = view_root
+            .parent()
+            .ok_or_else(|| format!("overlay view root {} has no parent", view_root.display()))?;
+        let backing_dir = parent
+            .join(".overlay-backing")
+            .join(format!("{name}-{view_uid}"));
+        let upper = backing_dir.join("upper");
+        let work = backing_dir.join("work");
+        fs::create_dir_all(&upper)
+            .map_err(|err| format!("create overlay upper dir {}: {err}", upper.display()))?;
+        fs::create_dir_all(&work)
+            .map_err(|err| format!("create overlay work dir {}: {err}", work.display()))?;
         fs::create_dir(&view_root)
-            .map_err(|err| format!("failed to create view dir: {err}"))?;
-        // Stub gitfile boundary so Git never climbs out into the parent repo (§5.2).
-        let stub = view_root.join(".git");
-        if let Err(err) = fs::write(&stub, STUB_GIT_FILE_CONTENT) {
-            let _ = fs::remove_dir_all(&view_root);
-            return Err(format!(
-                "failed to write stub .git boundary {}: {err}",
-                stub.display()
-            ));
+            .map_err(|err| format!("create overlay mountpoint {}: {err}", view_root.display()))?;
+        match crate::overlay::mount_overlay(&lower_dir, &upper, &work, &view_root) {
+            Ok(driver) => {
+                overlay_lower_digest = Some(digest);
+                overlay_backing_dir = Some(backing_dir);
+                overlay_driver = Some(driver.as_str().to_owned());
+            }
+            Err(err) => {
+                let _ = fs::remove_dir_all(&view_root);
+                let _ = fs::remove_dir_all(&backing_dir);
+                gc_unused_lower_snapshot(store, &digest, None);
+                return Err(err);
+            }
         }
-    }
+        None
+    } else {
+        if git_mode == ViewGitMode::StubBoundary {
+            fs::create_dir(&view_root)
+                .map_err(|err| format!("failed to create view dir: {err}"))?;
+            // Isolated minimal `.git/` boundary so `git rev-parse --show-toplevel`
+            // returns `view_root` without touching the parent repository (§5.2).
+            if let Err(err) = write_stub_git_boundary(&view_root) {
+                let _ = fs::remove_dir_all(&view_root);
+                return Err(format!(
+                    "failed to write stub .git boundary in {}: {err}",
+                    view_root.display()
+                ));
+            }
+        }
+        let admin_dir = if git_mode == ViewGitMode::LinkedWorktree {
+            read_worktree_admin_dir(&repo_root, &view_root)
+        } else {
+            None
+        };
+
+        // Materialize the complete tracked projection BEFORE publishing ViewSpawn
+        // so a crash or tmpfs ENOSPC mid-spawn never leaves an active half-populated
+        // View in the WAL (and avoids a second readiness WAL flush).
+        let mat_res = match spawn_source.as_ref() {
+            Some(src) => {
+                materialize_snapshot_to_view(store, &src.dir, &src.masks, &view_root, false)
+            }
+            None => materialize_view_tree_counted(store, 0, &view_root, false),
+        };
+        if let Err(err) = mat_res {
+            let _ = drop_view_files(&repo_root, &view_root, git_mode, admin_dir.as_deref());
+            return Err(err);
+        }
+        admin_dir
+    };
 
     let meta = ViewMeta {
         id: view_id,
@@ -700,6 +1255,7 @@ pub fn spawn_view(
         root: view_root.clone(),
         owner_session: opts.owner_session.filter(|s| !s.trim().is_empty()),
         owner_actor: opts.owner_actor.filter(|s| !s.trim().is_empty()),
+        actor: resolved_view_actor.clone(),
         owner_pid: opts.owner_pid,
         policy: opts.policy.unwrap_or(ViewPolicy::Persistent),
         purpose: opts.purpose.filter(|s| !s.trim().is_empty()),
@@ -712,9 +1268,16 @@ pub fn spawn_view(
         delegated_workers: Vec::new(),
         last_verification: None,
         lifecycle_state: ViewLifecycleState::Active,
+        backing: views_cfg.backing.clone(),
+        capture_policy: views_cfg.capture.clone(),
+        materialized_ready: true,
+        git_worktree_admin_dir: git_worktree_admin_dir.clone(),
+        overlay_lower_digest: overlay_lower_digest.clone(),
+        overlay_backing_dir: overlay_backing_dir.clone(),
+        overlay_driver: overlay_driver.clone(),
     };
 
-    // Publish durable ViewSpawn + ViewMeta (+ optional View Annotation + seeded
+    // Publish durable ViewSpawn + ViewMeta + View Annotation (+ seeded
     // mask/dir transitions) atomically.
     let mut batch = vec![
         Record::ViewSpawn {
@@ -729,6 +1292,30 @@ pub fn spawn_view(
     let external_ref = opts.external_ref.filter(|s| !s.trim().is_empty());
     let lease_id = opts.lease_id.filter(|s| !s.trim().is_empty());
     let mut metadata = BTreeMap::new();
+    metadata.insert("backing".to_owned(), views_cfg.backing);
+    metadata.insert("capture_policy".to_owned(), views_cfg.capture);
+    metadata.insert("materialized_ready".to_owned(), "true".to_owned());
+    if let Some(ref vactor) = resolved_view_actor {
+        metadata.insert("view_actor".to_owned(), vactor.clone());
+    }
+    if let Some(ref digest) = overlay_lower_digest {
+        metadata.insert("overlay_lower_digest".to_owned(), digest.clone());
+    }
+    if let Some(ref bdir) = overlay_backing_dir {
+        metadata.insert(
+            "overlay_backing_dir".to_owned(),
+            bdir.display().to_string(),
+        );
+    }
+    if let Some(ref drv) = overlay_driver {
+        metadata.insert("overlay_driver".to_owned(), drv.clone());
+    }
+    if let Some(ref admin) = git_worktree_admin_dir {
+        metadata.insert(
+            "git_worktree_admin_dir".to_owned(),
+            admin.display().to_string(),
+        );
+    }
     if let Some(lid) = lease_id {
         metadata.insert("lease_id".to_owned(), lid);
     }
@@ -794,7 +1381,12 @@ pub fn spawn_view(
         }
     }
     if let Err(err) = store.publish_metadata_batch(&batch) {
-        let _ = drop_view_files(&repo_root, &view_root, git_mode);
+        let _ = drop_view_backing_for_meta(store, &meta);
+        if meta.backing == "overlayfs" {
+            if let Some(ref digest) = meta.overlay_lower_digest {
+                gc_unused_lower_snapshot(store, digest, Some(meta.id));
+            }
+        }
         if store.timeline().view_ids().any(|v| v == view_id) {
             let mut failed_meta = meta.clone();
             failed_meta.lifecycle_state = ViewLifecycleState::Abandoned;
@@ -807,20 +1399,350 @@ pub fn spawn_view(
         return Err(format!("failed to publish ViewSpawn/ViewMeta: {err}"));
     }
 
-    // Materialize every tracked directory and file of `view_id` into `view_root`.
-    if let Err(err) = materialize_view_tree(store, view_id, &view_root) {
-        let _ = drop_view_files(&repo_root, &view_root, git_mode);
-        let mut failed_meta = meta.clone();
-        failed_meta.lifecycle_state = ViewLifecycleState::Abandoned;
-        let _ = store.publish_metadata(Record::ViewMeta(failed_meta.to_record()));
-        let _ = store.publish_metadata(Record::ViewDrop {
-            view: view_id,
-            name: name.to_owned(),
-        });
-        return Err(err);
+    Ok(meta)
+}
+
+/// Computes a deterministic 32-hex-char content digest over a View snapshot
+/// (`dir_mask` + `masks`) and ensures a shared, read-only immutable lower
+/// directory exists at `.sheaf/derived/lower-snapshots/<digest>/`.
+fn ensure_immutable_lower_snapshot(
+    store: &Store,
+    dir_mask: &Mask,
+    masks: &BTreeMap<FileId, Mask>,
+) -> Result<(String, PathBuf), String> {
+    let tl = store.timeline();
+    let paths = tl
+        .dir_log()
+        .path_state(dir_mask)
+        .map_err(|err| format!("overlay lower path state unavailable: {err}"))?;
+    let mut entries: Vec<(FileId, RelPath, EntryKind)> = paths
+        .iter()
+        .map(|(fid, e)| (fid, e.path.clone(), e.entry))
+        .collect();
+    entries.sort_by(|a, b| a.1.as_str().cmp(b.1.as_str()));
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"sheaf-overlay-lower-v3\0");
+    if let Some(gen_name) = store.gen_dir().file_name() {
+        hasher.update(gen_name.as_encoded_bytes());
+    }
+    hasher.update(&[0]);
+    for &(fid, ref rel, kind) in &entries {
+        hasher.update(rel.as_str().as_bytes());
+        hasher.update(&[0]);
+        if kind == EntryKind::Dir {
+            hasher.update(b"dir\0");
+            continue;
+        }
+        let Some(mask) = masks.get(&fid) else {
+            continue;
+        };
+        if mask.is_empty() {
+            continue;
+        }
+        let Some(dag) = tl.file_dag(fid) else {
+            continue;
+        };
+        hasher.update(b"file\0");
+        hasher.update(&fid.to_le_bytes());
+        hasher.update(&dag.base_mode().unwrap_or(0).to_le_bytes());
+        for sid in mask.iter() {
+            hasher.update(&sid.to_le_bytes());
+            if let Some(sheet) = dag.get(sid) {
+                match &sheet.payload {
+                    sheaf_core::sheet::SheetPayload::Whole { blob, size, kind } => {
+                        hasher.update(&[1]);
+                        hasher.update(blob);
+                        hasher.update(&size.to_le_bytes());
+                        hasher.update(format!("{kind:?}").as_bytes());
+                    }
+                    sheaf_core::sheet::SheetPayload::Meta { mode } => {
+                        hasher.update(&[2]);
+                        hasher.update(&mode.to_le_bytes());
+                    }
+                    sheaf_core::sheet::SheetPayload::TextOps(_) => {
+                        hasher.update(&[3]);
+                    }
+                }
+            }
+        }
+    }
+    let digest = hash_hex(hasher.finalize().as_bytes())[..32].to_owned();
+    let lower_dir = crate::overlay::lower_snapshot_path(store.sheaf_dir(), &digest);
+    if crate::overlay::is_lower_ready(&lower_dir) {
+        return Ok((digest, lower_dir));
     }
 
-    Ok(meta)
+    let base = crate::overlay::lower_snapshots_dir(store.sheaf_dir());
+    fs::create_dir_all(&base)
+        .map_err(|err| format!("create lower-snapshots dir {}: {err}", base.display()))?;
+    let nonce = SCRATCH_NONCE.fetch_add(1, Ordering::Relaxed);
+    let tmp = base.join(format!(".tmp-{digest}-{}-{nonce}", std::process::id()));
+    fs::create_dir_all(&tmp)
+        .map_err(|err| format!("create temp lower dir {}: {err}", tmp.display()))?;
+    if let Err(err) = materialize_snapshot_to_view(store, dir_mask, masks, &tmp, false) {
+        let _ = crate::overlay::remove_readonly_tree(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = write_stub_git_boundary(&tmp) {
+        let _ = crate::overlay::remove_readonly_tree(&tmp);
+        return Err(format!("write lower stub .git: {err}"));
+    }
+    if let Err(err) = fs::write(tmp.join(crate::overlay::LOWER_READY_SENTINEL), b"ready\n") {
+        let _ = crate::overlay::remove_readonly_tree(&tmp);
+        return Err(format!("write lower sentinel: {err}"));
+    }
+    // Note: keep original POSIX file/directory modes intact on the lower tree.
+    // OverlayFS (`default_permissions`) inherits lower modes in the merged view,
+    // so stripping 0o222 would cause EACCES before copy-up on edits; immutability
+    // is enforced by private content-addressed storage under `.sheaf/derived/`.
+    if let Err(_err) = fs::rename(&tmp, &lower_dir) {
+        let _ = crate::overlay::remove_readonly_tree(&tmp);
+        if !crate::overlay::is_lower_ready(&lower_dir) {
+            return Err(format!(
+                "failed to publish immutable lower snapshot {}",
+                lower_dir.display()
+            ));
+        }
+    }
+    Ok((digest, lower_dir))
+}
+
+/// Removes an immutable lower snapshot directory if no other active OverlayFS
+/// View currently references `digest`.
+fn gc_unused_lower_snapshot(store: &Store, digest: &str, ignore_view: Option<ViewId>) {
+    let still_used = active_views(store.records()).values().any(|v| {
+        Some(v.id) != ignore_view
+            && v.backing == "overlayfs"
+            && v.overlay_lower_digest.as_deref() == Some(digest)
+    });
+    if !still_used {
+        let lower_dir = crate::overlay::lower_snapshot_path(store.sheaf_dir(), digest);
+        let _ = crate::overlay::remove_readonly_tree(&lower_dir);
+    }
+}
+
+/// Sweeps `.sheaf/derived/lower-snapshots/` and removes any orphaned or
+/// unreferenced lower snapshot directories not referenced by an active
+/// OverlayFS View.
+pub fn gc_all_unused_lower_snapshots(store: &Store) -> usize {
+    let base = crate::overlay::lower_snapshots_dir(store.sheaf_dir());
+    let Ok(rd) = fs::read_dir(&base) else {
+        return 0;
+    };
+    let active_digests: BTreeSet<String> = active_views(store.records())
+        .values()
+        .filter(|v| v.backing == "overlayfs")
+        .filter_map(|v| v.overlay_lower_digest.clone())
+        .collect();
+    let mut removed = 0usize;
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !active_digests.contains(&name) {
+            if crate::overlay::remove_readonly_tree(&entry.path()).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+/// Restores a missing View directory or detached OverlayFS mount (e.g., after
+/// a reboot) from its last durably recorded WAL projection.
+pub fn restore_view_backing(store: &mut Store, name: &str) -> Result<(ViewMeta, bool), String> {
+    let active = active_views(store.records());
+    let Some(mut meta) = active.get(name).cloned() else {
+        return Err(format!("unknown view {name:?}"));
+    };
+    if !meta.backing_missing_checked()? {
+        return Ok((meta, false));
+    }
+    if meta.backing == "overlayfs" {
+        match is_tmpfs_path(&meta.root) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(format!(
+                    "cannot restore overlayfs view {:?}: {} is not on a tmpfs mount",
+                    meta.name,
+                    meta.root.display()
+                ));
+            }
+            Err(err) => {
+                return Err(format!(
+                    "failed to verify tmpfs backing for {}: {err}",
+                    meta.root.display()
+                ));
+            }
+        }
+        if meta.root.exists() && !is_dir_empty(&meta.root)? {
+            return Err(format!("refusing to mount over nonempty view {}", meta.root.display()));
+        }
+        let old_digest = meta.overlay_lower_digest.clone();
+        if let Some(parent) = meta.root.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("failed to create view parent dir: {err}"))?;
+        }
+        let backing_dir = meta.overlay_backing_dir.clone().unwrap_or_else(|| {
+            meta.root
+                .parent()
+                .unwrap_or(Path::new("/dev/shm"))
+                .join(".overlay-backing")
+                .join(format!("{}-{}", meta.name, meta.view_uid))
+        });
+        let upper = backing_dir.join("upper");
+        let work = backing_dir.join("work");
+        // A detached mount is not necessarily a reboot. Its upper may
+        // contain unrecorded edits and whiteouts relative to the old lower.
+        let (digest, lower_dir) = if upper.try_exists().map_err(|e| e.to_string())? {
+            let digest = old_digest.clone().ok_or("missing original overlay lower digest")?;
+            let lower = crate::overlay::lower_snapshot_path(store.sheaf_dir(), &digest);
+            if !crate::overlay::is_lower_ready(&lower) && !lower.join(".sheaf-lower-ready").is_file() {
+                return Err("original overlay lower is unavailable; retained the existing upper".to_owned());
+            }
+            (digest, lower)
+        } else {
+            let tl = store.timeline();
+            let dm = tl.dir_mask(meta.id).map_err(|e| e.to_string())?;
+            let masks = tl.masks(meta.id).map_err(|e| e.to_string())?;
+            ensure_immutable_lower_snapshot(store, &dm, masks)?
+        };
+        fs::create_dir_all(&upper)
+            .map_err(|err| format!("create overlay upper dir {}: {err}", upper.display()))?;
+        fs::create_dir_all(&work)
+            .map_err(|err| format!("create overlay work dir {}: {err}", work.display()))?;
+        if !meta.root.exists() {
+            fs::create_dir(&meta.root)
+                .map_err(|err| format!("create overlay mountpoint {}: {err}", meta.root.display()))?;
+        }
+        let driver = crate::overlay::mount_overlay(&lower_dir, &upper, &work, &meta.root)?;
+        meta.overlay_lower_digest = Some(digest.clone());
+        meta.overlay_backing_dir = Some(backing_dir.clone());
+        meta.overlay_driver = Some(driver.as_str().to_owned());
+        meta.lifecycle_state = ViewLifecycleState::Active;
+        meta.materialized_ready = true;
+        meta.last_activity_ns = now_ns();
+        let mut metadata = BTreeMap::new();
+        metadata.insert("materialized_ready".to_owned(), "true".to_owned());
+        metadata.insert("overlay_lower_digest".to_owned(), digest.clone());
+        metadata.insert(
+            "overlay_backing_dir".to_owned(),
+            backing_dir.display().to_string(),
+        );
+        metadata.insert("overlay_driver".to_owned(), driver.as_str().to_owned());
+        store
+            .publish_metadata_batch(&[
+                Record::ViewMeta(meta.to_record()),
+                Record::Annotation(AnnotationRecord {
+                    target: AnnotationTarget::View(meta.id),
+                    external_ref: None,
+                    metadata,
+                }),
+            ])
+            .map_err(|err| format!("failed to publish restored overlay ViewMeta: {err}"))?;
+        if let Some(old) = old_digest {
+            if old != digest {
+                gc_unused_lower_snapshot(store, &old, Some(meta.id));
+            }
+        }
+        return Ok((meta, true));
+    }
+    if fs::symlink_metadata(&meta.root).is_ok() {
+        return Err(format!(
+            "refusing to restore view {:?}: {} exists and is not a directory",
+            meta.name,
+            meta.root.display()
+        ));
+    }
+    if meta.backing == "tmpfs" {
+        match is_tmpfs_path(&meta.root) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(format!(
+                    "cannot restore tmpfs view {:?}: {} is not on a tmpfs mount",
+                    meta.name,
+                    meta.root.display()
+                ));
+            }
+            Err(err) => {
+                return Err(format!(
+                    "failed to verify tmpfs backing for {}: {err}",
+                    meta.root.display()
+                ));
+            }
+        }
+    }
+    let repo_root = store.root().to_path_buf();
+    if let Some(parent) = meta.root.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create view parent dir: {err}"))?;
+    }
+    // A partial restore must never look like a live View with user deletions.
+    // Build beside the final path, then publish the complete directory.
+    let stage = meta.root.with_file_name(format!(
+        ".sheaf-restore-{}-{}-{}", meta.id, std::process::id(),
+        SCRATCH_NONCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir(&stage).map_err(|e| format!("create restore staging: {e}"))?;
+    let guard = ScratchVerifyDir { path: stage };
+    let stage = guard.path();
+    if meta.git_mode == ViewGitMode::LinkedWorktree {
+        if meta.git_worktree_admin_dir.is_some() && !cleanup_git_worktree_admin(
+            &repo_root, &meta.root, meta.git_worktree_admin_dir.as_deref(),
+        ) {
+            return Err("cannot verify stale Git worktree registration; refusing restore".to_owned());
+        }
+        // Register the empty staging directory first. Git updates both
+        // pointers when publishing the fully populated worktree.
+        let out = Command::new("git").arg("-C").arg(&repo_root)
+            .args(["worktree", "add", "--no-checkout", "--detach"])
+            .arg(stage).stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(format!("restore linked worktree: {}", String::from_utf8_lossy(&out.stderr)));
+        }
+        let admin = read_worktree_admin_dir(&repo_root, stage);
+        let publish = (|| {
+            materialize_view_tree(store, meta.id, stage)?;
+            let out = Command::new("git").arg("-C").arg(&repo_root)
+                .args(["worktree", "move"]).arg(stage).arg(&meta.root)
+                .stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                return Err(format!("publish linked worktree: {}", String::from_utf8_lossy(&out.stderr)));
+            }
+            Ok(())
+        })();
+        if let Err(err) = publish {
+            let _ = drop_view_files(&repo_root, stage, meta.git_mode, admin.as_deref());
+            return Err(err);
+        }
+        meta.git_worktree_admin_dir = admin;
+    } else {
+        materialize_view_tree(store, meta.id, stage)?;
+        write_stub_git_boundary(stage).map_err(|e| format!("restore Git boundary: {e}"))?;
+        fs::rename(stage, &meta.root).map_err(|e| format!("publish restored view: {e}"))?;
+    }
+    drop(guard);
+    meta.lifecycle_state = ViewLifecycleState::Active;
+    meta.materialized_ready = true;
+    meta.last_activity_ns = now_ns();
+    let mut metadata = BTreeMap::new();
+    metadata.insert("materialized_ready".to_owned(), "true".to_owned());
+    if let Some(ref admin) = meta.git_worktree_admin_dir {
+        metadata.insert(
+            "git_worktree_admin_dir".to_owned(),
+            admin.display().to_string(),
+        );
+    }
+    store
+        .publish_metadata_batch(&[
+            Record::ViewMeta(meta.to_record()),
+            Record::Annotation(AnnotationRecord {
+                target: AnnotationTarget::View(meta.id),
+                external_ref: None,
+                metadata,
+            }),
+        ])
+        .map_err(|err| format!("failed to publish restored ViewMeta: {err}"))?;
+    Ok((meta, true))
 }
 
 fn ensure_parent_dirs_for_file(view_root: &Path, dst: &Path) -> Result<(), String> {
@@ -853,6 +1775,22 @@ fn write_resolved_entry_to_view(
     view_root: &Path,
     rel: &RelPath,
     resolved: &Resolved,
+) -> Result<(), String> {
+    write_resolved_entry_to_view_opts(
+        repo_root,
+        view_root,
+        rel,
+        resolved,
+        same_filesystem(repo_root, view_root),
+    )
+}
+
+fn write_resolved_entry_to_view_opts(
+    repo_root: &Path,
+    view_root: &Path,
+    rel: &RelPath,
+    resolved: &Resolved,
+    allow_reflink: bool,
 ) -> Result<(), String> {
     let dst = sheaf_core::path_policy::join_rel_path(view_root, rel);
     ensure_parent_dirs_for_file(view_root, &dst)?;
@@ -890,11 +1828,14 @@ fn write_resolved_entry_to_view(
         }
         _ => {
             #[cfg(target_os = "linux")]
-            let reflinked =
-                try_reflink_matching_main(repo_root, rel, &resolved.bytes, &tmp);
+            let reflinked = if allow_reflink {
+                try_reflink_matching_main(repo_root, rel, &resolved.bytes, &tmp)
+            } else {
+                false
+            };
             #[cfg(not(target_os = "linux"))]
             let reflinked = {
-                let _ = repo_root;
+                let _ = (repo_root, allow_reflink);
                 false
             };
             if !reflinked {
@@ -924,10 +1865,68 @@ fn write_resolved_entry_to_view(
 }
 
 fn materialize_view_tree(store: &Store, view_id: ViewId, view_root: &Path) -> Result<(), String> {
+    materialize_view_tree_counted(store, view_id, view_root, false)
+}
+
+fn materialize_snapshot_to_view(
+    store: &Store,
+    dir_mask: &Mask,
+    masks: &BTreeMap<FileId, Mask>,
+    view_root: &Path,
+    is_verify_scratch: bool,
+) -> Result<(), String> {
+    let timeline = store.timeline();
+    let paths = timeline
+        .dir_log()
+        .path_state(dir_mask)
+        .map_err(|err| format!("view snapshot path state unavailable: {err}"))?;
+    let allow_reflink = same_filesystem(store.root(), view_root);
+    let mut entries: Vec<(u64, RelPath, EntryKind)> = paths
+        .iter()
+        .map(|(fid, entry)| (fid, entry.path.clone(), entry.entry))
+        .collect();
+    entries.sort_by(|a, b| a.1.as_str().cmp(b.1.as_str()));
+
+    for (file_id, rel, kind) in entries {
+        let dst = sheaf_core::path_policy::join_rel_path(view_root, &rel);
+        if kind == EntryKind::Dir {
+            fs::create_dir_all(&dst)
+                .map_err(|err| format!("create dir {}: {err}", dst.display()))?;
+            continue;
+        }
+        let Some(mask) = masks.get(&file_id) else {
+            continue;
+        };
+        if mask.is_empty() || timeline.file_dag(file_id).is_none() {
+            continue;
+        }
+        let resolved = timeline
+            .resolve_mask(file_id, mask, store.blobs())
+            .map_err(|err| format!("project {}: {err}", rel.as_str()))?;
+        write_resolved_entry_to_view_opts(store.root(), view_root, &rel, &resolved, allow_reflink)?;
+        let bytes_len = resolved.bytes.len() as u64;
+        if is_verify_scratch {
+            VERIFY_SCRATCH_FILES.fetch_add(1, Ordering::Relaxed);
+            VERIFY_SCRATCH_BYTES.fetch_add(bytes_len, Ordering::Relaxed);
+        } else {
+            VIEW_MAT_FILES.fetch_add(1, Ordering::Relaxed);
+            VIEW_MAT_BYTES.fetch_add(bytes_len, Ordering::Relaxed);
+        }
+    }
+    Ok(())
+}
+
+fn materialize_view_tree_counted(
+    store: &Store,
+    view_id: ViewId,
+    view_root: &Path,
+    is_verify_scratch: bool,
+) -> Result<(), String> {
     let timeline = store.timeline();
     let paths = timeline
         .path_state(view_id)
         .map_err(|err| format!("view path state unavailable: {err}"))?;
+    let allow_reflink = same_filesystem(store.root(), view_root);
     let mut entries: Vec<(u64, RelPath, EntryKind)> = paths
         .iter()
         .map(|(fid, entry)| (fid, entry.path.clone(), entry.entry))
@@ -951,7 +1950,15 @@ fn materialize_view_tree(store: &Store, view_id: ViewId, view_root: &Path) -> Re
         let resolved = timeline
             .resolve_mask(file_id, &mask, store.blobs())
             .map_err(|err| format!("project {}: {err}", rel.as_str()))?;
-        write_resolved_entry_to_view(store.root(), view_root, &rel, &resolved)?;
+        write_resolved_entry_to_view_opts(store.root(), view_root, &rel, &resolved, allow_reflink)?;
+        let bytes_len = resolved.bytes.len() as u64;
+        if is_verify_scratch {
+            VERIFY_SCRATCH_FILES.fetch_add(1, Ordering::Relaxed);
+            VERIFY_SCRATCH_BYTES.fetch_add(bytes_len, Ordering::Relaxed);
+        } else {
+            VIEW_MAT_FILES.fetch_add(1, Ordering::Relaxed);
+            VIEW_MAT_BYTES.fetch_add(bytes_len, Ordering::Relaxed);
+        }
     }
     Ok(())
 }
@@ -1006,17 +2013,159 @@ fn try_reflink_matching_main(
 /// committed transactions. When captures touch >=2 distinct files, confirms an
 /// `OpGroup` covering the batch so multi-file edits stay selectable together.
 pub fn sync_view(store: &mut Store, meta: &ViewMeta, actor_name: &str) -> Result<usize, String> {
-    if !meta.root.is_dir() {
-        return Err(format!("view directory {} is missing", meta.root.display()));
-    }
-    let actor = store
-        .intern_actor(actor_name)
-        .map_err(|err| format!("failed to intern view actor: {err}"))?;
+    sync_view_filtered(store, meta, actor_name, None)
+}
 
-    // Walk on-disk files inside the view root (excluding `.git` and `.sheaf`).
-    let mut disk_files: BTreeMap<RelPath, (Vec<u8>, bool, u32)> = BTreeMap::new();
-    walk_view_dir(&meta.root, Path::new(""), &mut disk_files)
-        .map_err(|err| format!("scan view {}: {err}", meta.name))?;
+/// Read through to durable state until a deferred preview actually needs to
+/// apply captures. Neither synthetic Sheet IDs nor new blobs leave this projection.
+pub(crate) struct ViewProjection<'a> {
+    store: &'a Store,
+    pub(crate) timeline: Cow<'a, Timeline>,
+    blobs: PreviewBlobs<'a>,
+    next_lsn: Lsn,
+    excluded: Vec<Value>,
+}
+
+struct PreviewBlobs<'a> {
+    base: &'a dyn BlobSource,
+    pending: BTreeMap<BlobHash, Vec<u8>>,
+}
+
+impl BlobSource for PreviewBlobs<'_> {
+    fn blob(&self, hash: &BlobHash) -> Result<Cow<'_, [u8]>, BlobError> {
+        match self.pending.get(hash) {
+            Some(bytes) => Ok(Cow::Borrowed(bytes)),
+            None => self.base.blob(hash),
+        }
+    }
+}
+
+impl<'a> ViewProjection<'a> {
+    pub(crate) fn new(store: &'a Store) -> Self {
+        Self {
+            store,
+            timeline: Cow::Borrowed(store.timeline()),
+            blobs: PreviewBlobs { base: store.blobs(), pending: BTreeMap::new() },
+            next_lsn: store.next_lsn(),
+            excluded: Vec::new(),
+        }
+    }
+
+    pub(crate) fn preview_sync(
+        &mut self,
+        meta: &ViewMeta,
+        actor_name: &str,
+        filter: Option<&[RelPath]>,
+    ) -> Result<(), String> {
+        sync_view_into(&mut ViewSync::Preview(self), meta, actor_name, filter)?;
+        Ok(())
+    }
+
+    fn plan_ctx(&self) -> PlanCtx<'_> {
+        let mut ctx = self.store.plan_ctx().with_blobs(&self.blobs);
+        ctx.next_lsn = self.next_lsn;
+        ctx
+    }
+}
+
+/// Run the same rename detection, classification and capture planner for a
+/// deferred preview as for a durable sync. Only the publication step differs.
+enum ViewSync<'a, 's> {
+    Durable(&'a mut Store),
+    Preview(&'a mut ViewProjection<'s>),
+}
+
+impl ViewSync<'_, '_> {
+    fn base(&self) -> &Store {
+        match self {
+            Self::Durable(store) => store,
+            Self::Preview(view) => view.store,
+        }
+    }
+
+    fn timeline(&self) -> &Timeline {
+        match self {
+            Self::Durable(store) => store.timeline(),
+            Self::Preview(view) => &view.timeline,
+        }
+    }
+
+    fn plan_ctx(&self) -> PlanCtx<'_> {
+        match self {
+            Self::Durable(store) => store.plan_ctx(),
+            Self::Preview(view) => view.plan_ctx(),
+        }
+    }
+
+    fn commit(&mut self, mut planned: Planned) -> Result<(), String> {
+        match self {
+            Self::Durable(store) => {
+                store.commit_deferred_capture(planned).map_err(|e| e.to_string())?;
+            }
+            Self::Preview(view) => {
+                // Sync only emits captures: TxnBegin, Sheets/DirOps, TxnCommit.
+                view.next_lsn += 2 + (planned.sheets.len() + planned.dirops.len()) as u64;
+                view.blobs.pending.extend(std::mem::take(&mut planned.blobs));
+                view.timeline.to_mut().commit_planned(planned, &view.blobs)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Like [`sync_view`], but when `path_filter` is `Some`, captures ONLY paths
+/// matching one of the filter prefixes (used by selective `view apply` on
+/// `"deferred"` RAM Views so unselected scratch edits remain unrecorded in RAM).
+pub fn sync_view_filtered(
+    store: &mut Store,
+    meta: &ViewMeta,
+    actor_name: &str,
+    path_filter: Option<&[RelPath]>,
+) -> Result<usize, String> {
+    let result = sync_view_into(&mut ViewSync::Durable(store), meta, actor_name, path_filter);
+    // A later planning error must not leave an earlier successful prefix
+    // speculative and visible to subsequent requests.
+    store.flush_group_commit().map_err(|e| format!("flush view sync: {e}"))?;
+    result
+}
+
+fn sync_view_into(
+    store: &mut ViewSync<'_, '_>,
+    meta: &ViewMeta,
+    actor_name: &str,
+    path_filter: Option<&[RelPath]>,
+) -> Result<usize, String> {
+    if meta.backing_missing_checked()? {
+        return Err(format!(
+            "view backing {} is missing or unmounted (run `sheaf view restore {}` or drop/discard)",
+            meta.root.display(),
+            meta.name
+        ));
+    }
+    let matches_filter = |rel: &RelPath| -> bool {
+        match path_filter {
+            None => true,
+            Some(filters) => filters.iter().any(|f| rel.starts_with(f)),
+        }
+    };
+    // Always bind synced edits/moves/unlinks to the View's immutable actor when
+    // set, falling back to `actor_name` only for unowned legacy Views.
+    let effective_actor_name = meta.effective_actor().unwrap_or(actor_name).to_owned();
+    let actor = match store {
+        ViewSync::Durable(base) => base.intern_actor(&effective_actor_name)
+            .map_err(|err| format!("failed to intern view actor: {err}"))?,
+        ViewSync::Preview(view) => view.timeline.actors().id(&effective_actor_name)
+            .unwrap_or_else(|| view.timeline.to_mut().intern_actor(&effective_actor_name)),
+    };
+    let mut pure_dirop_ids = Mask::new();
+
+    // Streaming classified walk: only newly created or modified files load
+    // bytes into RAM; unchanged files are verified via streaming BLAKE3 hash
+    // using a reusable 64 KiB buffer.
+    let scanned = scan_view_changes_streaming(store.base(), meta.id, &meta.root, &meta.name)?;
+    let present_paths = scanned.present_paths;
+    let disk_files = scanned.changed_files;
 
     let mut tracked_now: BTreeMap<RelPath, (FileId, EntryKind)> = store
         .timeline()
@@ -1027,17 +2176,31 @@ pub fn sync_view(store: &mut Store, meta: &ViewMeta, actor_name: &str) -> Result
         .collect();
 
     let mut commits = 0usize;
+    if let ViewSync::Preview(view) = store {
+        for path in disk_files.keys().chain(tracked_now.iter().filter_map(|(path, (_, kind))| {
+            (*kind == EntryKind::File && !present_paths.contains(path)).then_some(path)
+        })) {
+            if !matches_filter(path) {
+                view.excluded.push(json!({
+                    "path": path.as_str(),
+                    "reason": "not selected in apply request",
+                }));
+            }
+        }
+    }
 
     // 0. Detect renames (`plan_move`) between disappeared tracked files and newly created disk files
     // before capturing or unlinking so FileId identity and Move DirOps are preserved.
     let missing_tracked: Vec<(RelPath, FileId)> = tracked_now
         .iter()
-        .filter(|(rel, (_, kind))| *kind == EntryKind::File && !disk_files.contains_key(*rel))
+        .filter(|(rel, (_, kind))| {
+            *kind == EntryKind::File && !present_paths.contains(*rel) && matches_filter(rel)
+        })
         .map(|(rel, &(fid, _))| (rel.clone(), fid))
         .collect();
     let created_disk: Vec<RelPath> = disk_files
         .keys()
-        .filter(|rel| !tracked_now.contains_key(*rel))
+        .filter(|rel| !tracked_now.contains_key(*rel) && matches_filter(rel))
         .cloned()
         .collect();
     if !missing_tracked.is_empty() && !created_disk.is_empty() {
@@ -1046,7 +2209,7 @@ pub fn sync_view(store: &mut Store, meta: &ViewMeta, actor_name: &str) -> Result
             let tl = store.timeline();
             for (old_rel, fid) in &missing_tracked {
                 let mask = tl.mask(meta.id, *fid).unwrap_or_default();
-                if let Ok(r) = tl.resolve_mask(*fid, &mask, store.blobs()) {
+                if let Ok(r) = tl.resolve_mask(*fid, &mask, store.plan_ctx().blobs) {
                     old_resolved.insert(old_rel.clone(), r);
                 }
             }
@@ -1120,12 +2283,17 @@ pub fn sync_view(store: &mut Store, meta: &ViewMeta, actor_name: &str) -> Result
         }
 
         for (from, to) in rename_pairs {
-            let ctx = store.plan_ctx().with_timestamp(now_ns());
+            let ctx = store.plan_ctx().with_timestamp(now_ns()).with_actor(actor);
             let planned = store
                 .timeline()
                 .plan_move(meta.id, &from, &to, &ctx)
                 .map_err(|err| format!("plan view move {} -> {}: {err}", from.as_str(), to.as_str()))?;
             if !planned.is_empty() {
+                if planned.sheets.is_empty() {
+                    for op in &planned.dirops {
+                        pure_dirop_ids.insert(op.id);
+                    }
+                }
                 store
                     .commit(planned)
                     .map_err(|err| format!("commit view move {} -> {}: {err}", from.as_str(), to.as_str()))?;
@@ -1144,13 +2312,18 @@ pub fn sync_view(store: &mut Store, meta: &ViewMeta, actor_name: &str) -> Result
     let mut batch_sheets: Vec<SheetId> = Vec::new();
     let mut batch_files: BTreeSet<FileId> = BTreeSet::new();
 
-    // 1. Captures for created or modified files.
+    // 1. Captures for created or modified files (applying persistent redaction
+    // and secret scanning consistently with main-tree captures).
     for (rel, (bytes, is_symlink, mode)) in &disk_files {
+        if !matches_filter(rel) {
+            continue;
+        }
+        let effective = crate::capture::apply_persistent_redaction(store.base(), bytes, *is_symlink);
         let unchanged = if let Some(&(fid, EntryKind::File)) = tracked_now.get(rel) {
             let tl = store.timeline();
             let mask = tl.mask(meta.id, fid).unwrap_or_default();
-            if let Ok(resolved) = tl.resolve_mask(fid, &mask, store.blobs()) {
-                resolved.bytes == *bytes
+            if let Ok(resolved) = tl.resolve_mask(fid, &mask, store.plan_ctx().blobs) {
+                resolved.bytes == effective.as_ref()
                     && (resolved.kind == ContentKind::Symlink) == *is_symlink
                     && (resolved.mode.unwrap_or(0o644) & 0o111) == (*mode & 0o111)
             } else {
@@ -1165,7 +2338,17 @@ pub fn sync_view(store: &mut Store, meta: &ViewMeta, actor_name: &str) -> Result
         let ctx = store.plan_ctx().with_timestamp(now_ns());
         let planned = store
             .timeline()
-            .plan_capture(meta.id, rel, bytes, *is_symlink, *mode, actor, None, None, &ctx)
+            .plan_capture(
+                meta.id,
+                rel,
+                effective.as_ref(),
+                *is_symlink,
+                *mode,
+                actor,
+                None,
+                None,
+                &ctx,
+            )
             .map_err(|err| format!("plan view capture {}: {err}", rel.as_str()))?;
         if !planned.is_empty() {
             let new_ids: Vec<(SheetId, FileId)> = planned
@@ -1176,6 +2359,23 @@ pub fn sync_view(store: &mut Store, meta: &ViewMeta, actor_name: &str) -> Result
             store
                 .commit(planned)
                 .map_err(|err| format!("commit view capture {}: {err}", rel.as_str()))?;
+            if matches!(store, ViewSync::Durable(_)) && !*is_symlink
+                && store.base().config().secrets.scan && !new_ids.is_empty()
+            {
+                if let Ok(text) = std::str::from_utf8(effective.as_ref()) {
+                    let sheet_id = new_ids.last().unwrap().0;
+                    for (rule, line) in crate::privacy::scan_text_for_secrets(text) {
+                        tracing::warn!(
+                            view = %meta.name,
+                            path = rel.as_str(),
+                            sheet = sheet_id,
+                            rule = %rule,
+                            line,
+                            "secret detected during view capture; run `sheaf purge` to redact"
+                        );
+                    }
+                }
+            }
             for (sid, fid) in new_ids {
                 batch_sheets.push(sid);
                 batch_files.insert(fid);
@@ -1185,18 +2385,22 @@ pub fn sync_view(store: &mut Store, meta: &ViewMeta, actor_name: &str) -> Result
     }
 
     // 2. Unlinks for files that disappeared from the view root.
-    let disk_keys: BTreeSet<RelPath> = disk_files.keys().cloned().collect();
     for (rel, (_, kind)) in tracked_now {
-        if kind != EntryKind::File {
+        if kind != EntryKind::File || !matches_filter(&rel) {
             continue;
         }
-        if !disk_keys.contains(&rel) {
-            let ctx = store.plan_ctx().with_timestamp(now_ns());
+        if !present_paths.contains(&rel) {
+            let ctx = store.plan_ctx().with_timestamp(now_ns()).with_actor(actor);
             let planned = store
                 .timeline()
                 .plan_unlink(meta.id, &rel, &ctx)
                 .map_err(|err| format!("plan view unlink {}: {err}", rel.as_str()))?;
             if !planned.is_empty() {
+                if planned.sheets.is_empty() {
+                    for op in &planned.dirops {
+                        pure_dirop_ids.insert(op.id);
+                    }
+                }
                 store
                     .commit(planned)
                     .map_err(|err| format!("commit view unlink {}: {err}", rel.as_str()))?;
@@ -1205,15 +2409,52 @@ pub fn sync_view(store: &mut Store, meta: &ViewMeta, actor_name: &str) -> Result
         }
     }
 
-    // Confirm an OpGroup when one sync batch commits Sheets touching >= 2 distinct files.
-    if batch_sheets.len() >= 2 && batch_files.len() >= 2 {
-        let _ = store.confirm_op_group(batch_sheets);
+    if batch_files.len() >= 2 {
+        match store {
+            ViewSync::Durable(base) => {
+                base.confirm_op_group(batch_sheets)
+                    .map_err(|err| format!("confirm view op group: {err}"))?;
+            }
+            ViewSync::Preview(view) => {
+                view.timeline.to_mut().apply_op_group(view.next_lsn, batch_sheets)
+                    .map_err(|err| format!("preview view op group: {err}"))?;
+                view.next_lsn += 1;
+            }
+        }
     }
 
+    // Batch pure-DirOp actor annotation with ViewMeta activity update so we
+    // never add per-file durability barriers during group commit.
+    let mut meta_batch = Vec::new();
+    if !pure_dirop_ids.is_empty() {
+        let mut md = BTreeMap::new();
+        md.insert("actor".to_owned(), effective_actor_name);
+        meta_batch.push(Record::Annotation(AnnotationRecord {
+            target: AnnotationTarget::DirOps(pure_dirop_ids),
+            external_ref: None,
+            metadata: md,
+        }));
+    }
     if commits > 0 && !meta.is_legacy_unowned {
         let mut updated = meta.clone();
         updated.last_activity_ns = now_ns();
-        let _ = store.publish_metadata(Record::ViewMeta(updated.to_record()));
+        meta_batch.push(Record::ViewMeta(updated.to_record()));
+    }
+    if !meta_batch.is_empty() {
+        match store {
+            ViewSync::Durable(base) => {
+                base.publish_metadata_batch(&meta_batch)
+                    .map_err(|err| format!("publish view sync metadata: {err}"))?;
+            }
+            ViewSync::Preview(view) => {
+                view.next_lsn += meta_batch.len() as u64;
+                for record in meta_batch {
+                    if let Record::Annotation(ann) = record {
+                        view.timeline.to_mut().apply_annotation(ann);
+                    }
+                }
+            }
+        }
     }
 
     Ok(commits)
@@ -1235,16 +2476,125 @@ fn line_similarity_pct(a: &[&str], b: &[&str]) -> usize {
     (shared_multiset * 100) / denom
 }
 
-fn walk_view_dir(
+fn build_view_classifier(store: &Store, view_root: &Path) -> Classifier {
+    let options = CaptureOptions::from_config(&store.sheaf_dir().join("config.toml"))
+        .unwrap_or_default();
+    Classifier::for_view(view_root, store.root(), &options)
+}
+
+fn tracked_path_sets(
+    store: &Store,
+    view_id: ViewId,
+) -> Result<(BTreeSet<RelPath>, BTreeSet<String>), String> {
+    let ps = store
+        .timeline()
+        .path_state(view_id)
+        .map_err(|err| format!("view path state unavailable: {err}"))?;
+    let mut tracked_paths = BTreeSet::new();
+    let mut tracked_dirs = BTreeSet::new();
+    for (_, entry) in ps.iter() {
+        tracked_paths.insert(entry.path.clone());
+        let s = entry.path.as_str();
+        for (idx, ch) in s.char_indices() {
+            if ch == '/' {
+                tracked_dirs.insert(s[..idx].to_owned());
+            }
+        }
+        if entry.entry == EntryKind::Dir {
+            tracked_dirs.insert(s.to_owned());
+        }
+    }
+    Ok((tracked_paths, tracked_dirs))
+}
+
+/// Result of a streaming classified View scan: holds all present eligible paths
+/// without loading unchanged file contents into RAM.
+struct ScannedViewChanges {
+    present_paths: BTreeSet<RelPath>,
+    changed_files: BTreeMap<RelPath, (Vec<u8>, bool, u32)>,
+}
+
+/// Reusable 64 KiB streaming hash helper so unchanged tracked files never
+/// allocate full-file `Vec<u8>` buffers during View scans.
+fn stream_hash_file(path: &Path, buf: &mut [u8]) -> io::Result<[u8; 32]> {
+    use std::io::Read;
+    let mut f = fs::File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    loop {
+        let n = f.read(buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(*hasher.finalize().as_bytes())
+}
+
+fn scan_view_changes_streaming(
+    store: &Store,
+    view_id: ViewId,
+    view_root: &Path,
+    view_name: &str,
+) -> Result<ScannedViewChanges, String> {
+    let (tracked_paths, tracked_dirs) = tracked_path_sets(store, view_id)?;
+    let tracked_files: BTreeMap<RelPath, FileId> = store
+        .timeline()
+        .path_state(view_id)
+        .map_err(|err| format!("view path state unavailable: {err}"))?
+        .iter()
+        .filter(|(_, e)| e.entry == EntryKind::File)
+        .map(|(fid, e)| (e.path.clone(), fid))
+        .collect();
+    let has_redaction_rules = store.gen_dir().join("rules").exists()
+        && !sheaf_store::purge::RedactionRuleSet::load(store.gen_dir())
+            .rules
+            .is_empty();
+    let classifier = build_view_classifier(store, view_root);
+    let mut present_paths = BTreeSet::new();
+    let mut changed_files = BTreeMap::new();
+    let mut scratch_buf = vec![0u8; 64 * 1024];
+    walk_view_dir_streaming(
+        store,
+        view_id,
+        view_root,
+        Path::new(""),
+        &classifier,
+        &tracked_paths,
+        &tracked_dirs,
+        &tracked_files,
+        has_redaction_rules,
+        &mut scratch_buf,
+        &mut present_paths,
+        &mut changed_files,
+    )
+    .map_err(|err| format!("scan view {view_name}: {err}"))?;
+    Ok(ScannedViewChanges {
+        present_paths,
+        changed_files,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_view_dir_streaming(
+    store: &Store,
+    view_id: ViewId,
     root: &Path,
     rel: &Path,
-    out: &mut BTreeMap<RelPath, (Vec<u8>, bool, u32)>,
+    classifier: &Classifier,
+    tracked_paths: &BTreeSet<RelPath>,
+    tracked_dirs: &BTreeSet<String>,
+    tracked_files: &BTreeMap<RelPath, FileId>,
+    has_redaction_rules: bool,
+    scratch_buf: &mut [u8],
+    present_paths: &mut BTreeSet<RelPath>,
+    changed_files: &mut BTreeMap<RelPath, (Vec<u8>, bool, u32)>,
 ) -> io::Result<()> {
     let dir = if rel.as_os_str().is_empty() {
         root.to_path_buf()
     } else {
         root.join(rel)
     };
+    let tl = store.timeline();
     for entry in fs::read_dir(&dir)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -1272,6 +2622,18 @@ fn walk_view_dir(
                 || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
         };
         if is_reparse {
+            let rp = sheaf_core::path_policy::normalize_native_rel_path(&child_rel).map_err(|err| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unsupported view path {}: {err}", child_rel.display()),
+                )
+            })?;
+            if !tracked_paths.contains(&rp)
+                && classifier.classify(&full, false) != PathClass::Tracked
+            {
+                continue;
+            }
+            present_paths.insert(rp.clone());
             let target = fs::read_link(&full)?;
             #[cfg(unix)]
             let target_bytes = {
@@ -1289,34 +2651,82 @@ fn walk_view_dir(
                 })?
                 .as_bytes()
                 .to_vec();
-            let rp = sheaf_core::path_policy::normalize_native_rel_path(&child_rel).map_err(|err| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("unsupported view path {}: {err}", child_rel.display()),
-                )
-            })?;
-            out.insert(rp, (target_bytes, true, 0o777));
+            let unchanged = tracked_files.get(&rp).is_some_and(|&fid| {
+                let mask = tl.mask(view_id, fid).unwrap_or_default();
+                tl.resolve_mask(fid, &mask, store.blobs())
+                    .is_ok_and(|r| r.kind == ContentKind::Symlink && r.bytes == target_bytes)
+            });
+            if !unchanged {
+                changed_files.insert(rp, (target_bytes, true, 0o777));
+            }
         } else if meta.is_dir() {
-            sheaf_core::path_policy::normalize_native_rel_path(&child_rel).map_err(|err| {
+            let rp = sheaf_core::path_policy::normalize_native_rel_path(&child_rel).map_err(|err| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("unsupported view directory {}: {err}", child_rel.display()),
                 )
             })?;
-            walk_view_dir(root, &child_rel, out)?;
+            if !tracked_dirs.contains(rp.as_str())
+                && classifier.classify(&full, true) != PathClass::Tracked
+            {
+                continue;
+            }
+            walk_view_dir_streaming(
+                store,
+                view_id,
+                root,
+                &child_rel,
+                classifier,
+                tracked_paths,
+                tracked_dirs,
+                tracked_files,
+                has_redaction_rules,
+                scratch_buf,
+                present_paths,
+                changed_files,
+            )?;
         } else if meta.is_file() {
-            let bytes = fs::read(&full)?;
-            #[cfg(unix)]
-            let mode = meta.permissions().mode() & 0o7777;
-            #[cfg(windows)]
-            let mode = 0o644;
             let rp = sheaf_core::path_policy::normalize_native_rel_path(&child_rel).map_err(|err| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("unsupported view path {}: {err}", child_rel.display()),
                 )
             })?;
-            out.insert(rp, (bytes, false, mode));
+            if !tracked_paths.contains(&rp)
+                && classifier.classify(&full, false) != PathClass::Tracked
+            {
+                continue;
+            }
+            present_paths.insert(rp.clone());
+            #[cfg(unix)]
+            let mode = meta.permissions().mode() & 0o7777;
+            #[cfg(windows)]
+            let mode = 0o644;
+            if let Some(&fid) = tracked_files.get(&rp) {
+                let mask = tl.mask(view_id, fid).unwrap_or_default();
+                if let Ok(resolved) = tl.resolve_mask(fid, &mask, store.blobs()) {
+                    let kind_and_mode_match = resolved.kind != ContentKind::Symlink
+                        && (resolved.mode.unwrap_or(0o644) & 0o111) == (mode & 0o111)
+                        && meta.len() == resolved.bytes.len() as u64;
+                    if kind_and_mode_match && !has_redaction_rules {
+                        let disk_hash = stream_hash_file(&full, scratch_buf)?;
+                        if disk_hash == hash_bytes(&resolved.bytes) {
+                            continue;
+                        }
+                    } else if kind_and_mode_match {
+                        let bytes = fs::read(&full)?;
+                        let effective =
+                            crate::capture::apply_persistent_redaction(store, &bytes, false);
+                        if resolved.bytes == effective.as_ref() {
+                            continue;
+                        }
+                        changed_files.insert(rp, (bytes, false, mode));
+                        continue;
+                    }
+                }
+            }
+            let bytes = fs::read(&full)?;
+            changed_files.insert(rp, (bytes, false, mode));
         }
     }
     Ok(())
@@ -1341,8 +2751,8 @@ struct ViewDiffFileEntry {
     requires_rename: bool,
 }
 
-fn collect_view_diff_entries(store: &Store, meta: &ViewMeta) -> Result<Vec<ViewDiffFileEntry>, String> {
-    let timeline = store.timeline();
+fn collect_view_diff_entries(view: &ViewProjection<'_>, meta: &ViewMeta) -> Result<Vec<ViewDiffFileEntry>, String> {
+    let timeline = &view.timeline;
     let main_paths = timeline
         .path_state(0)
         .map_err(|err| format!("main path state: {err}"))?;
@@ -1383,12 +2793,12 @@ fn collect_view_diff_entries(store: &Store, meta: &ViewMeta) -> Result<Vec<ViewD
         let before = if m_path.is_none() || m_mask.is_empty() {
             None
         } else {
-            timeline.resolve_mask(file, &m_mask, store.blobs()).ok()
+            Some(timeline.resolve_mask(file, &m_mask, &view.blobs).map_err(|e| e.to_string())?)
         };
         let after = if v_path.is_none() || v_mask.is_empty() {
             None
         } else {
-            timeline.resolve_mask(file, &v_mask, store.blobs()).ok()
+            Some(timeline.resolve_mask(file, &v_mask, &view.blobs).map_err(|e| e.to_string())?)
         };
         if before == after && m_path == v_path {
             continue;
@@ -1454,7 +2864,7 @@ fn collect_view_diff_entries(store: &Store, meta: &ViewMeta) -> Result<Vec<ViewD
                         let base_resolved = if base_mask.is_empty() {
                             None
                         } else {
-                            timeline.resolve_mask(file, &base_mask, store.blobs()).ok()
+                            Some(timeline.resolve_mask(file, &base_mask, &view.blobs).map_err(|e| e.to_string())?)
                         };
                         let base_str_res = match base_resolved.as_ref() {
                             None => Ok(String::new()),
@@ -1518,6 +2928,97 @@ fn collect_view_diff_entries(store: &Store, meta: &ViewMeta) -> Result<Vec<ViewD
     Ok(entries)
 }
 
+/// Explicitly promotes a `"deferred"` RAM View's uncaptured disk edits into
+/// durable View Sheets via group-committed `sync_view`.
+pub fn promote_deferred_view(
+    store: &mut Store,
+    meta: &ViewMeta,
+    actor_name: &str,
+) -> Result<Value, String> {
+    if meta.capture_policy != "deferred" {
+        return Err("promote requires a deferred View".to_owned());
+    }
+    let synced = sync_view(store, meta, actor_name)?;
+    Ok(json!({
+        "root": root_json(store.root()),
+        "action": "promote",
+        "view": meta.name,
+        "view_id": meta.id,
+        "capture_policy": meta.capture_policy,
+        "synced_commits": synced,
+    }))
+}
+
+/// Explicitly discards a View without capturing unrecorded RAM edits into WAL
+/// Sheets (authorized disposable cleanup for deferred/ephemeral Views).
+pub fn discard_view(
+    store: &mut Store,
+    name: &str,
+    caller_session: Option<&str>,
+    dirty: &DirtyBufferRegistry,
+    leases: &ViewLeaseRegistry,
+    now_mono: Instant,
+    force: bool,
+    allow_foreign_owner: bool,
+) -> Result<(u32, Value), RpcError> {
+    let active = active_views(store.records());
+    let Some(meta) = active.get(name).cloned() else {
+        return Err(RpcError {
+            code: codes::INVALID_PARAMS.to_owned(),
+            message: format!("unknown view {name:?}"),
+            data: None,
+        });
+    };
+    check_ownership_for_finalize(&meta, caller_session, allow_foreign_owner)?;
+    if meta.capture_policy != "deferred" {
+        return Err(rpc_rejected("discard requires a deferred View; use drop or abandon to retain edits", None));
+    }
+    let insp = inspect_view_runtime(store, &meta, dirty, leases, now_mono, None, now_ns());
+    check_active_writers_and_dirty(&insp, force)?;
+    let discarded_paths = insp.disk.pending_capture_paths.clone();
+
+    let mut final_meta = meta.clone();
+    final_meta.lifecycle_state = ViewLifecycleState::Abandoned;
+    final_meta.last_activity_ns = now_ns();
+    remove_view_backing(store, &final_meta, true).map_err(|err| RpcError {
+        code: codes::IO.to_owned(),
+        message: err,
+        data: None,
+    })?;
+    let gc_lower = (final_meta.backing == "overlayfs")
+        .then(|| final_meta.overlay_lower_digest.clone())
+        .flatten();
+    store
+        .publish_metadata_batch(&[
+            Record::ViewMeta(final_meta.to_record()),
+            Record::ViewDrop {
+                view: final_meta.id,
+                name: final_meta.name.clone(),
+            },
+        ])
+        .map_err(|err| RpcError {
+            code: codes::IO.to_owned(),
+            message: format!("failed to publish discard ViewDrop: {err}"),
+            data: None,
+        })?;
+    if let Some(digest) = gc_lower {
+        gc_unused_lower_snapshot(store, &digest, None);
+    }
+    Ok((
+        final_meta.id,
+        json!({
+            "root": root_json(store.root()),
+            "action": "discard",
+            "name": name,
+            "view_uid": final_meta.view_uid,
+            "capture_policy": final_meta.capture_policy,
+            "discarded": true,
+            "synced_commits": 0,
+            "discarded_uncaptured_paths": discarded_paths,
+        }),
+    ))
+}
+
 /// Diffs View 0 (main) against View `meta.id` with unified diffs, Sheets, DirOps, OpGroups, and hunks.
 pub fn diff_view(
     store: &mut Store,
@@ -1525,8 +3026,13 @@ pub fn diff_view(
     path_filter: Option<&RelPath>,
     actor_name: &str,
 ) -> Result<Value, String> {
-    let synced = sync_view(store, meta, actor_name)?;
-    let entries = collect_view_diff_entries(store, meta)?;
+    let transient = meta.capture_policy == "deferred";
+    let synced = if transient { 0 } else { sync_view(store, meta, actor_name)? };
+    let mut view = ViewProjection::new(store);
+    if transient {
+        view.preview_sync(meta, actor_name, None)?;
+    }
+    let entries = collect_view_diff_entries(&view, meta)?;
     let timeline = store.timeline();
 
     let mut files = Vec::new();
@@ -1534,7 +3040,11 @@ pub fn diff_view(
     let mut diff_budget: i64 = 4 * 1024 * 1024;
     let mut groups_map: BTreeMap<OpGroupId, (Vec<SheetId>, BTreeSet<String>)> = BTreeMap::new();
 
-    for entry in entries {
+    for mut entry in entries {
+        if transient {
+            entry.view_only_sheets.retain(|id| *id < store.next_lsn());
+            entry.view_only_dirops.retain(|id| *id < store.next_lsn());
+        }
         if let Some(filter) = path_filter {
             if !entry
                 .display_path
@@ -1586,7 +3096,7 @@ pub fn diff_view(
             .collect();
 
         files.push(json!({
-            "file_id": entry.file_id,
+            "file_id": timeline.file_dag(entry.file_id).map(|_| entry.file_id),
             "path": entry.display_path.as_ref().map(|p| p.as_str()),
             "change_kind": entry.change_kind,
             "main_path": entry.main_path.as_ref().map(|p| p.as_str()),
@@ -1617,14 +3127,19 @@ pub fn diff_view(
         })
         .collect();
 
-    Ok(json!({
+    let mut result = json!({
         "root": root_json(store.root()),
         "view": meta.name,
         "view_id": meta.id,
         "synced_commits": synced,
         "op_groups": op_groups,
         "files": files,
-    }))
+    });
+    if transient {
+        result["transient"] = json!(true);
+        result["capture_policy"] = json!(meta.capture_policy);
+    }
+    Ok(result)
 }
 
 /// Runs a command inside `meta.root` with `GIT_CEILING_DIRECTORIES` and
@@ -1638,6 +3153,13 @@ pub fn exec_in_view(
 ) -> Result<Value, String> {
     if command.is_empty() {
         return Err("view exec requires a non-empty command".to_owned());
+    }
+    if meta.backing_missing_checked()? {
+        return Err(format!(
+            "view backing {} is missing; run 'sheaf view restore {}' to rematerialize from WAL history",
+            meta.root.display(),
+            meta.name
+        ));
     }
     let ceiling = store.root().display().to_string();
     let started = Instant::now();
@@ -1656,17 +3178,23 @@ pub fn exec_in_view(
     let (exit_code, timed_out, stdout, stderr) =
         wait_child_with_timeout(&mut child, Duration::from_secs(timeout_s))?;
     let duration_ms = started.elapsed().as_millis() as u64;
-    let synced = sync_view(store, meta, actor_name)?;
-    if synced == 0 && !meta.is_legacy_unowned {
-        let mut updated = meta.clone();
-        updated.last_activity_ns = now_ns();
-        let _ = store.publish_metadata(Record::ViewMeta(updated.to_record()));
-    }
+    let synced = if meta.capture_policy == "deferred" {
+        0
+    } else {
+        let s = sync_view(store, meta, actor_name)?;
+        if s == 0 && !meta.is_legacy_unowned {
+            let mut updated = meta.clone();
+            updated.last_activity_ns = now_ns();
+            let _ = store.publish_metadata(Record::ViewMeta(updated.to_record()));
+        }
+        s
+    };
 
     Ok(json!({
         "root": root_json(store.root()),
         "view": meta.name,
         "view_id": meta.id,
+        "capture_policy": meta.capture_policy,
         "command": command,
         "exit_code": exit_code,
         "timed_out": timed_out,
@@ -1773,18 +3301,111 @@ fn wait_child_with_timeout(
 /// Removing files before publishing `ViewDrop` guarantees a failed filesystem
 /// removal never leaves WAL claiming the View is already dropped.
 pub fn drop_view(store: &mut Store, meta: &ViewMeta) -> Result<(), String> {
-    let repo_root = store.root().to_path_buf();
-    drop_view_files(&repo_root, &meta.root, meta.git_mode)?;
+    drop_view_backing_for_meta(store, meta)?;
     store
         .publish_metadata(Record::ViewDrop {
             view: meta.id,
             name: meta.name.clone(),
         })
         .map_err(|err| format!("failed to publish ViewDrop: {err}"))?;
+    if meta.backing == "overlayfs" {
+        if let Some(ref digest) = meta.overlay_lower_digest {
+            gc_unused_lower_snapshot(store, digest, None);
+        }
+    }
     Ok(())
 }
 
-fn drop_view_files(repo_root: &Path, view_root: &Path, git_mode: ViewGitMode) -> Result<(), String> {
+/// Removes a View's directory/worktree or unmounts and removes its OverlayFS
+/// mountpoint + `tmpfs` `upper`/`work` backing directory.
+fn drop_view_backing_for_meta(store: &Store, meta: &ViewMeta) -> Result<(), String> {
+    remove_view_backing(store, meta, false)
+}
+
+fn remove_view_backing(store: &Store, meta: &ViewMeta, discard: bool) -> Result<(), String> {
+    let missing = meta.backing_missing_checked()?;
+    if meta.backing == "overlayfs" {
+        if missing && !discard && meta.overlay_backing_dir.as_ref().is_some_and(|dir| dir.join("upper").exists()) {
+            return Err("detached overlay has a surviving upper; restore it before finalizing".to_owned());
+        }
+        let driver = meta
+            .overlay_driver
+            .as_deref()
+            .and_then(crate::overlay::OverlayDriver::from_str);
+        crate::overlay::unmount_overlay(&meta.root, driver)?;
+        // Never recursively delete a mountpoint or files written into a
+        // detached mountpoint. The merged directory must now be empty.
+        if let Err(e) = fs::remove_dir(&meta.root) {
+            if e.kind() != io::ErrorKind::NotFound {
+                return Err(format!("remove overlay mountpoint {}: {e}", meta.root.display()));
+            }
+        }
+        if let Some(bdir) = &meta.overlay_backing_dir {
+            if let Err(e) = fs::remove_dir_all(bdir) {
+                if e.kind() != io::ErrorKind::NotFound {
+                    return Err(format!("remove overlay backing {}: {e}", bdir.display()));
+                }
+            }
+        }
+        return Ok(());
+    }
+    drop_view_files(
+        store.root(),
+        &meta.root,
+        meta.git_mode,
+        meta.git_worktree_admin_dir.as_deref(),
+    )
+}
+
+/// Removes ONLY the specific recorded `.git/worktrees/<admin>` directory owned
+/// by `view_root` (verifying its `gitdir` pointer matches `view_root/.git`),
+/// avoiding repo-wide `git worktree prune` which can affect unrelated worktrees.
+fn cleanup_git_worktree_admin(
+    repo_root: &Path,
+    view_root: &Path,
+    recorded_admin: Option<&Path>,
+) -> bool {
+    let Some(admin_dir) = recorded_admin else {
+        return false;
+    };
+    let expected_parent = repo_root.join(".git").join("worktrees");
+    let expected_canon = expected_parent
+        .canonicalize()
+        .unwrap_or_else(|_| expected_parent.clone());
+    let admin_canon = admin_dir
+        .canonicalize()
+        .unwrap_or_else(|_| admin_dir.to_path_buf());
+    if admin_canon.parent() != Some(expected_canon.as_path()) {
+        return false;
+    }
+    if !admin_canon.is_dir() {
+        return true; // already removed by `git worktree remove`
+    }
+    let gitdir_file = admin_canon.join("gitdir");
+    let Some(recorded_target) = read_git_pointer(&gitdir_file) else {
+        return false;
+    };
+    let expected_target = view_root.join(".git");
+    let recorded_path = Path::new(recorded_target.trim());
+    if recorded_path != expected_target {
+        match (recorded_path.canonicalize(), expected_target.canonicalize()) {
+            (Ok(recorded), Ok(expected)) if recorded == expected => {}
+            _ => return false,
+        }
+    }
+    fs::remove_dir_all(&admin_canon).is_ok()
+}
+
+fn drop_view_files(
+    repo_root: &Path,
+    view_root: &Path,
+    git_mode: ViewGitMode,
+    recorded_admin: Option<&Path>,
+) -> Result<(), String> {
+    let mut admin_dir = recorded_admin.map(Path::to_path_buf);
+    if git_mode == ViewGitMode::LinkedWorktree && admin_dir.is_none() {
+        admin_dir = read_worktree_admin_dir(repo_root, view_root);
+    }
     if git_mode == ViewGitMode::LinkedWorktree
         && repo_root.join(".git").exists()
         && fs::symlink_metadata(view_root).is_ok()
@@ -1799,36 +3420,17 @@ fn drop_view_files(repo_root: &Path, view_root: &Path, git_mode: ViewGitMode) ->
             .stderr(Stdio::piped())
             .output();
     }
-    if let Ok(meta) = fs::symlink_metadata(view_root) {
-        if meta.file_type().is_symlink() {
-            fs::remove_file(view_root).map_err(|err| {
-                format!(
-                    "failed to remove view symlink {}: {err}",
-                    view_root.display()
-                )
-            })?;
-        } else if meta.is_dir() {
-            fs::remove_dir_all(view_root).map_err(|err| {
-                format!(
-                    "failed to remove view directory {}: {err}",
-                    view_root.display()
-                )
-            })?;
-        } else {
-            fs::remove_file(view_root).map_err(|err| {
-                format!("failed to remove view entry {}: {err}", view_root.display())
-            })?;
-        }
+    match fs::symlink_metadata(view_root) {
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(view_root)
+            .map_err(|e| format!("remove view directory {}: {e}", view_root.display()))?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Ok(_) => return Err(format!("refusing to remove replaced view {}", view_root.display())),
+        Err(e) => return Err(format!("inspect view {}: {e}", view_root.display())),
     }
-    if git_mode == ViewGitMode::LinkedWorktree && repo_root.join(".git").exists() {
-        let _ = Command::new("git")
-            .arg("-C")
-            .arg(repo_root)
-            .args(["worktree", "prune"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+    if git_mode == ViewGitMode::LinkedWorktree && admin_dir.is_some()
+        && !cleanup_git_worktree_admin(repo_root, view_root, admin_dir.as_deref())
+    {
+        return Err("could not verify or clean up the recorded Git worktree registration".to_owned());
     }
     match fs::symlink_metadata(view_root) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -2030,53 +3632,53 @@ pub fn inspect_view_disk_state(store: &Store, meta: &ViewMeta) -> ViewDiskInspec
     let mut effective_hasher = blake3::Hasher::new();
     effective_hasher.update(timeline_digest.as_bytes());
 
-    match fs::symlink_metadata(&meta.root) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            root_exists = false;
+    let backing = meta.backing_missing_checked();
+    if let Err(err) = backing {
+        disk_scan_error = Some(err);
+    } else if backing == Ok(true) {
+        root_exists = false;
+        if meta.backing == "overlayfs" && meta.overlay_backing_dir.as_ref().is_some_and(|dir| dir.join("upper").exists()) {
+            disk_scan_error = Some("detached overlay has a surviving upper; restore before capture".to_owned());
         }
-        Err(err) => {
-            disk_scan_error = Some(format!("inspect view {}: {err}", meta.root.display()));
-        }
-        Ok(m) if !m.is_dir() => {
-            disk_scan_error = Some(format!("view root {} is not a directory", meta.root.display()));
-        }
-        Ok(_) => {
-            let mut disk_files: BTreeMap<RelPath, (Vec<u8>, bool, u32)> = BTreeMap::new();
-            if let Err(err) = walk_view_dir(&meta.root, Path::new(""), &mut disk_files) {
-                disk_scan_error = Some(format!("scan view {}: {err}", meta.name));
-            } else {
-                let tracked: BTreeMap<RelPath, (u64, EntryKind)> = tl
-                    .path_state(meta.id)
-                    .map(|ps| {
-                        ps.iter()
-                            .map(|(fid, e)| (e.path.clone(), (fid, e.entry)))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                for (rel, (bytes, is_symlink, mode)) in &disk_files {
-                    let changed = if let Some(&(fid, EntryKind::File)) = tracked.get(rel) {
-                        let mask = tl.mask(meta.id, fid).unwrap_or_default();
-                        if let Ok(resolved) = tl.resolve_mask(fid, &mask, store.blobs()) {
-                            resolved.bytes != *bytes
-                                || (resolved.kind == ContentKind::Symlink) != *is_symlink
-                                || (resolved.mode.unwrap_or(0o644) & 0o111) != (*mode & 0o111)
-                        } else {
-                            true
-                        }
-                    } else {
-                        true
-                    };
-                    if changed {
-                        pending_set.insert(rel.as_str().to_owned());
-                        effective_hasher.update(rel.as_str().as_bytes());
-                        effective_hasher.update(bytes);
+    } else {
+        match fs::symlink_metadata(&meta.root) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                root_exists = false;
+            }
+            Err(err) => {
+                disk_scan_error = Some(format!("inspect view {}: {err}", meta.root.display()));
+            }
+            Ok(m) if !m.is_dir() => {
+                disk_scan_error = Some(format!("view root {} is not a directory", meta.root.display()));
+            }
+            Ok(_) => {
+                match scan_view_changes_streaming(store, meta.id, &meta.root, &meta.name) {
+                    Err(err) => {
+                        disk_scan_error = Some(err);
                     }
-                }
-                for (rel, (_, kind)) in tracked {
-                    if kind == EntryKind::File && !disk_files.contains_key(&rel) {
-                        pending_set.insert(rel.as_str().to_owned());
-                        effective_hasher.update(rel.as_str().as_bytes());
-                        effective_hasher.update(b"<deleted>");
+                    Ok(scanned) => {
+                        let tracked: BTreeMap<RelPath, (u64, EntryKind)> = tl
+                            .path_state(meta.id)
+                            .map(|ps| {
+                                ps.iter()
+                                    .map(|(fid, e)| (e.path.clone(), (fid, e.entry)))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        for (rel, (bytes, is_symlink, _mode)) in &scanned.changed_files {
+                            let effective =
+                                crate::capture::apply_persistent_redaction(store, bytes, *is_symlink);
+                            pending_set.insert(rel.as_str().to_owned());
+                            effective_hasher.update(rel.as_str().as_bytes());
+                            effective_hasher.update(effective.as_ref());
+                        }
+                        for (rel, (_, kind)) in tracked {
+                            if kind == EntryKind::File && !scanned.present_paths.contains(&rel) {
+                                pending_set.insert(rel.as_str().to_owned());
+                                effective_hasher.update(rel.as_str().as_bytes());
+                                effective_hasher.update(b"<deleted>");
+                            }
+                        }
                     }
                 }
             }
@@ -2147,12 +3749,139 @@ impl LeaseInspection {
 #[derive(Clone, Debug, Default)]
 pub struct ViewLeaseRegistry {
     entries: BTreeMap<String, LeaseEntry>,
+    worker_leases: BTreeMap<(String, String), LeaseEntry>,
 }
 
 impl ViewLeaseRegistry {
     /// Registers or replaces the active lease entry for `entry.view_name`.
     pub fn register(&mut self, entry: LeaseEntry) {
         self.entries.insert(entry.view_name.clone(), entry);
+    }
+
+    /// Registers or replaces the active lease entry for `(view_name, worker_id)`.
+    pub fn register_worker(&mut self, entry: LeaseEntry) {
+        let Some(wid) = entry.worker_id.clone() else {
+            return;
+        };
+        self.worker_leases
+            .insert((entry.view_name.clone(), wid), entry);
+    }
+
+    /// Computes a renewal without modifying live state before WAL publication.
+    #[allow(clippy::too_many_arguments)]
+    pub fn renew_worker(
+        &self,
+        view_name: &str,
+        worker_id: &str,
+        lease_id: Option<&str>,
+        ttl_override: Option<Duration>,
+        bind_connection: Option<bool>,
+        conn_id: Option<u64>,
+        disconnect_grace_override: Option<Duration>,
+        now: Instant,
+    ) -> Result<LeaseEntry, RpcError> {
+        if worker_id.trim().is_empty() {
+            return Err(rpc_invalid("`worker_id` must not be empty", None));
+        }
+        if let Some(lid) = lease_id {
+            if lid.trim().is_empty() {
+                return Err(rpc_invalid("`lease_id` must not be empty", None));
+            }
+        }
+        if let Some(mut entry) = self.get_worker(view_name, worker_id).cloned() {
+            if let Some(expected) = lease_id {
+                if entry.lease_id != expected {
+                    return Err(rpc_invalid(
+                        format!(
+                            "lease_id mismatch for worker {worker_id:?} on view {view_name:?}: expected {:?}, got {expected:?}",
+                            entry.lease_id
+                        ),
+                        Some(json!({
+                            "view": view_name,
+                            "worker_id": worker_id,
+                            "expected_lease_id": entry.lease_id,
+                            "provided_lease_id": expected,
+                        })),
+                    ));
+                }
+            }
+            if let Some(ttl) = ttl_override {
+                entry.ttl = ttl;
+            }
+            if let Some(grace) = disconnect_grace_override {
+                entry.disconnect_grace = grace;
+            }
+            entry.expires_at = add_duration_clamped(now, entry.ttl);
+            match bind_connection {
+                Some(true) => entry.conn_id = conn_id,
+                Some(false) => entry.conn_id = None,
+                None => {
+                    if entry.disconnected_at.is_some() && entry.conn_id.is_some() {
+                        entry.conn_id = conn_id;
+                    }
+                }
+            }
+            entry.disconnected_at = None;
+            return Ok(entry);
+        }
+
+        let Some(ttl) = ttl_override else {
+            return Err(rpc_invalid(
+                format!(
+                    "worker {worker_id:?} on view {view_name:?} has no active lease (provide `lease_ttl_s` to attach one)"
+                ),
+                None,
+            ));
+        };
+        let entry = LeaseEntry {
+            lease_id: lease_id
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("wlease-{view_name}-{worker_id}")),
+            view_name: view_name.to_owned(),
+            worker_id: Some(worker_id.to_owned()),
+            ttl,
+            expires_at: add_duration_clamped(now, ttl),
+            conn_id: if bind_connection == Some(true) {
+                conn_id
+            } else {
+                None
+            },
+            disconnect_grace: disconnect_grace_override.unwrap_or(Duration::ZERO),
+            disconnected_at: None,
+        };
+        Ok(entry)
+    }
+
+    /// Removes the worker lease entry for `(view_name, worker_id)`, if any.
+    pub fn remove_worker(&mut self, view_name: &str, worker_id: &str) -> Option<LeaseEntry> {
+        self.worker_leases
+            .remove(&(view_name.to_owned(), worker_id.to_owned()))
+    }
+
+    /// Returns the raw worker `LeaseEntry` for `(view_name, worker_id)`, if registered.
+    pub fn get_worker(&self, view_name: &str, worker_id: &str) -> Option<&LeaseEntry> {
+        self.worker_leases
+            .get(&(view_name.to_owned(), worker_id.to_owned()))
+    }
+
+    /// Inspects the worker lease for `(view_name, worker_id)` against `now`.
+    pub fn inspect_worker(
+        &self,
+        view_name: &str,
+        worker_id: &str,
+        now: Instant,
+    ) -> Option<LeaseInspection> {
+        let entry = self
+            .worker_leases
+            .get(&(view_name.to_owned(), worker_id.to_owned()))?;
+        Some(inspect_lease_entry(entry, now))
+    }
+
+    /// Returns `true` if any worker on `view_name` holds a non-expired lease at `now`.
+    pub fn has_active_worker_lease(&self, view_name: &str, now: Instant) -> bool {
+        self.worker_leases
+            .iter()
+            .any(|((vn, _), entry)| vn == view_name && now < entry.expires_at)
     }
 
     /// Renews an active lease (or attaches one if `ttl_override` is provided).
@@ -2235,8 +3964,9 @@ impl ViewLeaseRegistry {
         Ok(entry)
     }
 
-    /// Removes the lease entry for `view_name`, if any.
+    /// Removes the lease entry for `view_name` and all of its worker leases.
     pub fn remove(&mut self, view_name: &str) -> Option<LeaseEntry> {
+        self.worker_leases.retain(|(vn, _), _| vn != view_name);
         self.entries.remove(view_name)
     }
 
@@ -2244,7 +3974,7 @@ impl ViewLeaseRegistry {
     /// its deadline to `now + disconnect_grace` (`0` expires immediately).
     pub fn on_connection_closed(&mut self, conn_id: u64, now: Instant) -> usize {
         let mut count = 0usize;
-        for entry in self.entries.values_mut() {
+        for entry in self.entries.values_mut().chain(self.worker_leases.values_mut()) {
             if entry.conn_id == Some(conn_id) {
                 entry.disconnected_at = Some(now);
                 let grace_deadline = add_duration_clamped(now, entry.disconnect_grace);
@@ -2256,7 +3986,7 @@ impl ViewLeaseRegistry {
     }
 
     /// Seeds restart grace leases from durable `AnnotationTarget::View` metadata
-    /// for active Views carrying `"lease_ttl_s"`.
+    /// for active Views carrying `"lease_ttl_s"` or `"worker_lease.<id>.ttl_s"`.
     pub fn seed_from_annotations(
         &mut self,
         tl: &Timeline,
@@ -2264,71 +3994,119 @@ impl ViewLeaseRegistry {
         now: Instant,
     ) {
         for (view_name, meta) in active {
-            if self.entries.contains_key(view_name) {
-                continue;
-            }
             let Some(ann) = tl.view_annotation(meta.id) else {
                 continue;
             };
-            let Some(ttl_s) = ann
-                .metadata
-                .get("lease_ttl_s")
-                .and_then(|s| s.parse::<u64>().ok())
-            else {
-                continue;
-            };
-            let lease_id = ann
-                .metadata
-                .get("lease_id")
-                .cloned()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| format!("lease-{}", meta.view_uid));
-            let grace_s = ann
-                .metadata
-                .get("disconnect_grace_s")
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
-            let ttl = Duration::from_secs(ttl_s);
-            self.entries.insert(
-                view_name.clone(),
-                LeaseEntry {
-                    lease_id,
-                    view_name: view_name.clone(),
-                    worker_id: None,
-                    ttl,
-                    expires_at: add_duration_clamped(now, ttl),
-                    conn_id: None,
-                    disconnect_grace: Duration::from_secs(grace_s),
-                    disconnected_at: None,
-                },
-            );
+            if !self.entries.contains_key(view_name) {
+                if let Some(ttl_s) = ann
+                    .metadata
+                    .get("lease_ttl_s")
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    let lease_id = ann
+                        .metadata
+                        .get("lease_id")
+                        .cloned()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| format!("lease-{}", meta.view_uid));
+                    let grace_s = ann
+                        .metadata
+                        .get("disconnect_grace_s")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    let ttl = Duration::from_secs(ttl_s);
+                    self.entries.insert(
+                        view_name.clone(),
+                        LeaseEntry {
+                            lease_id,
+                            view_name: view_name.clone(),
+                            worker_id: None,
+                            ttl,
+                            expires_at: add_duration_clamped(now, ttl),
+                            conn_id: None,
+                            disconnect_grace: Duration::from_secs(grace_s),
+                            disconnected_at: None,
+                        },
+                    );
+                }
+            }
+            for (k, v) in &ann.metadata {
+                let Some(rest) = k.strip_prefix("worker_lease.") else {
+                    continue;
+                };
+                let Some(wid) = rest.strip_suffix(".ttl_s") else {
+                    continue;
+                };
+                if !meta.delegated_workers.iter().any(|worker| worker.active && worker.worker_id == wid) {
+                    continue;
+                }
+                let key = (view_name.clone(), wid.to_owned());
+                if self.worker_leases.contains_key(&key) {
+                    continue;
+                }
+                let Some(ttl_s) = v.parse::<u64>().ok() else {
+                    continue;
+                };
+                if ttl_s == 0 {
+                    continue;
+                }
+                let lease_id = ann
+                    .metadata
+                    .get(&format!("worker_lease.{wid}.lease_id"))
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| format!("wlease-{}-{wid}", meta.view_uid));
+                let grace_s = ann
+                    .metadata
+                    .get(&format!("worker_lease.{wid}.disconnect_grace_s"))
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let ttl = Duration::from_secs(ttl_s);
+                self.worker_leases.insert(
+                    key,
+                    LeaseEntry {
+                        lease_id,
+                        view_name: view_name.clone(),
+                        worker_id: Some(wid.to_owned()),
+                        ttl,
+                        expires_at: add_duration_clamped(now, ttl),
+                        conn_id: None,
+                        disconnect_grace: Duration::from_secs(grace_s),
+                        disconnected_at: None,
+                    },
+                );
+            }
         }
     }
 
     /// Inspects the lease for `view_name` against `now` (`expired` iff `now >= expires_at`).
     pub fn inspect(&self, view_name: &str, now: Instant) -> Option<LeaseInspection> {
         let entry = self.entries.get(view_name)?;
-        let expired = now >= entry.expires_at;
-        let expires_in_ms = if expired {
-            0
-        } else {
-            u64::try_from(entry.expires_at.saturating_duration_since(now).as_millis())
-                .unwrap_or(u64::MAX)
-        };
-        Some(LeaseInspection {
-            lease_id: entry.lease_id.clone(),
-            worker_id: entry.worker_id.clone(),
-            ttl_s: entry.ttl.as_secs(),
-            expires_in_ms,
-            expired,
-            disconnected: entry.disconnected_at.is_some(),
-            bound_connection: entry.conn_id.is_some(),
-        })
+        Some(inspect_lease_entry(entry, now))
     }
 
     /// Returns the raw `LeaseEntry` for `view_name`, if registered.
     pub fn get(&self, view_name: &str) -> Option<&LeaseEntry> {
         self.entries.get(view_name)
+    }
+}
+
+fn inspect_lease_entry(entry: &LeaseEntry, now: Instant) -> LeaseInspection {
+    let expired = now >= entry.expires_at;
+    let expires_in_ms = if expired {
+        0
+    } else {
+        u64::try_from(entry.expires_at.saturating_duration_since(now).as_millis())
+            .unwrap_or(u64::MAX)
+    };
+    LeaseInspection {
+        lease_id: entry.lease_id.clone(),
+        worker_id: entry.worker_id.clone(),
+        ttl_s: entry.ttl.as_secs(),
+        expires_in_ms,
+        expired,
+        disconnected: entry.disconnected_at.is_some(),
+        bound_connection: entry.conn_id.is_some(),
     }
 }
 
@@ -2355,6 +4133,7 @@ pub struct ViewRuntimeInspection {
     pub expired: bool,
     pub external_ref: Option<String>,
     pub lease: Option<LeaseInspection>,
+    pub worker_leases: BTreeMap<String, LeaseInspection>,
     pub orphan_block_reasons: Vec<String>,
 }
 
@@ -2411,7 +4190,13 @@ impl ViewRuntimeInspection {
             "main_diverged_paths": self.disk.main_diverged_paths,
             "unintegrated_paths": self.disk.unintegrated_paths,
             "view_only_sheets": self.disk.view_only_sheets,
-            "delegated_workers": self.meta.delegated_workers.iter().map(worker_to_json).collect::<Vec<_>>(),
+            "delegated_workers": self.meta.delegated_workers.iter().map(|w| {
+                let mut item = worker_to_json(w);
+                if let Some(wl) = self.worker_leases.get(&w.worker_id) {
+                    item["lease"] = wl.to_json();
+                }
+                item
+            }).collect::<Vec<_>>(),
             "active_workers_count": self.active_workers_count,
             "active_workers_known": self.active_workers_known,
             "holders": self.holders,
@@ -2443,8 +4228,17 @@ pub fn inspect_view_runtime(
 
     let mut active_workers_count = 0usize;
     let mut active_workers_known = true;
+    let mut worker_leases_map = BTreeMap::new();
     for w in &meta.delegated_workers {
         if !w.active {
+            continue;
+        }
+        if let Some(wl) = leases.inspect_worker(&meta.name, &w.worker_id, now_mono) {
+            let expired = wl.expired;
+            worker_leases_map.insert(w.worker_id.clone(), wl);
+            if !expired {
+                active_workers_count += 1;
+            }
             continue;
         }
         match check_pid_liveness(w.pid) {
@@ -2588,8 +4382,31 @@ pub fn inspect_view_runtime(
         expired,
         external_ref,
         lease,
+        worker_leases: worker_leases_map,
         orphan_block_reasons: block_reasons,
     }
+}
+
+/// View annotations merge by key. Zero TTL invalidates an old worker lease
+/// durably, including when the same worker ID is later reused without a lease.
+pub(crate) fn worker_lease_record(view: ViewId, worker: &str, lease: Option<&LeaseEntry>) -> Record {
+    let mut metadata = BTreeMap::new();
+    metadata.insert(
+        format!("worker_lease.{worker}.ttl_s"),
+        lease.map_or(0, |l| l.ttl.as_secs()).to_string(),
+    );
+    if let Some(lease) = lease {
+        metadata.insert(format!("worker_lease.{worker}.lease_id"), lease.lease_id.clone());
+        metadata.insert(
+            format!("worker_lease.{worker}.disconnect_grace_s"),
+            lease.disconnect_grace.as_secs().to_string(),
+        );
+    }
+    Record::Annotation(AnnotationRecord {
+        target: AnnotationTarget::View(view),
+        external_ref: None,
+        metadata,
+    })
 }
 
 /// Persists an updated `ViewMeta` record durably in the WAL.
@@ -2609,6 +4426,7 @@ pub fn attach_worker(
     actor: Option<String>,
     pid: Option<u32>,
     role: Option<String>,
+    lease: Option<&LeaseEntry>,
 ) -> Result<ViewMeta, String> {
     if worker_id.trim().is_empty() {
         return Err("worker_id must not be empty".to_owned());
@@ -2648,7 +4466,14 @@ pub fn attach_worker(
             active: true,
         });
     }
-    persist_view_meta(store, &updated)?;
+    if lease.is_some() || meta.delegated_workers.iter().any(|w| w.worker_id == worker_id && !w.active) {
+        store.publish_metadata_batch(&[
+            Record::ViewMeta(updated.to_record()),
+            worker_lease_record(meta.id, worker_id, lease),
+        ]).map_err(|e| format!("publish worker attachment: {e}"))?;
+    } else {
+        persist_view_meta(store, &updated)?;
+    }
     Ok(updated)
 }
 
@@ -2673,7 +4498,10 @@ pub fn detach_worker(
     existing.active = false;
     existing.last_seen_ns = ts;
     updated.last_activity_ns = ts;
-    persist_view_meta(store, &updated)?;
+    store.publish_metadata_batch(&[
+        Record::ViewMeta(updated.to_record()),
+        worker_lease_record(meta.id, worker_id, None),
+    ]).map_err(|e| format!("publish worker detachment: {e}"))?;
     Ok(updated)
 }
 
@@ -2827,7 +4655,7 @@ fn capture_and_verify_settled(
     now_mono: Instant,
     force: bool,
 ) -> Result<(ViewMeta, ViewRuntimeInspection, usize), RpcError> {
-    let mut total_synced = if meta.root.is_dir() {
+    let mut total_synced = if !meta.is_backing_missing() {
         sync_view(store, meta, caller_actor).map_err(|err| RpcError {
             code: codes::IO.to_owned(),
             message: format!(
@@ -2848,7 +4676,7 @@ fn capture_and_verify_settled(
 
     if post_insp.disk.disk_scan_error.is_none()
         && !post_insp.disk.pending_capture_paths.is_empty()
-        && refreshed.root.is_dir()
+        && !refreshed.is_backing_missing()
     {
         total_synced += sync_view(store, &refreshed, caller_actor).map_err(|err| RpcError {
             code: codes::IO.to_owned(),
@@ -2924,6 +4752,41 @@ pub fn drop_view_checked(
             ),
             data: Some(insp.to_json()),
         });
+    }
+
+    if meta.capture_policy == "deferred" {
+        if !insp.disk.pending_capture_paths.is_empty() && !force {
+            return Err(RpcError {
+                code: codes::REJECTED.to_owned(),
+                message: format!(
+                    "deferred view {:?} has {} uncaptured RAM edits; use action \"discard\" (or drop --force) to discard without recording, or \"promote\"/\"apply\" to persist",
+                    meta.name,
+                    insp.disk.pending_capture_paths.len()
+                ),
+                data: Some(insp.to_json()),
+            });
+        }
+        let discarded = insp.disk.pending_capture_paths.clone();
+        drop_view(store, &meta).map_err(|err| RpcError {
+            code: codes::IO.to_owned(),
+            message: err,
+            data: None,
+        })?;
+        return Ok((
+            meta.id,
+            json!({
+                "root": root_json(store.root()),
+                "action": "drop",
+                "name": name,
+                "view_uid": meta.view_uid,
+                "capture_policy": meta.capture_policy,
+                "dropped": true,
+                "synced_commits": 0,
+                "discarded_uncaptured_paths": discarded,
+                "retained_sheet_ids": insp.disk.view_only_sheets,
+                "git_mode": meta.git_mode.as_str(),
+            }),
+        ));
     }
 
     let (refreshed, post_insp, synced) =
@@ -3074,7 +4937,7 @@ pub fn finish_view(
     final_meta.last_activity_ns = now_ns();
     // Remove disk files BEFORE publishing Finished / ViewDrop so a failed removal
     // leaves the View tracked rather than claiming dropped with files on disk.
-    drop_view_files(store.root(), &final_meta.root, final_meta.git_mode).map_err(|err| RpcError {
+    drop_view_backing_for_meta(store, &final_meta).map_err(|err| RpcError {
         code: codes::IO.to_owned(),
         message: err,
         data: None,
@@ -3096,6 +4959,11 @@ pub fn finish_view(
             message: format!("failed to publish ViewDrop: {err}"),
             data: None,
         })?;
+    if final_meta.backing == "overlayfs" {
+        if let Some(ref digest) = final_meta.overlay_lower_digest {
+            gc_unused_lower_snapshot(store, digest, None);
+        }
+    }
 
     Ok(json!({
         "root": root_json(store.root()),
@@ -3197,7 +5065,7 @@ pub fn abandon_view(
             _ => format!("abandoned: {r}"),
         });
     }
-    drop_view_files(store.root(), &final_meta.root, final_meta.git_mode).map_err(|err| RpcError {
+    drop_view_backing_for_meta(store, &final_meta).map_err(|err| RpcError {
         code: codes::IO.to_owned(),
         message: err,
         data: None,
@@ -3219,6 +5087,11 @@ pub fn abandon_view(
             message: format!("failed to publish ViewDrop: {err}"),
             data: None,
         })?;
+    if final_meta.backing == "overlayfs" {
+        if let Some(ref digest) = final_meta.overlay_lower_digest {
+            gc_unused_lower_snapshot(store, digest, None);
+        }
+    }
 
     Ok(json!({
         "root": root_json(store.root()),
@@ -3390,7 +5263,7 @@ pub fn cleanup_orphan_views(
         let mut final_meta = refreshed;
         final_meta.lifecycle_state = ViewLifecycleState::Abandoned;
         final_meta.last_activity_ns = now_ns();
-        if let Err(err) = drop_view_files(store.root(), &final_meta.root, final_meta.git_mode) {
+    if let Err(err) = drop_view_backing_for_meta(store, &final_meta) {
             skipped.push(json!({
                 "name": final_meta.name,
                 "view_uid": final_meta.view_uid,
@@ -3415,6 +5288,11 @@ pub fn cleanup_orphan_views(
                 message: format!("failed to publish ViewDrop: {err}"),
                 data: None,
             })?;
+        if final_meta.backing == "overlayfs" {
+            if let Some(ref digest) = final_meta.overlay_lower_digest {
+                gc_unused_lower_snapshot(store, digest, None);
+            }
+        }
         cleaned.push(json!({
             "name": final_meta.name,
             "view_uid": final_meta.view_uid,
@@ -3750,8 +5628,8 @@ fn spec_for_whole_entry(
 
 /// Validates selective selectors (or whole-View fallback), checks source/destination
 /// `plan_token` drift BEFORE mutations, plans the transaction, and builds preview data.
-pub fn prepare_view_apply(
-    store: &Store,
+pub(crate) fn prepare_view_apply(
+    view: &ViewProjection<'_>,
     meta: &ViewMeta,
     req: &SelectiveApplyRequest,
     caller_actor_name: &str,
@@ -3783,7 +5661,8 @@ pub fn prepare_view_apply(
         ));
     }
 
-    let tl = store.timeline();
+    let store = view.store;
+    let tl = &*view.timeline;
     let current_src16 = compute_source_state_digest16(tl, meta.id);
 
     let parsed_tok = match req.plan_token.as_deref() {
@@ -3818,7 +5697,7 @@ pub fn prepare_view_apply(
         }
     }
 
-    let entries = collect_view_diff_entries(store, meta).map_err(|e| RpcError {
+    let entries = collect_view_diff_entries(view, meta).map_err(|e| RpcError {
         code: codes::INTERNAL.to_owned(),
         message: e,
         data: None,
@@ -3826,11 +5705,16 @@ pub fn prepare_view_apply(
     let by_file: BTreeMap<FileId, &ViewDiffFileEntry> =
         entries.iter().map(|e| (e.file_id, e)).collect();
 
-    let ctx = store
+    let ctx = view
         .plan_ctx()
         .with_timestamp(now_ns())
         .with_force(force);
-    let actor_id = tl.actors().id(caller_actor_name).unwrap_or(1);
+    let eff_actor = meta.effective_actor().unwrap_or(caller_actor_name);
+    let actor_id = tl
+        .actors()
+        .id(eff_actor)
+        .or_else(|| tl.actors().id(caller_actor_name))
+        .unwrap_or(1);
 
     let (
         planned,
@@ -3902,7 +5786,7 @@ pub fn prepare_view_apply(
             // 1. Resolve `paths`.
             if let Some(raw_paths) = req.paths.as_deref() {
                 for raw in raw_paths {
-                    let rel = RelPath::new(raw)
+                    let rel = RelPath::from_prefix_filter(raw)
                         .map_err(|err| rpc_invalid(format!("invalid path {raw:?}: {err}"), None))?;
                     let mut matched_any = false;
                     for e in &entries {
@@ -4264,7 +6148,7 @@ pub fn prepare_view_apply(
             let bytes = if let Some(&b) = planned_blobs.get(&img.blob) {
                 b.to_vec()
             } else {
-                store.blobs().blob(&img.blob).ok()?.into_owned()
+                view.blobs.blob(&img.blob).ok()?.into_owned()
             };
             Some(Resolved {
                 kind: img.kind,
@@ -4345,6 +6229,12 @@ pub fn prepare_view_apply(
         }
     }
 
+    for edit in &view.excluded {
+        if !excluded_edits.iter().any(|e| e["path"] == edit["path"]) {
+            excluded_edits.push(edit.clone());
+        }
+    }
+
     let dependencies = json!({
         "selected_files": selected_file_ids.iter().copied().collect::<Vec<_>>(),
         "selected_sheets_by_file": sheet_selections.iter().map(|(k, v)| (k.to_string(), v.iter().copied().collect::<Vec<_>>())).collect::<BTreeMap<String, Vec<SheetId>>>(),
@@ -4402,15 +6292,27 @@ pub fn verify_prepared_apply_fresh(
 /// Materializes `main` plus `planned` writes/dirs into a clean volatile scratch
 /// directory so `[verify].command` validates the **proposed integrated result**
 /// rather than unfiltered View changes.
-pub fn materialize_integrated_scratch(
-    store: &Store,
+pub(crate) fn materialize_integrated_scratch(
+    view: &ViewProjection<'_>,
     planned: &Planned,
 ) -> Result<ScratchVerifyDir, String> {
+    let store = view.store;
     let nonce = SCRATCH_NONCE.fetch_add(1, Ordering::Relaxed);
-    let scratch_path = store
-        .sheaf_dir()
-        .join("volatile")
-        .join(format!("verify-apply-{}-{nonce}", std::process::id()));
+    let views_cfg = &store.config().views;
+    let scratch_base = if let Some(ref tpl) = views_cfg.verify_scratch_root {
+        resolve_view_root_with_store(store.root(), Some(store.store_id()), tpl, "verify")
+    } else if matches!(views_cfg.backing.as_str(), "tmpfs" | "overlayfs") {
+        let probe = resolve_view_root_with_store(
+            store.root(),
+            Some(store.store_id()),
+            &views_cfg.root,
+            ".verify-scratch",
+        );
+        probe
+    } else {
+        store.sheaf_dir().join("volatile")
+    };
+    let scratch_path = scratch_base.join(format!("verify-apply-{}-{nonce}", std::process::id()));
     if scratch_path.exists() {
         let _ = fs::remove_dir_all(&scratch_path);
     }
@@ -4421,11 +6323,11 @@ pub fn materialize_integrated_scratch(
     };
 
     // Start from main's tracked state.
-    materialize_view_tree(store, 0, &guard.path)?;
+    materialize_view_tree_counted(store, 0, &guard.path, true)?;
     // Ensure Git boundary in scratch never climbs out to the real repo.
     let stub = guard.path.join(".git");
     if !stub.exists() {
-        let _ = fs::write(&stub, STUB_GIT_FILE_CONTENT);
+        let _ = write_stub_git_boundary(&guard.path);
     }
 
     let planned_blobs: BTreeMap<[u8; 32], &[u8]> = planned
@@ -4447,8 +6349,7 @@ pub fn materialize_integrated_scratch(
             let bytes = if let Some(&b) = planned_blobs.get(&img.blob) {
                 b.to_vec()
             } else {
-                store
-                    .blobs()
+                view.blobs
                     .blob(&img.blob)
                     .map_err(|err| format!("resolve planned blob {}: {err}", step.path.as_str()))?
                     .into_owned()
@@ -4620,13 +6521,13 @@ fn resolve_base_snapshot_for_refresh(
 
 fn build_effective_view_state(
     view_tl_state: &BTreeMap<RelPath, RefreshEntryState>,
-    disk_files: &BTreeMap<RelPath, (Vec<u8>, bool, u32)>,
+    scanned: &ScannedViewChanges,
 ) -> BTreeMap<RelPath, RefreshEntryState> {
     let mut effective = BTreeMap::new();
     for (rel, tl_entry) in view_tl_state {
         match tl_entry {
             RefreshEntryState::Dir => {
-                if !disk_files.contains_key(rel) {
+                if !scanned.present_paths.contains(rel) {
                     effective.insert(rel.clone(), RefreshEntryState::Dir);
                 }
             }
@@ -4635,7 +6536,7 @@ fn build_effective_view_state(
                 bytes: tl_bytes,
                 mode: tl_mode,
             } => {
-                if let Some((d_bytes, d_sym, d_mode)) = disk_files.get(rel) {
+                if let Some((d_bytes, d_sym, d_mode)) = scanned.changed_files.get(rel) {
                     let matches_tl = tl_bytes == d_bytes
                         && *tl_sym == *d_sym
                         && (*tl_sym || (*tl_mode & 0o111) == (*d_mode & 0o111));
@@ -4652,11 +6553,13 @@ fn build_effective_view_state(
                             },
                         );
                     }
+                } else if scanned.present_paths.contains(rel) {
+                    effective.insert(rel.clone(), tl_entry.clone());
                 }
             }
         }
     }
-    for (rel, (d_bytes, d_sym, d_mode)) in disk_files {
+    for (rel, (d_bytes, d_sym, d_mode)) in &scanned.changed_files {
         if !effective.contains_key(rel) {
             let mode = if *d_sym { 0 } else { *d_mode & 0o7777 };
             effective.insert(
@@ -4743,10 +6646,11 @@ pub fn refresh_view(
     if !store.timeline().has_view(latest_meta.id) {
         return Err(format!("unknown view {:?} (id {})", latest_meta.name, latest_meta.id));
     }
-    if !latest_meta.root.is_dir() {
+    if latest_meta.backing_missing_checked()? {
         return Err(format!(
-            "view directory {} is missing",
-            latest_meta.root.display()
+            "view backing {} is missing; run 'sheaf view restore {}' first",
+            latest_meta.root.display(),
+            latest_meta.name
         ));
     }
 
@@ -4761,10 +6665,13 @@ pub fn refresh_view(
         reset_set.insert(rel);
     }
 
-    // Read-only disk walk first so dry-run and collision refusals leave zero WAL/disk mutations.
-    let mut disk_files: BTreeMap<RelPath, (Vec<u8>, bool, u32)> = BTreeMap::new();
-    walk_view_dir(&latest_meta.root, Path::new(""), &mut disk_files)
-        .map_err(|err| format!("scan view {}: {err}", latest_meta.name))?;
+    // Read-only streaming disk walk first so dry-run and collision refusals leave zero WAL/disk mutations.
+    let scanned_disk = scan_view_changes_streaming(
+        store,
+        latest_meta.id,
+        &latest_meta.root,
+        &latest_meta.name,
+    )?;
 
     let base_lsn = latest_meta.at_lsn;
     let target_lsn = store.timeline().last_lsn();
@@ -4789,7 +6696,7 @@ pub fn refresh_view(
             .map_err(|err| format!("view masks unavailable: {err}"))?;
         let view_tl_state =
             collect_timeline_entry_states(tl, store.blobs(), &view_tl_paths, view_masks)?;
-        let view_effective = build_effective_view_state(&view_tl_state, &disk_files);
+        let view_effective = build_effective_view_state(&view_tl_state, &scanned_disk);
 
         let main_paths = tl
             .path_state(0)
@@ -5617,7 +7524,7 @@ mod tests {
             use std::os::unix::fs::MetadataExt;
             (
                 fs::metadata(&meta.root).unwrap().ino(),
-                fs::metadata(meta.root.join(".git")).unwrap().ino(),
+                fs::metadata(meta.root.join(".git").join("HEAD")).unwrap().ino(),
                 fs::metadata(meta.root.join("view_only_mod.txt")).unwrap().ino(),
             )
         };
@@ -5685,9 +7592,19 @@ mod tests {
         assert!(!meta.root.join("empty_old").exists());
         assert_eq!(fs::read(meta.root.join("view_only_mod.txt")).unwrap(), b"vo-local\n");
         assert_eq!(fs::read(meta.root.join("local_only.txt")).unwrap(), b"local\n");
+        assert!(meta.root.join(".git").join(STUB_GIT_BOUNDARY_MARKER).is_file());
+        let toplevel = Command::new("git")
+            .arg("-C")
+            .arg(&meta.root)
+            .args(["rev-parse", "--show-toplevel"])
+            .output()
+            .expect("git rev-parse");
+        assert!(toplevel.status.success());
         assert_eq!(
-            fs::read_to_string(meta.root.join(".git")).unwrap(),
-            STUB_GIT_FILE_CONTENT
+            Path::new(String::from_utf8_lossy(&toplevel.stdout).trim())
+                .canonicalize()
+                .unwrap(),
+            meta.root.canonicalize().unwrap()
         );
 
         #[cfg(unix)]
@@ -5695,9 +7612,9 @@ mod tests {
             use std::os::unix::fs::MetadataExt;
             let script_mode = fs::metadata(meta.root.join("script.sh")).unwrap().permissions().mode() & 0o777;
             assert_eq!(script_mode, 0o755);
-            // View root inode, .git boundary inode, and untouched local file inode are preserved in-place.
+            // View root inode, .git/HEAD boundary inode, and untouched local file inode are preserved in-place.
             assert_eq!(fs::metadata(&meta.root).unwrap().ino(), root_ino_before);
-            assert_eq!(fs::metadata(meta.root.join(".git")).unwrap().ino(), git_ino_before);
+            assert_eq!(fs::metadata(meta.root.join(".git").join("HEAD")).unwrap().ino(), git_ino_before);
             assert_eq!(
                 fs::metadata(meta.root.join("view_only_mod.txt")).unwrap().ino(),
                 view_mod_ino_before
@@ -5878,5 +7795,635 @@ mod tests {
             b"view-change\n"
         );
         assert!(!meta.root.join("edited_new.txt").exists());
+    }
+
+    #[test]
+    fn sync_view_respects_gitignore_preserves_tracked_and_applies_redaction() {
+        let (_dir, mut store, actor) = init_test_store();
+        commit_file(&mut store, actor, ".gitignore", b"*.log\nignored_dir/\n");
+        commit_file(&mut store, actor, "kept.txt", b"hello\n");
+        commit_file(&mut store, actor, "was_tracked.log", b"tracked-before\n");
+
+        // Install a persistent redaction rule as `sheaf purge` does.
+        let mut rules = sheaf_store::purge::RedactionRuleSet::default();
+        rules.register_literal(b"SUPER_SECRET_TOKEN_999");
+        rules.save(store.gen_dir()).expect("save redaction rules");
+
+        let meta = spawn_view(
+            &mut store,
+            "policy-check",
+            SpawnViewOpts {
+                no_git_worktree: true,
+                ..Default::default()
+            },
+        )
+        .expect("spawn");
+
+        // Create ignored log, ignored subtree, editor litter, and a tracked file with a purged secret.
+        fs::write(meta.root.join("agent.log"), b"noisy agent log\n").unwrap();
+        fs::create_dir_all(meta.root.join("ignored_dir")).unwrap();
+        fs::write(meta.root.join("ignored_dir/scratch.txt"), b"scratch\n").unwrap();
+        fs::write(meta.root.join("kept.txt~"), b"backup litter\n").unwrap();
+        fs::write(
+            meta.root.join("kept.txt"),
+            b"updated with SUPER_SECRET_TOKEN_999\n",
+        )
+        .unwrap();
+
+        let commits = sync_view(&mut store, &meta, "agent").expect("sync view");
+        assert_eq!(commits, 1, "only kept.txt should produce a view capture");
+
+        let ps = store.timeline().path_state(meta.id).expect("view paths");
+        let paths: BTreeSet<String> = ps
+            .iter()
+            .map(|(_, e)| e.path.as_str().to_owned())
+            .collect();
+        assert!(!paths.contains("agent.log"), "gitignored log must not be captured");
+        assert!(
+            !paths.contains("ignored_dir/scratch.txt"),
+            "gitignored dir must be skipped"
+        );
+        assert!(!paths.contains("kept.txt~"), "editor litter must not be captured");
+        assert!(
+            paths.contains("was_tracked.log"),
+            "already-tracked file matching gitignore must NOT be spuriously unlinked"
+        );
+
+        let kept_fid = ps
+            .iter()
+            .find(|(_, e)| e.path.as_str() == "kept.txt")
+            .map(|(fid, _)| fid)
+            .expect("kept.txt tracked");
+        let kept_mask = store.timeline().mask(meta.id, kept_fid).unwrap();
+        let resolved = store
+            .timeline()
+            .resolve_mask(kept_fid, &kept_mask, store.blobs())
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&resolved.bytes),
+            format!("updated with {}\n", "X".repeat("SUPER_SECRET_TOKEN_999".len())),
+            "persistent redaction rules must apply during sync_view"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn managed_tmpfs_view_lifecycle_reboot_restore_and_refuses_disk_fallback() {
+        let shm = Path::new("/dev/shm");
+        if !shm.is_dir() || !is_tmpfs_path(shm).unwrap_or(false) {
+            return;
+        }
+        let nonce = SCRATCH_NONCE.fetch_add(1, Ordering::Relaxed);
+        let shm_base = shm.join(format!("sheaf-tmpfs-test-{}-{nonce}", std::process::id()));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if let Ok(stores) = fs::read_dir(&self.0) {
+                    for s in stores.flatten() {
+                        if let Ok(views) = fs::read_dir(s.path()) {
+                            for v in views.flatten() {
+                                let _ = crate::overlay::unmount_overlay(&v.path(), None);
+                            }
+                        }
+                    }
+                }
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = Cleanup(shm_base.clone());
+
+        let (dir, mut store, actor) = init_test_store();
+        commit_file(&mut store, actor, "main.rs", b"fn main() {}\n");
+
+        // 1. backing = "tmpfs" with a disk path refuses silent fallback if /var/tmp is not tmpfs.
+        let disk_probe = Path::new("/var/tmp");
+        if disk_probe.is_dir() && !is_tmpfs_path(disk_probe).unwrap_or(true) {
+            let disk_cfg = format!(
+                "[views]\nbacking = \"tmpfs\"\nroot = \"{}/sheaf-bad-{{store_id}}/{{view}}\"\n",
+                disk_probe.display()
+            );
+            fs::write(dir.path().join(".sheaf/config.toml"), disk_cfg).unwrap();
+            let mut reopened = Store::open(Arc::new(sheaf_store::fs::RealFs), dir.path()).unwrap();
+            let err = spawn_view(&mut reopened, "bad", SpawnViewOpts::default()).unwrap_err();
+            assert!(
+                err.contains("tmpfs"),
+                "must refuse silent disk fallback: {err}"
+            );
+        }
+
+        // 2. Configure managed tmpfs root with {store_id} template.
+        let cfg = format!(
+            "[views]\nbacking = \"tmpfs\"\nroot = \"{}/{{store_id}}/{{view}}\"\n",
+            shm_base.display()
+        );
+        fs::write(dir.path().join(".sheaf/config.toml"), cfg).unwrap();
+        drop(store);
+        let mut store = Store::open(Arc::new(sheaf_store::fs::RealFs), dir.path()).unwrap();
+
+        let meta = spawn_view(&mut store, "agent-ram", SpawnViewOpts::default())
+            .expect("spawn tmpfs view");
+        assert_eq!(meta.backing, "tmpfs");
+        assert_eq!(meta.capture_policy, "normal");
+        assert!(meta.materialized_ready);
+        assert_eq!(
+            meta.git_mode,
+            ViewGitMode::StubBoundary,
+            "tmpfs views default to stub Git boundary"
+        );
+        assert!(
+            meta.root
+                .display()
+                .to_string()
+                .contains(&format!("{:016x}", store.store_id())),
+            "path must expand {{store_id}}: {}",
+            meta.root.display()
+        );
+        assert!(is_tmpfs_path(&meta.root).unwrap());
+
+        // Edit and sync durably into the View timeline.
+        fs::write(meta.root.join("main.rs"), b"fn main() { println!(\"ram\"); }\n").unwrap();
+        assert_eq!(sync_view(&mut store, &meta, "agent").unwrap(), 1);
+
+        // 3. Simulate reboot clearing tmpfs directory.
+        fs::remove_dir_all(&meta.root).unwrap();
+        let active = active_views(store.records());
+        let missing_meta = active.get("agent-ram").unwrap();
+        assert!(missing_meta.is_backing_missing());
+        assert_eq!(
+            missing_meta.effective_lifecycle_state(),
+            ViewLifecycleState::BackingMissing
+        );
+        assert!(
+            sync_view(&mut store, missing_meta, "agent").is_err(),
+            "missing tmpfs dir must refuse sync rather than unlink tracked files"
+        );
+
+        // 4. Restore missing backing from recorded WAL projection.
+        let (restored_meta, did_restore) =
+            restore_view_backing(&mut store, "agent-ram").expect("restore view");
+        assert!(did_restore);
+        assert!(!restored_meta.is_backing_missing());
+        assert_eq!(
+            fs::read(restored_meta.root.join("main.rs")).unwrap(),
+            b"fn main() { println!(\"ram\"); }\n"
+        );
+
+        // 5. Simulate another reboot and verify drop_view cleanly removes missing view.
+        fs::remove_dir_all(&restored_meta.root).unwrap();
+        drop_view(&mut store, &restored_meta).expect("drop missing view");
+        assert!(!active_views(store.records()).contains_key("agent-ram"));
+    }
+
+    #[test]
+    fn view_sync_preserves_sentinel_names_and_rejects_replaced_backing() {
+        let (_dir, mut store, actor) = init_test_store();
+        for name in [".sheaf-lower-ready", "nested/.sheaf-lower-ready"] {
+            commit_file(&mut store, actor, name, b"user content");
+        }
+        let meta = spawn_view(&mut store, "sentinel", SpawnViewOpts {
+            no_git_worktree: true, ..Default::default()
+        }).unwrap();
+        assert_eq!(sync_view(&mut store, &meta, "agent").unwrap(), 0);
+        fs::remove_dir_all(&meta.root).unwrap();
+        fs::create_dir_all(meta.root.join(".git")).unwrap();
+        let lsn = store.next_lsn();
+        assert!(sync_view(&mut store, &meta, "agent").is_err());
+        assert_eq!(store.next_lsn(), lsn);
+        fs::remove_dir_all(&meta.root).unwrap();
+        fs::write(&meta.root, b"unrelated").unwrap();
+        assert!(drop_view(&mut store, &meta).is_err());
+        assert_eq!(fs::read(&meta.root).unwrap(), b"unrelated");
+    }
+
+    #[test]
+    fn unrelated_missing_worktree_target_does_not_authorize_admin_removal() {
+        let dir = TempDir::new().unwrap();
+        let admin = dir.path().join(".git/worktrees/other");
+        fs::create_dir_all(&admin).unwrap();
+        fs::write(admin.join("gitdir"), dir.path().join("other/.git").display().to_string()).unwrap();
+        assert!(!cleanup_git_worktree_admin(dir.path(), &dir.path().join("missing"), Some(&admin)));
+        assert!(admin.join("gitdir").exists());
+    }
+
+    #[test]
+    fn sync_view_groups_fifty_changed_files_into_one_wal_barrier() {
+        let (_dir, mut store, actor) = init_test_store();
+        commit_file(&mut store, actor, "seed.txt", b"seed\n");
+        let meta = spawn_view(
+            &mut store,
+            "bulk-sync",
+            SpawnViewOpts {
+                no_git_worktree: true,
+                ..Default::default()
+            },
+        )
+        .expect("spawn");
+
+        for i in 0..50usize {
+            fs::write(
+                meta.root.join(format!("mod_{i:02}.rs")),
+                format!("pub fn f_{i}() -> usize {{ {i} }}\n"),
+            )
+            .unwrap();
+        }
+        store.io_metrics().reset();
+        let commits = sync_view(&mut store, &meta, "agent").expect("sync 50 files");
+        assert_eq!(commits, 50);
+
+        let io = store.io_stats();
+        assert_eq!(io.single_frame_txns, 50);
+        assert_eq!(io.group_commit_flushes, 1);
+        assert_eq!(io.group_commit_txns, 50);
+        assert_eq!(io.highwater_reserve_syncs, 0);
+        // 1 WAL+HW sync for the 50-file group + 1 for OpGroup + 1 for ViewMeta = 3 segment syncs (6 total).
+        assert!(
+            io.wal_segment_syncs <= 3,
+            "expected <=3 WAL segment syncs for 50-file view sync, got {}",
+            io.wal_segment_syncs
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn deferred_capture_tmpfs_view_zero_wal_writes_on_exec_diff_preview_and_discard() {
+        let shm = Path::new("/dev/shm");
+        if !shm.is_dir() || !is_tmpfs_path(shm).unwrap_or(false) {
+            return;
+        }
+        let nonce = SCRATCH_NONCE.fetch_add(1, Ordering::Relaxed);
+        let shm_base = shm.join(format!("sheaf-deferred-test-{}-{nonce}", std::process::id()));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if let Ok(stores) = fs::read_dir(&self.0) {
+                    for s in stores.flatten() {
+                        if let Ok(views) = fs::read_dir(s.path()) {
+                            for v in views.flatten() {
+                                let _ = crate::overlay::unmount_overlay(&v.path(), None);
+                            }
+                        }
+                    }
+                }
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = Cleanup(shm_base.clone());
+
+        let (dir, mut store, actor) = init_test_store();
+        commit_file(&mut store, actor, "a.rs", b"fn a() {}\n");
+        commit_file(&mut store, actor, "b.rs", b"fn b() {}\n");
+
+        // Default config has capture = "normal", and deferred without tmpfs is refused.
+        assert_eq!(store.config().views.capture, "normal");
+        fs::write(
+            dir.path().join(".sheaf/config.toml"),
+            "[views]\ncapture = \"deferred\"\n",
+        )
+        .unwrap();
+        assert!(
+            Store::open(Arc::new(sheaf_store::fs::RealFs), dir.path()).is_err(),
+            "capture = \"deferred\" without backing = \"tmpfs\" must be rejected"
+        );
+
+        // Opt-in deferred capture on tmpfs.
+        let cfg = format!(
+            "[views]\nbacking = \"tmpfs\"\ncapture = \"deferred\"\nroot = \"{}/{{store_id}}/{{view}}\"\n",
+            shm_base.display()
+        );
+        fs::write(dir.path().join(".sheaf/config.toml"), cfg).unwrap();
+        drop(store);
+        let mut store = Store::open(Arc::new(sheaf_store::fs::RealFs), dir.path()).unwrap();
+
+        let meta = spawn_view(&mut store, "ram-deferred", SpawnViewOpts::default())
+            .expect("spawn deferred view");
+        assert_eq!(meta.capture_policy, "deferred");
+
+        // Reset I/O metrics after spawn: exec, diff, and dry-run preview must do ZERO WAL writes.
+        store.io_metrics().reset();
+        let lsn_after_spawn = store.next_lsn();
+
+        let exec_res = exec_in_view(
+            &mut store,
+            &meta,
+            &[
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                "printf 'fn a() { 1 }\n' > a.rs && printf 'fn scratch() {}\n' > scratch.rs".to_owned(),
+            ],
+            10,
+            "agent",
+        )
+        .expect("exec in deferred view");
+        assert_eq!(exec_res["synced_commits"], json!(0));
+        assert_eq!(exec_res["capture_policy"], json!("deferred"));
+
+        let diff_res = diff_view(&mut store, &meta, None, "agent").expect("transient diff");
+        assert_eq!(diff_res["synced_commits"], json!(0));
+        assert_eq!(diff_res["transient"], json!(true));
+        let diff_files = diff_res["files"].as_array().unwrap();
+        assert_eq!(diff_files.len(), 2);
+
+        let dirty = DirtyBufferRegistry::default();
+        let mut view = ViewProjection::new(&store);
+        view.preview_sync(&meta, "agent", Some(&[rel("a.rs")])).unwrap();
+        let mut req = SelectiveApplyRequest {
+            paths: Some(vec!["a.rs".to_owned()]),
+            ..Default::default()
+        };
+        let preview = prepare_view_apply(&view, &meta, &req, "agent", true, false).unwrap();
+        assert_eq!(preview.planned.plan.writes.len(), 1);
+        assert_eq!(preview.excluded_edits[0]["path"], "scratch.rs");
+        req.plan_token = Some(preview.plan_token);
+
+        // ZERO WAL appends and ZERO syncs across exec + diff + dry-run preview!
+        let io = store.io_stats();
+        assert_eq!(io.wal_appends, 0, "deferred exec/diff/preview must write 0 WAL frames");
+        assert_eq!(io.total_syncs(), 0, "deferred exec/diff/preview must trigger 0 syncs");
+        assert_eq!(store.next_lsn(), lsn_after_spawn);
+
+        // Selective filtered sync captures ONLY a.rs, leaving scratch.rs unrecorded in RAM.
+        let synced_a = sync_view_filtered(
+            &mut store,
+            &meta,
+            "agent",
+            Some(&[RelPath::new("a.rs").unwrap()]),
+        )
+        .expect("filtered sync");
+        assert_eq!(synced_a, 1);
+        let prepared = prepare_view_apply(&ViewProjection::new(&store), &meta, &req, "agent", false, false)
+            .expect("the preview token must bind to the same durable plan");
+        assert_eq!(prepared.planned.plan.writes[0].path, rel("a.rs"));
+        let ps = store.timeline().path_state(meta.id).unwrap();
+        assert!(
+            !ps.iter().any(|(_, e)| e.path.as_str() == "scratch.rs"),
+            "unselected scratch.rs must remain unrecorded in RAM"
+        );
+
+        // Checked drop without --force refuses because scratch.rs has uncaptured RAM edits.
+        let leases = ViewLeaseRegistry::default();
+        let drop_err = drop_view_checked(
+            &mut store,
+            "ram-deferred",
+            None,
+            "agent",
+            &dirty,
+            &leases,
+            Instant::now(),
+            false,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(drop_err.code, codes::REJECTED);
+
+        // Explicit discard removes the View without recording scratch.rs into blobs/Sheets.
+        store.io_metrics().reset();
+        let (_, disc) = discard_view(
+            &mut store,
+            "ram-deferred",
+            None,
+            &dirty,
+            &leases,
+            Instant::now(),
+            false,
+            true,
+        )
+        .expect("explicit discard");
+        assert_eq!(disc["discarded"], json!(true));
+        assert_eq!(disc["synced_commits"], json!(0));
+        assert_eq!(store.io_stats().blob_puts_new, 0, "discard must write 0 blobs");
+        assert!(!meta.root.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn overlayfs_views_share_immutable_lower_handle_unmount_restore_and_gc() {
+        let configured = std::env::var_os("SHEAF_TEST_OVERLAY_TMPFS");
+        let shm = configured.as_deref().map(Path::new).unwrap_or(Path::new("/dev/shm"));
+        if !shm.is_dir() || !is_tmpfs_path(shm).unwrap_or(false) {
+            assert!(configured.is_none(), "expected a tmpfs directory at {}", shm.display());
+            return;
+        }
+        let has_fuse_overlayfs = Command::new("fuse-overlayfs")
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !has_fuse_overlayfs {
+            assert!(configured.is_none(), "configured overlay tests require fuse-overlayfs");
+            return;
+        }
+
+        let nonce = SCRATCH_NONCE.fetch_add(1, Ordering::Relaxed);
+        let shm_base = shm.join(format!("sheaf-overlay-test-{}-{nonce}", std::process::id()));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if let Ok(stores) = fs::read_dir(&self.0) {
+                    for s in stores.flatten() {
+                        if let Ok(views) = fs::read_dir(s.path()) {
+                            for v in views.flatten() {
+                                let _ = crate::overlay::unmount_overlay(&v.path(), None);
+                            }
+                        }
+                    }
+                }
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = Cleanup(shm_base.clone());
+
+        let (dir, mut store, actor) = init_test_store();
+        commit_file(&mut store, actor, "base.rs", b"pub fn base() -> i32 { 1 }\n");
+        commit_file(&mut store, actor, "other.rs", b"pub fn other() -> i32 { 2 }\n");
+        let cfg = format!(
+            "[views]\nbacking = \"overlayfs\"\nroot = \"{}/{{store_id}}/{{view}}\"\n",
+            shm_base.display()
+        );
+        fs::write(dir.path().join(".sheaf/config.toml"), cfg).unwrap();
+        drop(store);
+        let mut store = Store::open(Arc::new(sheaf_store::fs::RealFs), dir.path()).unwrap();
+
+        // Spawn 4 concurrent OverlayFS Views from the same main state.
+        let mut metas = Vec::new();
+        for i in 0..4 {
+            let m = spawn_view(&mut store, &format!("ov-{i}"), SpawnViewOpts::default())
+                .expect("spawn overlayfs view");
+            assert_eq!(m.backing, "overlayfs");
+            assert_eq!(m.git_mode, ViewGitMode::StubBoundary);
+            assert!(crate::overlay::is_overlay_mounted(&m.root));
+            assert_eq!(
+                fs::read_to_string(m.root.join("base.rs")).unwrap(),
+                "pub fn base() -> i32 { 1 }\n"
+            );
+            metas.push(m);
+        }
+
+        // All 4 Views MUST share the exact same immutable read-only lower snapshot.
+        let digest = metas[0]
+            .overlay_lower_digest
+            .clone()
+            .expect("overlay lower digest recorded");
+        for m in &metas[1..] {
+            assert_eq!(m.overlay_lower_digest.as_deref(), Some(digest.as_str()));
+        }
+        let lower_dir = crate::overlay::lower_snapshot_path(store.sheaf_dir(), &digest);
+        assert!(crate::overlay::is_lower_ready(&lower_dir));
+
+        // Edit one file in ov-0: must land in ov-0's tmpfs upperdir without mutating
+        // main, lower snapshot, or sibling Views.
+        fs::write(metas[0].root.join("base.rs"), "pub fn base() -> i32 { 42 }\n").unwrap();
+        fs::write(metas[0].root.join("added.rs"), "pub fn added() {}\n").unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("base.rs")).unwrap(),
+            "pub fn base() -> i32 { 1 }\n"
+        );
+        assert_eq!(
+            fs::read_to_string(metas[1].root.join("base.rs")).unwrap(),
+            "pub fn base() -> i32 { 1 }\n"
+        );
+        assert_eq!(
+            fs::read_to_string(lower_dir.join("base.rs")).unwrap(),
+            "pub fn base() -> i32 { 1 }\n"
+        );
+        let upper_dir = metas[0]
+            .overlay_backing_dir
+            .as_ref()
+            .unwrap()
+            .join("upper");
+        assert!(upper_dir.join("base.rs").is_file());
+        assert!(upper_dir.join("added.rs").is_file());
+        assert!(
+            !upper_dir.join("other.rs").exists(),
+            "untouched lower file must not be copied up into tmpfs upperdir"
+        );
+
+        // Sync + diff work cleanly through the OverlayFS mount.
+        let synced = sync_view(&mut store, &metas[0], "agent").expect("sync overlay view");
+        assert_eq!(synced, 2);
+        let diff = diff_view(&mut store, &metas[0], None, "agent").expect("diff overlay view");
+        assert_eq!(diff["files"].as_array().unwrap().len(), 2);
+
+        fs::write(metas[0].root.join("pending.rs"), b"unsynced\n").unwrap();
+
+        // Simulate reboot/unmount on ov-0: detected as BackingMissing, sync refuses,
+        // restore remounts with recorded Sheets intact!
+        let drv = metas[0]
+            .overlay_driver
+            .as_deref()
+            .and_then(crate::overlay::OverlayDriver::from_str);
+        crate::overlay::unmount_overlay(&metas[0].root, drv).expect("unmount ov-0");
+        assert!(metas[0].is_backing_missing());
+        assert!(sync_view(&mut store, &metas[0], "agent").is_err());
+
+        assert!(drop_view(&mut store, &metas[0]).is_err());
+        assert_eq!(fs::read(upper_dir.join("pending.rs")).unwrap(), b"unsynced\n");
+        let (restored, did_restore) =
+            restore_view_backing(&mut store, "ov-0").expect("restore overlay view");
+        assert!(did_restore);
+        assert!(!restored.is_backing_missing());
+        assert!(crate::overlay::is_overlay_mounted(&restored.root));
+        assert_eq!(
+            fs::read_to_string(restored.root.join("base.rs")).unwrap(),
+            "pub fn base() -> i32 { 42 }\n"
+        );
+        assert_eq!(
+            fs::read_to_string(restored.root.join("added.rs")).unwrap(),
+            "pub fn added() {}\n"
+        );
+
+        assert_eq!(fs::read(restored.root.join("pending.rs")).unwrap(), b"unsynced\n");
+        // The surviving upper is remounted on its original lower.
+        let restored_digest = restored.overlay_lower_digest.clone().unwrap();
+        let restored_lower =
+            crate::overlay::lower_snapshot_path(store.sheaf_dir(), &restored_digest);
+        assert!(crate::overlay::is_lower_ready(&restored_lower));
+
+        drop_view(&mut store, &metas[1]).expect("drop ov-1");
+        assert!(lower_dir.exists(), "lower snapshot still used by ov-2 and ov-3");
+        drop_view(&mut store, &metas[2]).expect("drop ov-2");
+        assert!(lower_dir.exists(), "lower snapshot still used by ov-3");
+        drop_view(&mut store, &metas[3]).expect("drop ov-3");
+        assert!(lower_dir.exists(), "restored ov-0 still references this lower");
+
+        drop_view(&mut store, &restored).expect("drop restored ov-0");
+        assert!(
+            !restored_lower.exists(),
+            "restored lower snapshot must be GC'd when ov-0 drops"
+        );
+    }
+
+    #[test]
+    fn all_views_history_skips_disk_probe_for_dropped_and_meta_views() {
+        let dir = TempDir::new().unwrap();
+        let dropped_root = dir.path().join("dropped-view");
+        fs::create_dir_all(&dropped_root).unwrap();
+        // Place a linked-worktree-like `.git` file in the dropped view dir;
+        // `all_views_history` must NOT read it because the view was dropped.
+        fs::write(dropped_root.join(".git"), "gitdir: /some/worktree\n").unwrap();
+
+        let modern_root = dir.path().join("modern-view");
+        fs::create_dir_all(&modern_root).unwrap();
+        fs::write(modern_root.join(".git"), "gitdir: /some/worktree\n").unwrap();
+
+        let records = vec![
+            WalRecord {
+                lsn: 1,
+                record: Record::ViewSpawn {
+                    view: 1,
+                    name: "dropped".to_owned(),
+                    parent: 0,
+                    at_lsn: 0,
+                    root: dropped_root.display().to_string(),
+                },
+            },
+            WalRecord {
+                lsn: 2,
+                record: Record::ViewDrop {
+                    view: 1,
+                    name: "dropped".to_owned(),
+                },
+            },
+            WalRecord {
+                lsn: 3,
+                record: Record::ViewSpawn {
+                    view: 2,
+                    name: "modern".to_owned(),
+                    parent: 0,
+                    at_lsn: 0,
+                    root: modern_root.display().to_string(),
+                },
+            },
+            WalRecord {
+                lsn: 4,
+                record: Record::ViewMeta(ViewMetaRecord {
+                    view: 2,
+                    view_uid: "uid-2".to_owned(),
+                    name: "modern".to_owned(),
+                    owner_session: None,
+                    owner_actor: None,
+                    owner_pid: None,
+                    policy: ViewPolicy::Temporary,
+                    purpose: None,
+                    git_mode: ViewGitMode::StubBoundary,
+                    git_worktree_requested: false,
+                    git_fallback_reason: None,
+                    created_at_ns: 1,
+                    last_activity_ns: 1,
+                    delegated_workers: Vec::new(),
+                    last_verification: None,
+                    lifecycle_state: ViewLifecycleState::Active,
+                }),
+            },
+        ];
+
+        let history = all_views_history(&records);
+        assert_eq!(history.len(), 2);
+        assert!(!history[0].active);
+        assert_eq!(history[0].meta.git_mode, ViewGitMode::StubBoundary);
+        assert!(history[1].active);
+        assert_eq!(history[1].meta.git_mode, ViewGitMode::StubBoundary);
     }
 }

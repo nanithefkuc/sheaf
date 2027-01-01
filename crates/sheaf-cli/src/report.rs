@@ -137,6 +137,14 @@ fn format_status(value: &Value) -> String {
     if let Some(daemon_running) = value.get("daemon_running") {
         lines.push(format!("daemon:    {}", if daemon_running == &Value::Bool(true) { "running" } else { "offline" }));
     }
+    if let Some(mode) = value
+        .get("daemon")
+        .and_then(|d| d.get("seccomp_mode"))
+        .and_then(Value::as_u64)
+        .filter(|&m| m > 0)
+    {
+        lines.push(format!("seccomp:   mode {mode}"));
+    }
     if let Some(dirty) = value.get("dirty_buffers_count") {
         lines.push(format!("dirty:     {dirty}"));
     }
@@ -503,6 +511,43 @@ fn format_recover(value: &Value) -> String {
 }
 
 fn format_chapter(value: &Value) -> String {
+    if let Some(chapters) = value.get("chapters").and_then(Value::as_array) {
+        if chapters.is_empty() {
+            return "no chapters recorded".to_owned();
+        }
+        let mut lines = Vec::with_capacity(chapters.len() + 1);
+        for ch in chapters {
+            let label = get_str(ch, "label").unwrap_or("?");
+            let id = ch.get("id").cloned().unwrap_or(Value::Null);
+            let lsn = ch.get("lsn").cloned().unwrap_or(Value::Null);
+            let scope = get_str(ch, "scope").unwrap_or("?");
+            let pinned = if ch.get("pinned").and_then(Value::as_bool).unwrap_or(false) {
+                " [pinned]"
+            } else {
+                ""
+            };
+            let collapsed = if ch.get("collapsed").and_then(Value::as_bool).unwrap_or(false) {
+                match get_str(ch, "commit_sha") {
+                    Some(sha) => format!(" [collapsed in {}]", &sha[..sha.len().min(8)]),
+                    None => " [collapsed]".to_owned(),
+                }
+            } else {
+                String::new()
+            };
+            let ref_suffix = match get_str(ch, "external_ref").filter(|s| !s.is_empty()) {
+                Some(ext) => format!(" [ref={ext}]"),
+                None => String::new(),
+            };
+            lines.push(format!(
+                "ch_{id}  lsn {lsn}  {label:?}  scope={scope}{pinned}{collapsed}{ref_suffix}"
+            ));
+        }
+        if value.get("truncated").and_then(Value::as_bool) == Some(true) {
+            let total = value.get("total").and_then(Value::as_u64).unwrap_or(0);
+            lines.push(format!("... ({} of {total} shown)", chapters.len()));
+        }
+        return lines.join("\n");
+    }
     match value.get("chapter") {
         Some(chapter) => {
             let label = get_str(chapter, "label").unwrap_or("?");
@@ -885,6 +930,42 @@ fn format_view(value: &Value) -> String {
                 .join("\n")
         }
         Some("spawn") => {
+            if value.get("dry_run").and_then(Value::as_bool) == Some(true) {
+                let p = value.get("preview");
+                let name = p.and_then(|v| get_str(v, "name")).unwrap_or("?");
+                let root = p.and_then(|v| get_str(v, "view_root")).unwrap_or("?");
+                let git_mode = p
+                    .and_then(|v| get_str(v, "git_mode"))
+                    .unwrap_or("stub_boundary");
+                let policy = p.and_then(|v| get_str(v, "policy")).unwrap_or("persistent");
+                let backing = p.and_then(|v| get_str(v, "backing")).unwrap_or("copy");
+                let file_count = p
+                    .and_then(|v| v.get("file_count"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let mut out = format!(
+                    "view {name:?} spawn (dry-run): {root} (policy: {policy}, backing: {backing}, git: {git_mode}, files: {file_count})"
+                );
+                if let Some(actor) = p
+                    .and_then(|v| get_str(v, "actor"))
+                    .filter(|s| !s.is_empty())
+                {
+                    out.push_str(&format!("\n  actor: {actor}"));
+                }
+                if let Some(from_ref) = p
+                    .and_then(|v| get_str(v, "from_ref"))
+                    .filter(|s| !s.is_empty())
+                {
+                    out.push_str(&format!("\n  from: {from_ref}"));
+                }
+                if let Some(reason) = p
+                    .and_then(|v| get_str(v, "git_fallback_reason"))
+                    .filter(|s| !s.is_empty())
+                {
+                    out.push_str(&format!("\n  git fallback: {reason}"));
+                }
+                return out;
+            }
             let view = value.get("view");
             let name = view.and_then(|v| get_str(v, "name")).unwrap_or("?");
             let root = view.and_then(|v| get_str(v, "root")).unwrap_or("?");
@@ -944,6 +1025,33 @@ fn format_view(value: &Value) -> String {
             } else {
                 format!("view {name:?} abandoned (history retained)")
             }
+        }
+        Some("restore") => {
+            let name = value
+                .get("view")
+                .and_then(|v| get_str(v, "name"))
+                .unwrap_or("?");
+            let restored = value
+                .get("restored")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if restored {
+                format!("view {name:?} restored from recorded WAL projection")
+            } else {
+                format!("view {name:?} backing directory already present")
+            }
+        }
+        Some("promote") => {
+            let name = get_str(value, "view").unwrap_or("?");
+            let synced = value
+                .get("synced_commits")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            format!("view {name:?} promoted ({synced} commit(s) recorded)")
+        }
+        Some("discard") => {
+            let name = get_str(value, "name").unwrap_or("?");
+            format!("view {name:?} discarded (uncaptured RAM edits dropped)")
         }
         Some("orphans") => {
             let cand = value.get("candidates").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
@@ -1318,6 +1426,9 @@ fn format_daemon_start(value: &Value) -> String {
     if let Some(socket) = get_str(value, "socket") {
         lines.push(format!("socket: {socket}"));
     }
+    if let Some(warn) = get_str(value, "seccomp_warning") {
+        lines.push(format!("warning: {warn}"));
+    }
     if lines.is_empty() {
         return fallback(value);
     }
@@ -1346,6 +1457,9 @@ fn format_daemon_hub_start(value: &Value) -> String {
                 lines.push(format!("  {path} [{state}]"));
             }
         }
+    }
+    if let Some(warn) = get_str(value, "seccomp_warning") {
+        lines.push(format!("warning:     {warn}"));
     }
     if lines.is_empty() {
         return fallback(value);

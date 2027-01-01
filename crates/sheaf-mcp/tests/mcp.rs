@@ -865,13 +865,36 @@ fn mcp_view_defaults_to_stub_boundary_and_retains_cli_and_opt_in_worktree() {
     assert_eq!(wt_list(), wt_before);
 
     let v_default_root = PathBuf::from(sc_default["root"].as_str().unwrap());
-    let git_status_inside = Command::new("git")
+    let toplevel_out = Command::new("git")
         .arg("-C")
         .arg(&v_default_root)
-        .arg("status")
+        .args(["rev-parse", "--show-toplevel"])
         .output()
         .unwrap();
-    assert!(!git_status_inside.status.success());
+    assert!(
+        toplevel_out.status.success(),
+        "expected isolated stub git boundary to succeed: {}",
+        String::from_utf8_lossy(&toplevel_out.stderr)
+    );
+    let toplevel_path = PathBuf::from(String::from_utf8_lossy(&toplevel_out.stdout).trim());
+    assert_eq!(
+        toplevel_path.canonicalize().unwrap(),
+        v_default_root.canonicalize().unwrap()
+    );
+    let common_out = Command::new("git")
+        .arg("-C")
+        .arg(&v_default_root)
+        .args(["rev-parse", "--git-common-dir"])
+        .output()
+        .unwrap();
+    assert!(common_out.status.success());
+    let common_path = v_default_root.join(String::from_utf8_lossy(&common_out.stdout).trim());
+    assert_eq!(
+        common_path.canonicalize().unwrap(),
+        v_default_root.join(".git").canonicalize().unwrap()
+    );
+    assert!(v_default_root.join(".git/SHEAF_VIEW_BOUNDARY").is_file());
+    assert_eq!(wt_list(), wt_before);
 
     std::fs::write(v_default_root.join("alpha.txt"), "base\nmcp default edit\n").unwrap();
     send(

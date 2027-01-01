@@ -25,3 +25,15 @@ pub struct Chapter {
     /// Pinned chapters block retention (§3.8.3).
     pub pinned: bool,
 }
+
+/// Returns `true` when `target` equals `parent` or lies directly/transitively
+/// under `parent` via dot-delimited ownership (`"agent/p"` owns `"agent/p.w1"`
+/// and `"agent/p.w1.sub"`, never `"agent/p2"`).
+pub fn actor_matches_hierarchy(parent: &str, target: &str) -> bool {
+    if target == parent {
+        return true;
+    }
+    target.len() > parent.len()
+        && target.starts_with(parent)
+        && target.as_bytes()[parent.len()] == b'.'
+}

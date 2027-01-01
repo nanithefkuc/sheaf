@@ -218,7 +218,7 @@ impl RuleState {
     }
 
     /// Drop cached matchers and rebuild everything known (rule change).
-    fn invalidate(&mut self, root: &Path) {
+    fn invalidate(&mut self, root: &Path, rules_root: &Path) {
         self.dir_gitignores.clear();
         let dirs = self.known_dirs.clone();
         for dir in dirs {
@@ -230,8 +230,8 @@ impl RuleState {
             };
             self.dir_gitignores.insert(dir, gi);
         }
-        self.repo_exclude = build_matcher(root, &root.join(".git").join("info").join("exclude"));
-        self.sheaf_ignore = build_matcher(root, &root.join(".sheaf").join("ignore"));
+        self.repo_exclude = build_matcher(root, &rules_root.join(".git").join("info").join("exclude"));
+        self.sheaf_ignore = build_matcher(root, &rules_root.join(".sheaf").join("ignore"));
         match self.global_path.clone() {
             Some(p) => self.global = build_matcher(root, &p),
             None => self.global = Gitignore::empty(),
@@ -246,6 +246,10 @@ impl RuleState {
 /// `&self`; rule refreshes take `&mut self`.
 pub struct Classifier {
     root: PathBuf,
+    /// Directory hosting `.git/info/exclude` and `.sheaf/ignore`. Equals `root`
+    /// for main-tree classifiers and equals the parent repo root for View
+    /// classifiers (whose `.gitignore` files live inside `root`).
+    rules_root: PathBuf,
     options: CaptureOptions,
     state: RefCell<RuleState>,
     /// Set when matchers were rebuilt due to a rule change; consumed by
@@ -261,6 +265,35 @@ impl Classifier {
     pub fn new(root: &Path, options: &CaptureOptions) -> Self {
         let mut c = Self::without_global(root, options);
         c.set_global_excludes(gitconfig_excludes_path().as_deref());
+        c
+    }
+
+    /// Classifier for a View directory rooted at `view_root`, inheriting
+    /// `.git/info/exclude` and `.sheaf/ignore` from `repo_root` while reading
+    /// nested `.gitignore` files from inside `view_root`.
+    pub fn for_view(view_root: &Path, repo_root: &Path, options: &CaptureOptions) -> Self {
+        let root = view_root.to_path_buf();
+        let rules_root = repo_root.to_path_buf();
+        let mut state = RuleState {
+            global: Gitignore::empty(),
+            global_path: None,
+            repo_exclude: build_matcher(&root, &rules_root.join(".git").join("info").join("exclude")),
+            sheaf_ignore: build_matcher(&root, &rules_root.join(".sheaf").join("ignore")),
+            dir_gitignores: HashMap::new(),
+            rule_files: Vec::new(),
+            known_dirs: Vec::new(),
+        };
+        state.register_rule_file(rules_root.join(".git").join("info").join("exclude"));
+        state.register_rule_file(rules_root.join(".sheaf").join("ignore"));
+        let mut c = Self {
+            root,
+            rules_root,
+            options: options.clone(),
+            state: RefCell::new(state),
+            invalidated: false,
+        };
+        c.set_global_excludes(gitconfig_excludes_path().as_deref());
+        c.invalidated = false;
         c
     }
 
@@ -293,6 +326,7 @@ impl Classifier {
         state.register_rule_file(root.join(".git").join("info").join("exclude"));
         state.register_rule_file(root.join(".sheaf").join("ignore"));
         Self {
+            rules_root: root.clone(),
             root,
             options: options.clone(),
             state: RefCell::new(state),
@@ -352,7 +386,7 @@ impl Classifier {
             return;
         }
         let mut st = self.state.borrow_mut();
-        st.invalidate(&self.root);
+        st.invalidate(&self.root, &self.rules_root);
         st.register_rule_file(path_abs.to_path_buf());
         self.invalidated = true;
     }
@@ -373,7 +407,7 @@ impl Classifier {
             }
         }
         if stale {
-            self.state.borrow_mut().invalidate(&self.root);
+            self.state.borrow_mut().invalidate(&self.root, &self.rules_root);
             self.invalidated = true;
         }
     }
@@ -409,7 +443,7 @@ impl Classifier {
             stale
         };
         if stale {
-            self.state.borrow_mut().invalidate(&self.root);
+            self.state.borrow_mut().invalidate(&self.root, &self.rules_root);
             self.invalidated = true;
         }
     }
@@ -548,8 +582,8 @@ impl Classifier {
 
     fn root_rule_candidates(&self) -> Vec<PathBuf> {
         let mut candidates = vec![
-            self.root.join(".git").join("info").join("exclude"),
-            self.root.join(".sheaf").join("ignore"),
+            self.rules_root.join(".git").join("info").join("exclude"),
+            self.rules_root.join(".sheaf").join("ignore"),
             self.root.join(".gitignore"),
         ];
         let st = self.state.borrow();

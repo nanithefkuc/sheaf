@@ -107,6 +107,16 @@ pub enum BackendChoice {
 /// Idle poll budget for the watcher backend; control requests wait at most
 /// one cycle plus handler time (far inside the protocol deadline).
 const IDLE_POLL: Duration = Duration::from_millis(20);
+/// Relaxed poll budget on Linux Watcher mode when `inotify_fd` is multiplexed
+/// in `poll(2)` and there are no pending events, deadlines, or active git ops.
+#[cfg(target_os = "linux")]
+const WATCHER_IDLE_POLL: Duration = Duration::from_millis(500);
+/// Git observer poll cadence when a Git operation is active or paused.
+const GIT_POLL_ACTIVE: Duration = Duration::from_millis(50);
+/// Git observer poll cadence while Git is idle.
+const GIT_POLL_IDLE: Duration = Duration::from_millis(500);
+/// Number of `(view, file)` pairs warmed per idle tick during cold trigram build.
+const TRIGRAM_WARMUP_BATCH: usize = 64;
 /// Sleep budget while the FUSE backend drives captures through the sink.
 #[cfg(target_os = "linux")]
 const FUSE_IDLE: Duration = Duration::from_millis(5);
@@ -120,6 +130,93 @@ const MEM_TRIM_INTERVAL: Duration = Duration::from_secs(30);
 /// Maximum number of hot `FugueTree`s retained in RAM between maintenance
 /// ticks; cold files re-hydrate from `(FileDag, BlobStore)` on demand.
 const MAX_RESIDENT_TREES: usize = 64;
+/// Initial exponential backoff after a capture backend poll failure.
+const POLL_RETRY_INITIAL_MS: u64 = 50;
+/// Maximum exponential backoff cap between failing capture backend poll retries.
+const POLL_RETRY_MAX_MS: u64 = 5_000;
+/// Minimum interval between repeated capture poll failure error logs.
+const POLL_RETRY_LOG_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Decision returned by [`PollRetryBackoff::on_failure`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PollFailureDecision {
+    pub(crate) streak: u32,
+    pub(crate) backoff_ms: u64,
+    pub(crate) should_log: bool,
+    pub(crate) suppressed: u64,
+}
+
+/// Non-blocking exponential backoff (`50 ms -> 5 s`, reset on success) and
+/// 30 s error log rate-limiter for failing capture backend polls.
+///
+/// Mirrors the FUSE reconcile loop's outbox drain backoff so a wedged capture
+/// sink or `commit_uncertain` latch neither spins the watcher nor floods
+/// `sheafd.log`, while keeping the control socket immediately responsive.
+#[derive(Debug, Default)]
+pub(crate) struct PollRetryBackoff {
+    streak: u32,
+    backoff_ms: u64,
+    next_retry: Option<Instant>,
+    last_log: Option<Instant>,
+    suppressed_logs: u64,
+}
+
+impl PollRetryBackoff {
+    /// Returns `true` when no backoff is active or the retry deadline has elapsed.
+    pub(crate) fn is_due(&self, now: Instant) -> bool {
+        self.next_retry.is_none_or(|t| now >= t)
+    }
+
+    /// Returns `true` while waiting for a scheduled retry deadline.
+    pub(crate) fn is_backing_off(&self, now: Instant) -> bool {
+        !self.is_due(now)
+    }
+
+    /// Time remaining until the next retry attempt, if a backoff window is active.
+    pub(crate) fn remaining(&self, now: Instant) -> Option<Duration> {
+        self.next_retry.map(|t| t.saturating_duration_since(now))
+    }
+
+    /// Resets backoff and log suppression after a successful poll or recovery action.
+    pub(crate) fn on_success(&mut self) {
+        self.streak = 0;
+        self.backoff_ms = 0;
+        self.next_retry = None;
+        self.last_log = None;
+        self.suppressed_logs = 0;
+    }
+
+    /// Records a poll failure at `now`, schedules the next exponential retry
+    /// deadline, and returns whether an error log should be emitted now.
+    pub(crate) fn on_failure(&mut self, now: Instant) -> PollFailureDecision {
+        self.streak = self.streak.saturating_add(1);
+        self.backoff_ms = if self.backoff_ms == 0 {
+            POLL_RETRY_INITIAL_MS
+        } else {
+            self.backoff_ms
+                .saturating_mul(2)
+                .min(POLL_RETRY_MAX_MS)
+        };
+        self.next_retry = Some(now + Duration::from_millis(self.backoff_ms));
+        let (should_log, suppressed) = match self.last_log {
+            Some(prev) if now.duration_since(prev) < POLL_RETRY_LOG_INTERVAL => {
+                self.suppressed_logs = self.suppressed_logs.saturating_add(1);
+                (false, 0)
+            }
+            _ => {
+                let suppressed = std::mem::take(&mut self.suppressed_logs);
+                self.last_log = Some(now);
+                (true, suppressed)
+            }
+        };
+        PollFailureDecision {
+            streak: self.streak,
+            backoff_ms: self.backoff_ms,
+            should_log,
+            suppressed,
+        }
+    }
+}
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub(crate) fn trim_allocator() {
@@ -358,6 +455,11 @@ pub struct Runtime {
     reuse_window_ms: u64,
     /// Derived, WAL-rebuildable trigram index for `sheaf grep` (§5.3).
     pub(crate) trigram_index: crate::grep::TrigramIndex,
+    /// Tracks whether `trigram_index` has unsaved in-memory updates.
+    pub(crate) trigram_dirty: bool,
+    /// Incremental cold-build cursor: `(generation_id, target_lsn, pairs, next_idx)`.
+    trigram_warmup_cursor:
+        Option<(u64, u64, Vec<(sheaf_core::ids::ViewId, sheaf_core::ids::FileId)>, usize)>,
     /// Direct `gitdir` observer & state machine (§5.4).
     pub(crate) git: crate::git_interop::GitObserver,
     /// §4.7 editor-reported unsaved dirty buffers (hazard check on mutations).
@@ -369,19 +471,46 @@ pub struct Runtime {
     /// External stream subscriber presence flag (used while `server` is detached or under `hub.rs`).
     pub(crate) external_stream_active: bool,
     pending_stream_events: Vec<StreamEvent>,
+    last_health: StoreHealthSnapshot,
     cached_last_lsn: u64,
     cached_open_conflicts: usize,
     cached_active_views: Vec<String>,
+    cached_summary_wal_len: usize,
     opgroup_window_ms: u64,
     opgroups_active_deadline_ms: Option<u64>,
     last_git_poll: Instant,
     last_mem_trim: Instant,
+    pub(crate) poll_retry: PollRetryBackoff,
     server: Option<ControlServer>,
     lock: Option<WriterLock>,
     shutdown: Arc<AtomicBool>,
     #[cfg(target_os = "linux")]
     marker: PathBuf,
     started: Instant,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StoreHealthSnapshot {
+    backend: &'static str,
+    commit_uncertain: bool,
+    pending_events: usize,
+    poll_backing_off: bool,
+}
+
+/// Durable commits recorded in the WAL beyond a caller-supplied record cursor,
+/// used to fold the startup recovery commits that [`Store::open`] performs
+/// during [`Runtime::ensure_store_loaded`] into a reconcile result whose own
+/// accounting only starts after the load.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RecoveryCommitSummary {
+    /// Durable `last_lsn` observed before the store was (re)opened.
+    pub lsn_before: u64,
+    /// Number of durable transactions appended (`TxnCommit` records).
+    pub commits: u64,
+    /// Committed sheet ids in WAL order.
+    pub committed_sheets: Vec<u64>,
+    /// Confirmed OpGroup ids in WAL order.
+    pub committed_op_groups: Vec<u64>,
 }
 
 #[derive(Default)]
@@ -474,6 +603,12 @@ pub struct FuseState {
     pub backing_fd: BackingFd,
     /// Backing identity reported by `status` (inode of the retained fd).
     pub backing_ino: u64,
+    /// Buffered FUSE capture deliveries awaiting the `storage.batch_ms`
+    /// group-commit flush deadline (anchored to the first queued delivery).
+    pub group_queue: Vec<CaptureDelivery>,
+    pub group_deadline: Option<Instant>,
+    pub group_events: usize,
+    pub group_bytes: u64,
 }
 
 /// A safely retained backing directory fd, opened before the mount and
@@ -562,6 +697,16 @@ impl Runtime {
             )));
         }
         install_signal_handlers();
+        if let Some(seccomp) = sheaf_protocol::current_seccomp_status() {
+            if seccomp.mode == 2 {
+                tracing::warn!(
+                    seccomp_mode = seccomp.mode,
+                    no_new_privs = seccomp.no_new_privs,
+                    seccomp_filters = ?seccomp.filters,
+                    "sheafd started inside a Linux seccomp filter sandbox; watching/mounting/detaching may be restricted"
+                );
+            }
+        }
         let root = root.canonicalize().map_err(|err| DaemonError::NotEnrolled {
             path: root.clone(),
             reason: format!("root is not accessible: {err}"),
@@ -658,19 +803,29 @@ impl Runtime {
             reuse: PathReuseTable::default(),
             reuse_window_ms,
             trigram_index,
+            trigram_dirty: false,
+            trigram_warmup_cursor: None,
             git,
             dirty_buffers: crate::editor::DirtyBufferRegistry::default(),
             view_leases,
             attribution_lease,
             external_stream_active: false,
             pending_stream_events: Vec::new(),
+            last_health: StoreHealthSnapshot {
+                backend: "watcher",
+                commit_uncertain: false,
+                pending_events: 0,
+                poll_backing_off: false,
+            },
             cached_last_lsn: 0,
             cached_open_conflicts: 0,
             cached_active_views: Vec::new(),
+            cached_summary_wal_len: usize::MAX,
             opgroup_window_ms,
             opgroups_active_deadline_ms: None,
             last_git_poll: Instant::now(),
             last_mem_trim: Instant::now(),
+            poll_retry: PollRetryBackoff::default(),
             server,
             lock: Some(lock),
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -767,7 +922,108 @@ impl Runtime {
         }
     }
 
-    /// Returns `true` if any active View currently holds a non-expired lease.
+    /// Returns the active capture backend name (safe on both loaded and armed stores).
+    pub fn backend_name(&self) -> &'static str {
+        match self.backend {
+            Backend::Watcher(_) => "watcher",
+            #[cfg(target_os = "linux")]
+            Backend::Fuse(_) => "fuse",
+            #[cfg(windows)]
+            Backend::WinFsp(_) => "winfsp",
+            #[cfg(windows)]
+            Backend::Transitioning => "transitioning",
+        }
+    }
+
+    /// Number of retained uncommitted capture events plus unsettled watcher
+    /// work (safe on loaded and armed stores). Mirrors the `reconcile`
+    /// result's `pending_events` accounting so LSN snapshots cannot report a
+    /// settled-looking store while the watcher still holds pending work.
+    pub fn pending_events_count(&self) -> usize {
+        self.pending.len() + self.watcher_pending_count()
+    }
+
+    /// Number of durable WAL records: the live length while the store is
+    /// loaded, otherwise the summary length cached at the last unload
+    /// (`ArmedWatch`). Safe on loaded and armed stores.
+    pub(crate) fn wal_record_count(&self) -> usize {
+        match &self.store {
+            Some(store) => store.records().len(),
+            None => self.cached_summary_wal_len,
+        }
+    }
+
+    /// Summarizes the durable commits recorded in the WAL beyond
+    /// `records_before_len`, together with the pre-load `lsn_before` supplied
+    /// by the caller. Returns `None` when the store is not loaded or no
+    /// records were appended beyond the cursor.
+    pub(crate) fn committed_summary_since(
+        &self,
+        records_before_len: usize,
+        lsn_before: u64,
+    ) -> Option<RecoveryCommitSummary> {
+        let records = self.store.as_ref()?.records();
+        if records.len() <= records_before_len {
+            return None;
+        }
+        let mut summary = RecoveryCommitSummary {
+            lsn_before,
+            ..RecoveryCommitSummary::default()
+        };
+        for entry in &records[records_before_len..] {
+            match &entry.record {
+                Record::Sheet(sheet) => summary.committed_sheets.push(sheet.id),
+                Record::OpGroup { group, .. } => summary.committed_op_groups.push(*group),
+                Record::TxnCommit { .. } => summary.commits += 1,
+                _ => {}
+            }
+        }
+        Some(summary)
+    }
+
+    /// Total number of dirty editor buffer paths currently registered.
+    pub fn dirty_buffers_count(&self) -> usize {
+        self.dirty_buffers.len()
+    }
+
+    /// Whether the fatal `commit_uncertain` latch is set.
+    pub fn commit_uncertain(&self) -> bool {
+        self.stats.commit_uncertain
+    }
+
+    fn current_health_snapshot(&self, now: Instant) -> StoreHealthSnapshot {
+        StoreHealthSnapshot {
+            backend: self.backend_name(),
+            commit_uncertain: self.stats.commit_uncertain,
+            pending_events: self.pending.len(),
+            poll_backing_off: self.poll_retry.is_backing_off(now),
+        }
+    }
+
+    /// Emits a `store_health_changed` stream event (`lsn: None`) whenever the
+    /// daemon's store health snapshot transitions.
+    pub(crate) fn maybe_emit_health_change(&mut self) {
+        let now = Instant::now();
+        let next = self.current_health_snapshot(now);
+        if next == self.last_health {
+            return;
+        }
+        let prev = std::mem::replace(&mut self.last_health, next.clone());
+        self.emit_stream_event("store_health_changed", None, || {
+            serde_json::json!({
+                "backend": next.backend,
+                "commit_uncertain": next.commit_uncertain,
+                "pending_events": next.pending_events,
+                "poll_backing_off": next.poll_backing_off,
+                "previous_backend": prev.backend,
+                "previous_commit_uncertain": prev.commit_uncertain,
+                "previous_pending_events": prev.pending_events,
+                "previous_poll_backing_off": prev.poll_backing_off,
+            })
+        });
+    }
+
+    /// Returns `true` if any active View currently holds a non-expired owner or worker lease.
     pub fn has_active_view_leases(&self) -> bool {
         let now = Instant::now();
         match &self.store {
@@ -777,11 +1033,13 @@ impl Runtime {
                     self.view_leases
                         .inspect(name, now)
                         .is_some_and(|lease| !lease.expired)
+                        || self.view_leases.has_active_worker_lease(name, now)
                 }),
             None => self.cached_active_views.iter().any(|name| {
                 self.view_leases
                     .inspect(name, now)
                     .is_some_and(|lease| !lease.expired)
+                    || self.view_leases.has_active_worker_lease(name, now)
             }),
         }
     }
@@ -804,9 +1062,13 @@ impl Runtime {
     }
 
     /// Refreshes cached summary fields (`cached_last_lsn`, `cached_open_conflicts`,
-    /// `cached_active_views`) from the currently loaded store.
+    /// `cached_active_views`) from the currently loaded store when the WAL length changed.
     pub(crate) fn refresh_cached_store_summary(&mut self) {
         if let Some(ref store) = self.store {
+            let wal_len = store.records().len();
+            if wal_len == self.cached_summary_wal_len {
+                return;
+            }
             self.cached_last_lsn = store.timeline().last_lsn();
             self.cached_open_conflicts = store
                 .timeline()
@@ -816,7 +1078,156 @@ impl Runtime {
             self.cached_active_views = crate::view_mgr::active_views(store.records())
                 .into_keys()
                 .collect();
+            self.cached_summary_wal_len = wal_len;
         }
+    }
+
+    pub(crate) fn is_git_idle(&self) -> bool {
+        self.git.state_name() == "idle"
+    }
+
+    pub(crate) fn git_poll_interval(&self) -> Duration {
+        if self.is_git_idle() && !self.has_active_attribution_lease() {
+            GIT_POLL_IDLE
+        } else {
+            GIT_POLL_ACTIVE
+        }
+    }
+
+    pub(crate) fn trigram_index_path(&self) -> PathBuf {
+        self.root
+            .join(".sheaf")
+            .join("derived")
+            .join("index")
+            .join("trigrams.idx")
+    }
+
+    pub(crate) fn save_trigram_index_if_dirty(&mut self) {
+        if self.trigram_dirty && self.trigram_index.indexed_lsn > 0 {
+            let idx_path = self.trigram_index_path();
+            if self.trigram_index.save(&idx_path).is_ok() {
+                self.trigram_dirty = false;
+            }
+        }
+    }
+
+    pub(crate) fn clear_trigram_warmup_cursor(&mut self) {
+        self.trigram_warmup_cursor = None;
+    }
+
+    /// Advances trigram indexing during idle ticks without blocking the control loop:
+    /// - If the index is already warm (`indexed_lsn > 0`) and lags either the
+    ///   timeline state LSN or the WAL cursor (metadata batches such as
+    ///   historical ViewSpawn), runs an incremental O(delta) sync and marks it
+    ///   dirty.
+    /// - If cold (`indexed_lsn == 0`) with existing WAL records, builds at most
+    ///   [`TRIGRAM_WARMUP_BATCH`] pairs per tick and persists once complete.
+    ///   The cold build claims the current WAL tail up front (pairs resolve
+    ///   postings from the live timeline, which already reflects it) and
+    ///   catches up later frames at the completion stamp, so a historical
+    ///   spawn mid-warm-up is never skipped.
+    pub(crate) fn step_trigram_warmup(&mut self) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        let gen_id = store.generation().id;
+        let timeline = store.timeline();
+        let target_lsn = timeline.last_lsn();
+        let wal_tail = store.records().last().map(|r| r.lsn).unwrap_or(0);
+        if self.trigram_index.generation_id != gen_id
+            || self.trigram_index.indexed_lsn > target_lsn
+            || self.trigram_index.wal_cursor > wal_tail
+        {
+            self.trigram_index = crate::grep::TrigramIndex::new(gen_id);
+            self.trigram_dirty = false;
+            self.trigram_warmup_cursor = None;
+        }
+        if self.trigram_warmup_cursor.is_none() && self.trigram_index.indexed_lsn == 0 {
+            if store.records().is_empty() {
+                return;
+            }
+            let mut pairs = Vec::new();
+            for view in timeline.view_ids() {
+                for file in timeline.file_ids() {
+                    pairs.push((view, file));
+                }
+            }
+            if pairs.is_empty() {
+                self.trigram_index.indexed_lsn = target_lsn;
+                self.trigram_index.wal_cursor = wal_tail;
+                self.trigram_dirty = true;
+                self.save_trigram_index_if_dirty();
+                return;
+            }
+            // Claim the WAL tail now: the pairs below resolve every posting
+            // from the live timeline, which already includes every committed
+            // frame up to this position.
+            self.trigram_index.wal_cursor = wal_tail;
+            self.trigram_warmup_cursor = Some((gen_id, target_lsn, pairs, 0));
+        }
+        // Catch up frames appended since the claim (committed plans, new
+        // Sheets, and metadata batches) while the pair build is in flight.
+        if self.trigram_index.wal_cursor < wal_tail {
+            if !self
+                .trigram_index
+                .sync_wal_delta(gen_id, timeline, store.records(), store.blobs())
+            {
+                // A history rewrite triggered a full rebuild; the index is
+                // warm and the pair cursor is moot.
+                self.trigram_dirty = true;
+                self.trigram_warmup_cursor = None;
+                self.save_trigram_index_if_dirty();
+                return;
+            }
+            self.trigram_dirty = true;
+        }
+        if self.trigram_index.indexed_lsn > 0 {
+            // Warm (e.g. a demand-path sync rebuilt the index while pairs
+            // were in flight): the pair cursor is moot.
+            self.trigram_warmup_cursor = None;
+            return;
+        }
+        let finished = if let Some((cur_gen, _, pairs, next_idx)) = &mut self.trigram_warmup_cursor
+        {
+            if *cur_gen != gen_id {
+                self.trigram_warmup_cursor = None;
+                return;
+            }
+            let end = (*next_idx + TRIGRAM_WARMUP_BATCH).min(pairs.len());
+            for &(view, file) in &pairs[*next_idx..end] {
+                self.trigram_index
+                    .index_pair_for_warmup(timeline, view, file, store.blobs());
+            }
+            *next_idx = end;
+            *next_idx >= pairs.len()
+        } else {
+            false
+        };
+        if finished || self.trigram_warmup_cursor.is_some() {
+            // Pairs were processed this tick (or the build just completed).
+            self.trigram_dirty = true;
+        }
+        if finished {
+            self.trigram_warmup_cursor = None;
+            // Stamp against the CURRENT timeline state: pairs reflect it as
+            // of their processing, and the delta above kept the WAL cursor
+            // current, so one final O(delta-since-claim) catch-up suffices.
+            self.trigram_index.indexed_lsn = timeline.last_lsn();
+            self.trigram_index.sync(gen_id, timeline, store.records(), store.blobs());
+            self.save_trigram_index_if_dirty();
+        }
+    }
+
+    pub(crate) fn has_trigram_work(&self) -> bool {
+        let Some(store) = self.store.as_ref() else {
+            return false;
+        };
+        if self.trigram_warmup_cursor.is_some() {
+            return true;
+        }
+        let wal_tail = store.records().last().map(|r| r.lsn).unwrap_or(0);
+        self.trigram_index.indexed_lsn != store.timeline().last_lsn()
+            || self.trigram_index.wal_cursor != wal_tail
     }
 
     fn note_opgroup_activity(&mut self) {
@@ -830,15 +1241,23 @@ impl Runtime {
         if self.store.is_some() {
             return Ok(());
         }
+        let before_load = self.cached_summary_wal_len;
         let store = Store::open(self.store_fs.clone(), self.root.clone())
             .map_err(|err| DaemonError::Store(err.to_string()))?;
         let gen_id = store.generation().id;
         let active_views = crate::view_mgr::active_views(store.records());
         self.view_leases
             .seed_from_annotations(store.timeline(), &active_views, Instant::now());
+        let idx_path = self.trigram_index_path();
         self.store = Some(store);
-        self.trigram_index = crate::grep::TrigramIndex::new(gen_id);
+        self.trigram_index = crate::grep::TrigramIndex::load(&idx_path, gen_id)
+            .unwrap_or_else(|| crate::grep::TrigramIndex::new(gen_id));
+        self.trigram_dirty = false;
+        self.trigram_warmup_cursor = None;
+        self.cached_summary_wal_len = usize::MAX;
         self.refresh_cached_store_summary();
+        // Store::open itself may capture edits while waking an armed root.
+        self.emit_wal_events_since_opt(Some(before_load));
         Ok(())
     }
 
@@ -859,8 +1278,11 @@ impl Runtime {
             return false;
         }
         self.refresh_cached_store_summary();
+        self.save_trigram_index_if_dirty();
         self.store = None;
         self.trigram_index = crate::grep::TrigramIndex::new(0);
+        self.trigram_dirty = false;
+        self.trigram_warmup_cursor = None;
         self.stats.secret_warnings.clear();
         trim_allocator();
         true
@@ -1062,12 +1484,17 @@ impl Runtime {
             return;
         }
         let records_before = self.stream_records_cursor();
-        self.git
+        let wal_len_before = self.store.as_ref().expect("store available").records().len();
+        let episode = self
+            .git
             .poll(self.store.as_mut().expect("store available"), 75);
         if self.git.state_name() != "idle" {
             self.attribution_lease.note_downgrade(None, "git_active");
         }
-        self.refresh_cached_store_summary();
+        let wal_len_after = self.store.as_ref().expect("store available").records().len();
+        if episode.is_some() || wal_len_after != wal_len_before {
+            self.refresh_cached_store_summary();
+        }
         self.emit_wal_events_since_opt(records_before);
     }
 
@@ -1075,6 +1502,9 @@ impl Runtime {
     where
         F: FnOnce(&mut WatcherBackend, &mut CaptureBridge<'_>) -> io::Result<()>,
     {
+        if self.has_active_attribution_lease() {
+            self.poll_git_state();
+        }
         let git_idle = self.git.state_name() == "idle";
         if !git_idle {
             self.attribution_lease.note_downgrade(None, "git_active");
@@ -1155,7 +1585,7 @@ impl Runtime {
             self.ensure_store_loaded()
                 .map_err(|err| io::Error::other(err.to_string()))?;
         }
-        if self.last_git_poll.elapsed() >= Duration::from_millis(50) {
+        if self.last_git_poll.elapsed() >= self.git_poll_interval() {
             self.last_git_poll = Instant::now();
             self.poll_git_state();
         }
@@ -1167,7 +1597,7 @@ impl Runtime {
                     backend.poll(effective_watcher_timeout, bridge)
                 })?;
             } else {
-                self.drain_fuse_sink();
+                self.drain_fuse_sink_opts(false);
             }
         }
         #[cfg(windows)]
@@ -1235,16 +1665,16 @@ impl Runtime {
                 tracing::debug!(evicted, "evicted cold fugue trees and trimmed heap");
             }
         }
+        self.maybe_emit_health_change();
         Ok(())
     }
 
     /// The main loop: serve control connections, process capture events, and
     /// complete pending unmounts, until shutdown.
     pub fn event_loop(&mut self) -> Result<(), DaemonError> {
-        let mut poll_streak = 0u32;
         while !self.shutdown.load(Ordering::SeqCst) && !signal_shutdown() {
-            // 0. Poll gitdir state machine periodically (~50ms cadence, §5.4).
-            if self.last_git_poll.elapsed() >= Duration::from_millis(50) {
+            // 0. Poll gitdir state machine periodically (50ms active / 500ms idle, §5.4).
+            if self.last_git_poll.elapsed() >= self.git_poll_interval() {
                 self.last_git_poll = Instant::now();
                 self.poll_git_state();
             }
@@ -1292,82 +1722,107 @@ impl Runtime {
                 break;
             }
             // 2. Process backend events.
-            #[cfg(unix)]
-            let mut capture_errored = false;
             let records_before = self.stream_records_cursor();
             #[cfg(target_os = "linux")]
             {
                 if matches!(self.backend, Backend::Watcher(_)) {
-                    match self.with_watcher_bridge(|backend, bridge| {
-                        backend.poll(Duration::ZERO, bridge)
-                    }) {
-                        Ok(()) => poll_streak = 0,
-                        Err(err) => {
-                            capture_errored = true;
-                            poll_streak += 1;
-                            tracing::error!(
-                                error = %err,
-                                streak = poll_streak,
-                                retained = self.pending.len(),
-                                "capture backend poll failed; events are retained"
-                            );
-                            std::thread::sleep(Duration::from_millis(100));
+                    let now = Instant::now();
+                    if self.poll_retry.is_due(now) {
+                        match self.with_watcher_bridge(|backend, bridge| {
+                            backend.poll(Duration::ZERO, bridge)
+                        }) {
+                            Ok(()) => self.poll_retry.on_success(),
+                            Err(err) => {
+                                let decision = self.poll_retry.on_failure(Instant::now());
+                                if decision.should_log {
+                                    tracing::error!(
+                                        error = %err,
+                                        streak = decision.streak,
+                                        backoff_ms = decision.backoff_ms,
+                                        suppressed = decision.suppressed,
+                                        retained = self.pending.len(),
+                                        "capture backend poll failed; events are retained"
+                                    );
+                                }
+                            }
                         }
                     }
                 } else {
-                    self.drain_fuse_sink();
+                    self.drain_fuse_sink_opts(false);
                 }
             }
             #[cfg(windows)]
             {
                 if matches!(self.backend, Backend::Watcher(_)) {
-                    match self.with_watcher_bridge(|backend, bridge| {
-                        backend.poll(IDLE_POLL, bridge)
-                    }) {
-                        Ok(()) => poll_streak = 0,
-                        Err(err) => {
-                            poll_streak += 1;
-                            tracing::error!(
-                                error = %err,
-                                streak = poll_streak,
-                                retained = self.pending.len(),
-                                "capture backend poll failed; events are retained"
-                            );
-                            std::thread::sleep(Duration::from_millis(100));
+                    let now = Instant::now();
+                    if self.poll_retry.is_due(now) {
+                        match self.with_watcher_bridge(|backend, bridge| {
+                            backend.poll(IDLE_POLL, bridge)
+                        }) {
+                            Ok(()) => self.poll_retry.on_success(),
+                            Err(err) => {
+                                let decision = self.poll_retry.on_failure(Instant::now());
+                                if decision.should_log {
+                                    tracing::error!(
+                                        error = %err,
+                                        streak = decision.streak,
+                                        backoff_ms = decision.backoff_ms,
+                                        suppressed = decision.suppressed,
+                                        retained = self.pending.len(),
+                                        "capture backend poll failed; events are retained"
+                                    );
+                                }
+                            }
                         }
+                    } else if let Some(rem) = self.poll_retry.remaining(now) {
+                        std::thread::sleep(rem.min(IDLE_POLL));
                     }
                 } else if matches!(self.backend, Backend::WinFsp(_)) {
                     self.drain_winfsp_sink();
-                    match self.poll_winfsp_backing_watcher(Duration::from_millis(5)) {
-                        Ok(()) => poll_streak = 0,
-                        Err(err) => {
-                            poll_streak += 1;
-                            tracing::error!(
-                                error = %err,
-                                streak = poll_streak,
-                                retained = self.pending.len(),
-                                "winfsp backing watcher poll failed; events are retained"
-                            );
-                            std::thread::sleep(Duration::from_millis(100));
+                    let now = Instant::now();
+                    if self.poll_retry.is_due(now) {
+                        match self.poll_winfsp_backing_watcher(Duration::from_millis(5)) {
+                            Ok(()) => self.poll_retry.on_success(),
+                            Err(err) => {
+                                let decision = self.poll_retry.on_failure(Instant::now());
+                                if decision.should_log {
+                                    tracing::error!(
+                                        error = %err,
+                                        streak = decision.streak,
+                                        backoff_ms = decision.backoff_ms,
+                                        suppressed = decision.suppressed,
+                                        retained = self.pending.len(),
+                                        "winfsp backing watcher poll failed; events are retained"
+                                    );
+                                }
+                            }
                         }
+                    } else if let Some(rem) = self.poll_retry.remaining(now) {
+                        std::thread::sleep(rem.min(Duration::from_millis(5)));
                     }
                 }
             }
             #[cfg(not(any(target_os = "linux", windows)))]
             {
-                match self.with_watcher_bridge(|backend, bridge| backend.poll(Duration::ZERO, bridge))
-                {
-                    Ok(()) => poll_streak = 0,
-                    Err(err) => {
-                        capture_errored = true;
-                        poll_streak += 1;
-                        tracing::error!(
-                            error = %err,
-                            streak = poll_streak,
-                            retained = self.pending.len(),
-                            "capture backend poll failed; events are retained"
-                        );
-                        std::thread::sleep(Duration::from_millis(100));
+                let now = Instant::now();
+                if self.poll_retry.is_due(now) {
+                    match self
+                        .with_watcher_bridge(|backend, bridge| backend.poll(Duration::ZERO, bridge))
+                    {
+                        Ok(()) => self.poll_retry.on_success(),
+                        Err(err) => {
+                            let decision = self.poll_retry.on_failure(Instant::now());
+                            if decision.should_log {
+                                tracing::error!(
+                                    error = %err,
+                                    streak = decision.streak,
+                                    backoff_ms = decision.backoff_ms,
+                                    suppressed = decision.suppressed,
+                                    retained = self.pending.len(),
+                                    "capture backend poll failed; events are retained"
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -1420,9 +1875,14 @@ impl Runtime {
                     tracing::debug!(evicted, "evicted cold fugue trees and trimmed heap");
                 }
             }
-            // 3. Complete a pending unmount (down/shutdown async path).
+            // 3. Complete a pending unmount (down/shutdown async path) and advance
+            //    bounded trigram index warm-up / incremental sync.
+            if self.store.is_some() {
+                self.step_trigram_warmup();
+            }
             #[cfg(target_os = "linux")]
             self.check_unmount_complete();
+            self.maybe_emit_health_change();
             // Flush any stream events emitted during capture/maintenance before sleeping.
             #[cfg(unix)]
             {
@@ -1436,8 +1896,7 @@ impl Runtime {
             }
             // 4. Multiplexed wait across control listener, active clients, and inotify.
             #[cfg(unix)]
-            if !capture_errored
-                && !self.shutdown.load(Ordering::SeqCst)
+            if !self.shutdown.load(Ordering::SeqCst)
                 && !signal_shutdown()
                 && !self
                     .server
@@ -1455,6 +1914,8 @@ impl Runtime {
         let Some(server) = self.server.as_ref() else {
             return;
         };
+        let now = Instant::now();
+        let backing_off = self.poll_retry.is_backing_off(now);
         let client_fds = server.client_poll_fds();
         let mut fds = Vec::with_capacity(2 + client_fds.len());
         fds.push(libc::pollfd {
@@ -1462,13 +1923,17 @@ impl Runtime {
             events: libc::POLLIN,
             revents: 0,
         });
+        // Omit inotify_fd while capture polling is backed off so unread kernel
+        // events cannot spin `poll(2)` at 100% CPU before the retry deadline.
         #[cfg(target_os = "linux")]
-        if let Backend::Watcher(ref w) = self.backend {
-            fds.push(libc::pollfd {
-                fd: w.inotify_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            });
+        if !backing_off {
+            if let Backend::Watcher(ref w) = self.backend {
+                fds.push(libc::pollfd {
+                    fd: w.inotify_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
         }
         for (fd, events) in client_fds {
             fds.push(libc::pollfd {
@@ -1477,12 +1942,20 @@ impl Runtime {
                 revents: 0,
             });
         }
-        let now = Instant::now();
         let mut wait = {
             #[cfg(target_os = "linux")]
             {
                 if matches!(self.backend, Backend::Watcher(_)) {
-                    IDLE_POLL
+                    let truly_idle = !backing_off
+                        && self.watcher_pending_count() == 0
+                        && self.pending.is_empty()
+                        && self.is_git_idle()
+                        && self.opgroups_active_deadline_ms.is_none();
+                    if truly_idle {
+                        WATCHER_IDLE_POLL
+                    } else {
+                        IDLE_POLL
+                    }
                 } else {
                     FUSE_IDLE
                 }
@@ -1492,9 +1965,19 @@ impl Runtime {
                 IDLE_POLL
             }
         };
-        let git_rem =
-            Duration::from_millis(50).saturating_sub(now.saturating_duration_since(self.last_git_poll));
+        if self.has_trigram_work() {
+            wait = wait.min(IDLE_POLL);
+        }
+        if let Some(retry_wait) = self.poll_retry.remaining(now) {
+            wait = wait.min(retry_wait);
+        }
+        let git_rem = self
+            .git_poll_interval()
+            .saturating_sub(now.saturating_duration_since(self.last_git_poll));
         wait = wait.min(git_rem);
+        let trim_rem =
+            MEM_TRIM_INTERVAL.saturating_sub(now.saturating_duration_since(self.last_mem_trim));
+        wait = wait.min(trim_rem);
         if let Some(ctrl_wait) = server.next_poll_timeout(now) {
             wait = wait.min(ctrl_wait);
         }
@@ -1506,6 +1989,11 @@ impl Runtime {
     /// Shutdown cleanup: unmount (lazy fallback), remove the marker and the
     /// socket, release the lock.
     pub fn finish(mut self) {
+        if let Some(ring) = self.watcher_ring_mut() {
+            if let Err(err) = ring.flush_all() {
+                tracing::error!(error = %err, "failed to flush volatile recovery ring at shutdown");
+            }
+        }
         #[cfg(target_os = "linux")]
         {
             // Ordinary shutdown: stop and reap ONLY the owned watchdog child
@@ -1524,6 +2012,7 @@ impl Runtime {
         // §4.4: drive grouping to completion at shutdown (confirmed windows
         // persist; dissolved ones leave ordinary per-save Sheets).
         self.flush_opgroups(true);
+        self.save_trigram_index_if_dirty();
         #[cfg(target_os = "linux")]
         {
             let handle = match &mut self.backend {
@@ -1601,71 +2090,201 @@ impl Runtime {
         tracing::info!("daemon stopped");
     }
 
-    /// Drains queued FUSE capture deliveries, committing each one before its
-    /// worker thread is released, recording §4.4 grouping, and feeding the
-    /// mount's projection tracking (§4.6) for every successful commit.
+    /// Drains queued FUSE capture deliveries with immediate flush (`force_flush = true`).
     #[cfg(target_os = "linux")]
     pub(crate) fn drain_fuse_sink(&mut self) {
-        let Backend::Fuse(state) = &mut self.backend else {
-            return;
+        self.drain_fuse_sink_opts(true);
+    }
+
+    /// Drains queued FUSE capture deliveries, optionally buffering up to
+    /// `storage.batch_ms` / `max_group_events` / `max_group_bytes` (anchored
+    /// to the first queued delivery) before running ONE shared WAL + HIGHWATER
+    /// durability barrier and replying to every delivery ONLY after `sync()`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn drain_fuse_sink_opts(&mut self, force_flush: bool) {
+        let (fsync_always, batch_ms, max_events, max_bytes) = {
+            let cfg = &self.store.as_ref().expect("store available").config().storage;
+            (
+                cfg.fsync == "always",
+                cfg.batch_ms,
+                cfg.max_group_events,
+                cfg.max_group_bytes,
+            )
         };
-        // Collect every queued delivery first: processing borrows the store
-        // fields, and the loop must not hold a borrow of the backend state.
         let deliveries: Vec<CaptureDelivery> = {
-            let mut out = Vec::new();
+            let Backend::Fuse(state) = &mut self.backend else {
+                return;
+            };
             while let Ok(delivery) = state.sink_rx.try_recv() {
-                out.push(delivery);
-            }
-            out
-        };
-        for CaptureDelivery { event, reply } in deliveries {
-            // §4.6: feedback paths + writer session, extracted before the
-            // event moves into processing (a rename reports both ends).
-            let feedback = event_feedback_paths(&event);
-            let has_session = event_has_session(&event);
-            let commits_before = self.stats.commits;
-            let now = now_ms();
-            let mut drive = OpGroupDrive {
-                tracker: &mut self.opgroups,
-                now_ms: now,
-            };
-            let mut reuse = ReuseDrive {
-                table: &mut self.reuse,
-                window_ms: self.reuse_window_ms,
-                now_ms: now,
-            };
-            let result = process_event(
-                self.store.as_mut().expect("store available"),
-                &mut self.stats,
-                &mut self.pending,
-                event,
-                Some(&mut drive),
-                Some(&mut reuse),
-            );
-            if result.is_ok() {
-                if has_session && self.stats.commits > commits_before {
-                    self.note_opgroup_activity();
+                if state.group_queue.is_empty() && !fsync_always && batch_ms > 0 {
+                    state.group_deadline = Some(Instant::now() + Duration::from_millis(batch_ms));
                 }
-                self.refresh_cached_store_summary();
-                // §4.6: successful capture commits feed the mount's
-                // projection tracking (real hook; FUSE mode only). After a
-                // durable commit, feedback failure is explicit/fail closed —
-                // never another hidden success: the reply is Err and the
-                // worker retains the event (its contract) and retries.
+                let del_events = delivery.events.len();
+                let del_bytes: u64 = delivery
+                    .events
+                    .iter()
+                    .map(|e| match e {
+                        CaptureEvent::Upsert { bytes, .. } => bytes.len() as u64,
+                        _ => 256,
+                    })
+                    .sum();
+                state.group_events = state.group_events.saturating_add(del_events);
+                state.group_bytes = state.group_bytes.saturating_add(del_bytes);
+                state.group_queue.push(delivery);
+            }
+            if state.group_queue.is_empty() {
+                return;
+            }
+            let due = force_flush
+                || fsync_always
+                || batch_ms == 0
+                || state.group_events >= max_events
+                || state.group_bytes >= max_bytes
+                || state
+                    .group_deadline
+                    .is_none_or(|deadline| Instant::now() >= deadline);
+            if !due {
+                return;
+            }
+            state.group_deadline = None;
+            state.group_events = 0;
+            state.group_bytes = 0;
+            std::mem::take(&mut state.group_queue)
+        };
+
+        let total_events: usize = deliveries.iter().map(|d| d.events.len()).sum();
+        let use_group = !fsync_always && total_events > 1;
+        if use_group {
+            self.store
+                .as_mut()
+                .expect("store available")
+                .set_capture_group_mode(true);
+        }
+
+        // Process deliveries sequentially against the working timeline, holding
+        // back replies until the shared WAL sync barrier succeeds.
+        struct StagedDelivery {
+            reply: mpsc::Sender<sheaf_capture::BatchDeliveryResult>,
+            acked: usize,
+            error: Option<io::Error>,
+            feedback: Vec<(PathBuf, Option<String>)>,
+            has_session: bool,
+        }
+
+        let commits_before = self.stats.commits;
+        let mut staged: Vec<StagedDelivery> = Vec::with_capacity(deliveries.len());
+        let mut halted = false;
+
+        for CaptureDelivery { events, reply } in deliveries {
+            if halted {
+                let _ = reply.send(sheaf_capture::BatchDeliveryResult::partial(
+                    0,
+                    io::Error::other("earlier capture delivery in batch failed"),
+                ));
+                continue;
+            }
+            let mut acked = 0usize;
+            let mut delivery_err: Option<io::Error> = None;
+            let mut feedback_all: Vec<(PathBuf, Option<String>)> = Vec::new();
+            let mut any_session = false;
+            for event in events {
+                let feedback = event_feedback_paths(&event);
+                if event_has_session(&event) {
+                    any_session = true;
+                }
+                let now = now_ms();
+                let mut drive = OpGroupDrive {
+                    tracker: &mut self.opgroups,
+                    now_ms: now,
+                };
+                let mut reuse = ReuseDrive {
+                    table: &mut self.reuse,
+                    window_ms: self.reuse_window_ms,
+                    now_ms: now,
+                };
+                match process_event(
+                    self.store.as_mut().expect("store available"),
+                    &mut self.stats,
+                    &mut self.pending,
+                    event,
+                    Some(&mut drive),
+                    Some(&mut reuse),
+                ) {
+                    Ok(()) => {
+                        acked += 1;
+                        feedback_all.extend(feedback);
+                    }
+                    Err(err) => {
+                        delivery_err = Some(err);
+                        halted = true;
+                        break;
+                    }
+                }
+            }
+            staged.push(StagedDelivery {
+                reply,
+                acked,
+                error: delivery_err,
+                feedback: feedback_all,
+                has_session: any_session,
+            });
+        }
+
+        if use_group {
+            let store = self.store.as_mut().expect("store available");
+            store.set_capture_group_mode(false);
+            if let Err(flush_err) = store.flush_group_commit() {
+                self.stats.commit_uncertain = true;
+                tracing::error!(
+                    error = %flush_err,
+                    "FUSE group commit flush failed; mutations halted under the lock"
+                );
+                let msg = format!("group commit flush failed: {flush_err}");
+                for item in staged {
+                    let _ = item.reply.send(sheaf_capture::BatchDeliveryResult::partial(
+                        0,
+                        io::Error::other(msg.clone()),
+                    ));
+                }
+                return;
+            }
+        }
+
+        // WAL barrier is now durable: update summaries, send projection
+        // feedback, and acknowledge every committed prefix.
+        let any_committed = self.stats.commits > commits_before;
+        if any_committed {
+            self.refresh_cached_store_summary();
+        }
+        let mut any_session_committed = false;
+        for item in staged {
+            if item.acked > 0 {
+                if item.has_session {
+                    any_session_committed = true;
+                }
                 if let Err(err) = projection_entries_for_paths(
-                    &feedback,
+                    &item.feedback,
                     self.store.as_ref().expect("store available"),
                 )
-                    .and_then(|entries| self.note_projection_committed(&entries))
+                .and_then(|entries| self.note_projection_committed(&entries))
                 {
-                    let _ = reply.send(Err(io::Error::new(
-                        io::ErrorKind::Other,
-                        format!("projection feedback failed after durable commit: {err}"),
-                    )));
+                    let _ = item.reply.send(sheaf_capture::BatchDeliveryResult::partial(
+                        item.acked,
+                        io::Error::other(format!(
+                            "projection feedback failed after durable commit: {err}"
+                        )),
+                    ));
                     continue;
                 }
             }
-            let _ = reply.send(result);
+            let res = match item.error {
+                Some(err) => sheaf_capture::BatchDeliveryResult::partial(item.acked, err),
+                None => sheaf_capture::BatchDeliveryResult::ok(item.acked),
+            };
+            let _ = item.reply.send(res);
+        }
+        if any_session_committed && any_committed {
+            self.note_opgroup_activity();
         }
     }
 
@@ -1727,6 +2346,7 @@ impl Runtime {
         self.backend = Backend::Watcher(backend);
         self.with_watcher_bridge(|backend, bridge| backend.reconcile(bridge))
             .map_err(|err| DaemonError::Backend(format!("watcher reconciliation failed: {err}")))?;
+        self.maybe_emit_health_change();
         Ok(())
     }
 
@@ -1968,6 +2588,7 @@ impl Runtime {
         // §4.6: the mount starts from the committed state: seed projection
         // tracking with exact typed fingerprints (fail closed on failure).
         self.seed_projection_tracking()?;
+        self.maybe_emit_health_change();
         Ok(watchdog_pid)
     }
 
@@ -2064,6 +2685,9 @@ impl Runtime {
             .set_root(reopened.root().display().to_string());
         self.store = Some(reopened);
         self.trigram_index = crate::grep::TrigramIndex::new(gen_id);
+        self.trigram_dirty = false;
+        self.trigram_warmup_cursor = None;
+        self.cached_summary_wal_len = usize::MAX;
         self.stats.secret_warnings.clear();
         self.refresh_cached_store_summary();
         Ok(())
@@ -2092,6 +2716,7 @@ impl Runtime {
         let records_before = self.stream_records_cursor();
         self.with_watcher_bridge(|backend, bridge| backend.mutation_barrier(bridge))
             .map_err(|err| crate::error::io_error_to_rpc("capture reconciliation failed", err))?;
+        self.poll_retry.on_success();
         self.flush_opgroups(true);
         self.emit_wal_events_since_opt(records_before);
         Ok(())
@@ -2333,38 +2958,58 @@ impl Runtime {
             }
             out
         };
-        for CaptureDelivery { event, reply } in deliveries {
-            let feedback = event_feedback_paths(&event);
-            let has_session = event_has_session(&event);
+        for CaptureDelivery { events, reply } in deliveries {
+            let mut acked = 0usize;
+            let mut err_out = None;
+            let mut feedback_all = Vec::new();
+            let mut has_session = false;
             let commits_before = self.stats.commits;
-            let now = now_ms();
-            let mut drive = OpGroupDrive {
-                tracker: &mut self.opgroups,
-                now_ms: now,
+            for event in events {
+                let feedback = event_feedback_paths(&event);
+                if event_has_session(&event) {
+                    has_session = true;
+                }
+                let now = now_ms();
+                let mut drive = OpGroupDrive {
+                    tracker: &mut self.opgroups,
+                    now_ms: now,
+                };
+                let mut reuse = ReuseDrive {
+                    table: &mut self.reuse,
+                    window_ms: self.reuse_window_ms,
+                    now_ms: now,
+                };
+                match process_event(
+                    self.store.as_mut().expect("store available"),
+                    &mut self.stats,
+                    &mut self.pending,
+                    event,
+                    Some(&mut drive),
+                    Some(&mut reuse),
+                ) {
+                    Ok(()) => {
+                        acked += 1;
+                        feedback_all.extend(feedback);
+                    }
+                    Err(e) => {
+                        err_out = Some(e);
+                        break;
+                    }
+                }
+            }
+            let res = match err_out {
+                Some(e) => sheaf_capture::BatchDeliveryResult::partial(acked, e),
+                None => sheaf_capture::BatchDeliveryResult::ok(acked),
             };
-            let mut reuse = ReuseDrive {
-                table: &mut self.reuse,
-                window_ms: self.reuse_window_ms,
-                now_ms: now,
-            };
-            let result = process_event(
-                self.store.as_mut().expect("store available"),
-                &mut self.stats,
-                &mut self.pending,
-                event,
-                Some(&mut drive),
-                Some(&mut reuse),
-            );
-            let commit_ok = result.is_ok();
             // Always acknowledge durable commit result before projection feedback (Astra §7).
-            let _ = reply.send(result);
-            if commit_ok {
+            let _ = reply.send(res);
+            if acked > 0 {
                 if has_session && self.stats.commits > commits_before {
                     self.note_opgroup_activity();
                 }
                 self.refresh_cached_store_summary();
                 if let Err(err) = projection_entries_for_paths(
-                    &feedback,
+                    &feedback_all,
                     self.store.as_ref().expect("store available"),
                 )
                 .and_then(|entries| self.note_projection_committed(&entries))
@@ -2780,25 +3425,39 @@ impl Runtime {
                         while let Ok(del) = state.sink_rx.try_recv() {
                             drained.push(del);
                         }
-                        for CaptureDelivery { event, reply } in drained {
-                            let now = now_ms();
-                            let mut drive = OpGroupDrive {
-                                tracker: &mut self.opgroups,
-                                now_ms: now,
+                        for CaptureDelivery { events, reply } in drained {
+                            let mut acked = 0usize;
+                            let mut err_out = None;
+                            for event in events {
+                                let now = now_ms();
+                                let mut drive = OpGroupDrive {
+                                    tracker: &mut self.opgroups,
+                                    now_ms: now,
+                                };
+                                let mut reuse = ReuseDrive {
+                                    table: &mut self.reuse,
+                                    window_ms: self.reuse_window_ms,
+                                    now_ms: now,
+                                };
+                                match process_event(
+                                    self.store.as_mut().expect("store available"),
+                                    &mut self.stats,
+                                    &mut self.pending,
+                                    event,
+                                    Some(&mut drive),
+                                    Some(&mut reuse),
+                                ) {
+                                    Ok(()) => acked += 1,
+                                    Err(e) => {
+                                        err_out = Some(e);
+                                        break;
+                                    }
+                                }
+                            }
+                            let res = match err_out {
+                                Some(e) => sheaf_capture::BatchDeliveryResult::partial(acked, e),
+                                None => sheaf_capture::BatchDeliveryResult::ok(acked),
                             };
-                            let mut reuse = ReuseDrive {
-                                table: &mut self.reuse,
-                                window_ms: self.reuse_window_ms,
-                                now_ms: now,
-                            };
-                            let res = process_event(
-                                self.store.as_mut().expect("store available"),
-                                &mut self.stats,
-                                &mut self.pending,
-                                event,
-                                Some(&mut drive),
-                                Some(&mut reuse),
-                            );
                             let _ = reply.send(res);
                         }
                         std::thread::sleep(Duration::from_millis(1));
@@ -2809,25 +3468,39 @@ impl Runtime {
         }
 
         // Flush any remaining deliveries in sink_rx.
-        while let Ok(CaptureDelivery { event, reply }) = state.sink_rx.try_recv() {
-            let now = now_ms();
-            let mut drive = OpGroupDrive {
-                tracker: &mut self.opgroups,
-                now_ms: now,
+        while let Ok(CaptureDelivery { events, reply }) = state.sink_rx.try_recv() {
+            let mut acked = 0usize;
+            let mut err_out = None;
+            for event in events {
+                let now = now_ms();
+                let mut drive = OpGroupDrive {
+                    tracker: &mut self.opgroups,
+                    now_ms: now,
+                };
+                let mut reuse = ReuseDrive {
+                    table: &mut self.reuse,
+                    window_ms: self.reuse_window_ms,
+                    now_ms: now,
+                };
+                match process_event(
+                    self.store.as_mut().expect("store available"),
+                    &mut self.stats,
+                    &mut self.pending,
+                    event,
+                    Some(&mut drive),
+                    Some(&mut reuse),
+                ) {
+                    Ok(()) => acked += 1,
+                    Err(e) => {
+                        err_out = Some(e);
+                        break;
+                    }
+                }
+            }
+            let res = match err_out {
+                Some(e) => sheaf_capture::BatchDeliveryResult::partial(acked, e),
+                None => sheaf_capture::BatchDeliveryResult::ok(acked),
             };
-            let mut reuse = ReuseDrive {
-                table: &mut self.reuse,
-                                window_ms: self.reuse_window_ms,
-                now_ms: now,
-            };
-            let res = process_event(
-                self.store.as_mut().expect("store available"),
-                &mut self.stats,
-                &mut self.pending,
-                event,
-                Some(&mut drive),
-                Some(&mut reuse),
-            );
             let _ = reply.send(res);
         }
 
@@ -3151,6 +3824,10 @@ fn mount_fuse_state(root: &Path, force: bool) -> Result<FuseState, DaemonError> 
         watchdog: Some(watchdog_child),
         backing_fd,
         backing_ino,
+        group_queue: Vec::new(),
+        group_deadline: None,
+        group_events: 0,
+        group_bytes: 0,
     })
 }
 
@@ -3225,4 +3902,182 @@ pub(crate) fn install_signal_handlers() {
 
 pub(crate) fn signal_shutdown() -> bool {
     SIGNAL_SHUTDOWN.load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poll_retry_backoff_doubles_caps_and_resets() {
+        let mut backoff = PollRetryBackoff::default();
+        let t0 = Instant::now();
+        assert!(backoff.is_due(t0));
+        assert!(!backoff.is_backing_off(t0));
+        assert_eq!(backoff.remaining(t0), None);
+
+        let expected = [50, 100, 200, 400, 800, 1_600, 3_200, 5_000, 5_000];
+        let mut now = t0;
+        for (idx, &ms) in expected.iter().enumerate() {
+            let decision = backoff.on_failure(now);
+            assert_eq!(decision.streak, (idx + 1) as u32);
+            assert_eq!(decision.backoff_ms, ms);
+            assert!(backoff.is_backing_off(now));
+            assert_eq!(backoff.remaining(now), Some(Duration::from_millis(ms)));
+            let just_before = now + Duration::from_millis(ms - 1);
+            assert!(!backoff.is_due(just_before));
+            now += Duration::from_millis(ms);
+            assert!(backoff.is_due(now));
+        }
+
+        backoff.on_success();
+        assert!(backoff.is_due(now));
+        assert!(!backoff.is_backing_off(now));
+        assert_eq!(backoff.remaining(now), None);
+
+        let after_reset = backoff.on_failure(now);
+        assert_eq!(after_reset.streak, 1);
+        assert_eq!(after_reset.backoff_ms, POLL_RETRY_INITIAL_MS);
+        assert!(after_reset.should_log);
+        assert_eq!(after_reset.suppressed, 0);
+    }
+
+    #[test]
+    fn poll_retry_backoff_rate_limits_logs_and_counts_suppressed() {
+        let mut backoff = PollRetryBackoff::default();
+        let t0 = Instant::now();
+
+        let first = backoff.on_failure(t0);
+        assert!(first.should_log);
+        assert_eq!(first.suppressed, 0);
+
+        for step in 1..=5u64 {
+            let d = backoff.on_failure(t0 + Duration::from_secs(step * 5));
+            assert!(!d.should_log, "step {step} within 30 s should be suppressed");
+            assert_eq!(d.suppressed, 0);
+        }
+
+        let after_window = backoff.on_failure(t0 + POLL_RETRY_LOG_INTERVAL);
+        assert!(after_window.should_log);
+        assert_eq!(after_window.suppressed, 5);
+        assert_eq!(after_window.streak, 7);
+
+        let suppressed_again =
+            backoff.on_failure(t0 + POLL_RETRY_LOG_INTERVAL + Duration::from_secs(1));
+        assert!(!suppressed_again.should_log);
+
+        backoff.on_success();
+        let fresh = backoff.on_failure(t0 + POLL_RETRY_LOG_INTERVAL + Duration::from_secs(2));
+        assert!(fresh.should_log);
+        assert_eq!(fresh.suppressed, 0);
+        assert_eq!(fresh.streak, 1);
+    }
+
+    #[test]
+    fn idle_reload_preserves_trigram_index_and_summary_skips_unchanged_wal() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::write(root.join("alpha.txt"), "unique_trigram_needle\n").unwrap();
+        Store::init(std::sync::Arc::new(sheaf_store::fs::RealFs), root.clone()).unwrap();
+        let mut rt = Runtime::startup_headless(root.clone(), BackendChoice::Watcher).unwrap();
+        rt.reconcile_watcher_full().unwrap();
+
+        // Warm and persist trigrams.idx via grep RPC.
+        let req = sheaf_protocol::Request {
+            version: sheaf_protocol::PROTOCOL_VERSION,
+            id: 1,
+            method: "grep".to_owned(),
+            params: serde_json::json!({ "pattern": "unique_trigram_needle" }),
+        };
+        let resp = rt.dispatch(&req);
+        assert!(resp.error.is_none(), "grep failed: {:?}", resp.error);
+        let warm_lsn = rt.trigram_index.indexed_lsn;
+        assert!(warm_lsn > 0);
+        assert!(rt.trigram_index_path().exists());
+
+        // Idle git poll on unchanged WAL must leave cached_summary_wal_len intact.
+        let wal_len = rt.store().records().len();
+        rt.refresh_cached_store_summary();
+        assert_eq!(rt.cached_summary_wal_len, wal_len);
+        rt.cached_active_views.push("sentinel-cached".to_owned());
+        rt.poll_git_state();
+        assert!(
+            rt.cached_active_views.iter().any(|v| v == "sentinel-cached"),
+            "idle poll_git_state should not recompute summary when WAL is unchanged"
+        );
+
+        // Unload & reload must load persisted trigrams.idx instead of dropping it.
+        assert!(rt.unload_store_for_idle());
+        assert!(!rt.is_store_loaded());
+        assert_eq!(rt.trigram_index.indexed_lsn, 0);
+        rt.ensure_store_loaded().unwrap();
+        assert_eq!(rt.trigram_index.indexed_lsn, warm_lsn);
+        assert!(rt.cached_active_views.iter().all(|v| v != "sentinel-cached"));
+
+        rt.finish();
+    }
+
+    #[test]
+    fn diff_skips_unchanged_supports_flags_and_truncates_large_ranges() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::write(root.join("u1.txt"), "unchanged 1\n").unwrap();
+        std::fs::write(root.join("u2.txt"), "unchanged 2\n").unwrap();
+        std::fs::write(root.join("c.txt"), "before\n").unwrap();
+        Store::init(std::sync::Arc::new(sheaf_store::fs::RealFs), root.clone()).unwrap();
+        let mut rt = Runtime::startup_headless(root.clone(), BackendChoice::Watcher).unwrap();
+        rt.reconcile_watcher_full().unwrap();
+        let from_lsn = rt.store().timeline().last_lsn();
+
+        std::fs::write(root.join("c.txt"), "after\n").unwrap();
+        rt.reconcile_watcher_full().unwrap();
+
+        let call_diff = |rt: &mut Runtime, params: serde_json::Value| {
+            let resp = rt.dispatch(&sheaf_protocol::Request {
+                version: sheaf_protocol::PROTOCOL_VERSION,
+                id: 1,
+                method: "diff".to_owned(),
+                params,
+            });
+            assert!(resp.error.is_none(), "diff failed: {:?}", resp.error);
+            resp.result.unwrap()
+        };
+
+        let def = call_diff(&mut rt, serde_json::json!({ "from": from_lsn, "to": "@" }));
+        assert_eq!(def["files"].as_array().unwrap().len(), 1);
+        assert_eq!(def["files"][0]["path"], "c.txt");
+        assert!(def["files"][0]["before"].is_object());
+        assert_eq!(def["truncated"], false);
+
+        let inc = call_diff(
+            &mut rt,
+            serde_json::json!({ "from": from_lsn, "to": "@", "include_unchanged": true }),
+        );
+        assert_eq!(inc["files"].as_array().unwrap().len(), 3);
+
+        let no_content = call_diff(
+            &mut rt,
+            serde_json::json!({ "from": from_lsn, "to": "@", "include_content": false }),
+        );
+        assert_eq!(no_content["files"].as_array().unwrap().len(), 1);
+        assert!(no_content["files"][0]["before"].is_null());
+        assert!(no_content["files"][0]["after"].is_null());
+        assert!(no_content["files"][0]["unified_diff"].is_string());
+
+        // Write enough changed files exceeding 768 KiB total budget to verify truncation.
+        let big_body: String = (0..1200).map(|i| format!("line-{i:04}-payload-xxxxxxxxxxxx\n")).collect();
+        for idx in 0..35 {
+            std::fs::write(root.join(format!("big-{idx:02}.txt")), &big_body).unwrap();
+        }
+        rt.reconcile_watcher_full().unwrap();
+        let big_diff = call_diff(
+            &mut rt,
+            serde_json::json!({ "from": from_lsn, "to": "@" }),
+        );
+        assert_eq!(big_diff["truncated"], true);
+        assert!(big_diff["omitted_count"].as_u64().unwrap() > 0);
+        assert!(!big_diff["omitted_paths"].as_array().unwrap().is_empty());
+
+        rt.finish();
+    }
 }

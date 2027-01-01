@@ -10,11 +10,14 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 
-use sheaf_core::blob::{hash_bytes, hash_hex};
+use sheaf_core::blob::{hash_bytes, hash_hex, BlobSource};
 use sheaf_core::chapter::ActorScope;
 use sheaf_core::content::Resolved;
-use sheaf_core::dirop::{DirOp, DirOpKind};
+use sheaf_core::dirop::{DirOp, DirOpKind, RelPath};
+use sheaf_core::ids::{FileId, Lsn};
+use sheaf_core::mask::Mask;
 use sheaf_core::sheet::{ContentKind, PosOp, Sheet, SheetPayload};
+use sheaf_core::timeline::{Timeline, TimelineError};
 use sheaf_core::txn::TxnKind;
 use sheaf_store::staging::{OrphanArchive, StagingError};
 use sheaf_store::store::GcReport;
@@ -412,38 +415,59 @@ pub fn apply_selected_hunks(
     Ok(out)
 }
 
-/// Computes a unified diff (3 lines of context) for UTF-8 text projections.
-/// Returns `None` if identical, binary, or exceeding `budget`.
-pub fn unified_diff(
+/// Why a unified diff is absent for one file.
+enum UnifiedDiffState {
+    /// No diff applies: identical projections, binary content, or no
+    /// textual change.
+    NotApplicable,
+    /// A diff existed but exceeded the remaining unified budget.
+    BudgetExhausted,
+    /// The rendered unified diff.
+    Produced(String),
+}
+
+/// Computes a unified diff (3 lines of context) for UTF-8 text projections,
+/// distinguishing budget exhaustion from not-applicable so range `diff`
+/// entries can report per-file omissions explicitly.
+fn unified_diff_state(
     path: &str,
     before: Option<&Resolved>,
     after: Option<&Resolved>,
     budget: &mut i64,
-) -> Option<String> {
+) -> UnifiedDiffState {
     if before == after {
-        return None;
+        return UnifiedDiffState::NotApplicable;
     }
     let before_text = match before {
         None => "",
         Some(img) if matches!(img.kind, ContentKind::Text | ContentKind::Symlink) => {
-            std::str::from_utf8(&img.bytes).ok()?
+            match std::str::from_utf8(&img.bytes) {
+                Ok(text) => text,
+                Err(_) => return UnifiedDiffState::NotApplicable,
+            }
         }
-        Some(_) => return None,
+        Some(_) => return UnifiedDiffState::NotApplicable,
     };
     let after_text = match after {
         None => "",
         Some(img) if matches!(img.kind, ContentKind::Text | ContentKind::Symlink) => {
-            std::str::from_utf8(&img.bytes).ok()?
+            match std::str::from_utf8(&img.bytes) {
+                Ok(text) => text,
+                Err(_) => return UnifiedDiffState::NotApplicable,
+            }
         }
-        Some(_) => return None,
+        Some(_) => return UnifiedDiffState::NotApplicable,
     };
     if before_text == after_text {
-        return None;
+        return UnifiedDiffState::NotApplicable;
+    }
+    if *budget <= 0 || before_text.len().abs_diff(after_text.len()) > *budget as usize {
+        return UnifiedDiffState::BudgetExhausted;
     }
 
     let raw_hunks = collect_raw_hunks(before_text, after_text);
     if raw_hunks.is_empty() {
-        return None;
+        return UnifiedDiffState::NotApplicable;
     }
     let before_lines: Vec<&str> = before_text.split_inclusive('\n').collect();
     let after_lines: Vec<&str> = after_text.split_inclusive('\n').collect();
@@ -471,10 +495,24 @@ pub fn unified_diff(
     }
 
     if out.len() as i64 > *budget {
-        return None;
+        return UnifiedDiffState::BudgetExhausted;
     }
     *budget -= out.len() as i64;
-    Some(out)
+    UnifiedDiffState::Produced(out)
+}
+
+/// Computes a unified diff (3 lines of context) for UTF-8 text projections.
+/// Returns `None` if identical, binary, or exceeding `budget`.
+pub fn unified_diff(
+    path: &str,
+    before: Option<&Resolved>,
+    after: Option<&Resolved>,
+    budget: &mut i64,
+) -> Option<String> {
+    match unified_diff_state(path, before, after, budget) {
+        UnifiedDiffState::Produced(out) => Some(out),
+        UnifiedDiffState::NotApplicable | UnifiedDiffState::BudgetExhausted => None,
+    }
 }
 
 fn push_diff_line(out: &mut String, prefix: char, line: &str) {
@@ -539,24 +577,309 @@ pub fn scope_json(scope: &ActorScope, actors: &sheaf_core::timeline::ActorRegist
 }
 
 pub fn image_json(image: Option<&Resolved>, budget: &mut i64) -> Value {
+    image_json_state(image, budget).0
+}
+
+/// Why a projection side carries no inline `text`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InlineTextState {
+    /// No projection at this side (`null` image).
+    Absent,
+    /// The text was inlined.
+    Inlined,
+    /// Non-textual (binary) or invalid UTF-8 content: never inlined.
+    NotTextual,
+    /// Textual but larger than [`TEXT_INLINE_MAX`].
+    OverInlineLimit,
+    /// Textual and inlineable but the cumulative text budget ran out.
+    BudgetExhausted,
+}
+
+/// Serializes one projection side and reports why a requested inline text
+/// may be missing, so budget exhaustion, per-side bounds, non-textual
+/// content, and absent sides stay distinguishable from each other.
+fn image_json_state(
+    image: Option<&Resolved>,
+    budget: &mut i64,
+) -> (Value, InlineTextState) {
     let Some(image) = image else {
-        return json!(null);
+        return (json!(null), InlineTextState::Absent);
     };
-    let include_text = matches!(image.kind, ContentKind::Text | ContentKind::Symlink)
-        && image.bytes.len() <= TEXT_INLINE_MAX
-        && *budget >= image.bytes.len() as i64
-        && std::str::from_utf8(&image.bytes).is_ok();
     let mut obj = json!({
         "kind": content_kind_value(image.kind),
         "size": image.bytes.len(),
         "hash": bytes_hash(&image.bytes),
         "mode": image.mode,
     });
-    if include_text {
-        *budget -= image.bytes.len() as i64;
-        obj["text"] = json!(String::from_utf8_lossy(&image.bytes));
+    if !matches!(image.kind, ContentKind::Text | ContentKind::Symlink)
+        || std::str::from_utf8(&image.bytes).is_err()
+    {
+        return (obj, InlineTextState::NotTextual);
     }
-    obj
+    if image.bytes.len() > TEXT_INLINE_MAX {
+        return (obj, InlineTextState::OverInlineLimit);
+    }
+    if *budget < image.bytes.len() as i64 {
+        return (obj, InlineTextState::BudgetExhausted);
+    }
+    *budget -= image.bytes.len() as i64;
+    obj["text"] = json!(String::from_utf8_lossy(&image.bytes));
+    (obj, InlineTextState::Inlined)
+}
+
+// ---------------------------------------------------------------------------
+// Range `diff` (daemon `diff` and offline CLI `diff` share one implementation)
+// ---------------------------------------------------------------------------
+
+/// Hard bound on range `diff` files per response.
+pub const MAX_DIFF_FILES: usize = 2_000;
+/// Total inline projection text across one range `diff` response.
+pub const MAX_DIFF_TEXT_BYTES: i64 = 256 * 1024;
+/// Total unified diff bytes across one range `diff` response.
+pub const MAX_DIFF_UNIFIED_BYTES: i64 = 512 * 1024;
+/// Cap on cumulative serialized `files[]` bytes in a range `diff` response.
+pub const MAX_DIFF_TOTAL_BYTES: usize = 768 * 1024;
+/// Maximum omitted changed paths listed when a range `diff` truncates.
+pub const MAX_OMITTED_DIFF_PATHS: usize = 200;
+
+/// Cumulative budgets for one range `diff` response, shared by the daemon
+/// and the offline CLI so both serve identical truncation behavior.
+struct DiffBudgets {
+    text: i64,
+    unified: i64,
+    files_left: usize,
+    /// Remaining cumulative serialized `files[]` bytes (JSON escaping
+    /// included).
+    total_left: usize,
+}
+
+impl DiffBudgets {
+    /// Budgets for one response; `include_content` also gates inline
+    /// projection text.
+    fn new(include_content: bool) -> Self {
+        Self {
+            text: if include_content {
+                MAX_DIFF_TEXT_BYTES
+            } else {
+                0
+            },
+            unified: MAX_DIFF_UNIFIED_BYTES,
+            files_left: MAX_DIFF_FILES,
+            total_left: MAX_DIFF_TOTAL_BYTES,
+        }
+    }
+
+    /// Builds one per-file entry within the remaining budgets. Returns
+    /// `None` — with every budget left untouched — when the entry cannot
+    /// fit: the file cap is reached, or the entry's prospective serialized
+    /// size (JSON escaping included) would push the response past
+    /// [`MAX_DIFF_TOTAL_BYTES`]. Callers report rejected entries as
+    /// omitted paths.
+    fn build_entry(
+        &mut self,
+        path: Option<&str>,
+        file_id: FileId,
+        changed: bool,
+        before: Option<&Resolved>,
+        after: Option<&Resolved>,
+        include_content: bool,
+    ) -> Option<Value> {
+        if self.files_left == 0 || self.total_left == 0 {
+            return None;
+        }
+        let (text_start, unified_start) = (self.text, self.unified);
+        let entry = self.build_entry_inner(path, file_id, changed, before, after, include_content);
+        // Count escaped JSON bytes without allocating a second copy.
+        let separator = usize::from(self.files_left < MAX_DIFF_FILES);
+        let mut size = JsonSize(separator);
+        serde_json::to_writer(&mut size, &entry).expect("serializing JSON to a counter cannot fail");
+        if size.0 > self.total_left {
+            self.text = text_start;
+            self.unified = unified_start;
+            return None;
+        }
+        self.total_left -= size.0;
+        self.files_left -= 1;
+        Some(entry)
+    }
+
+    fn build_entry_inner(
+        &mut self,
+        path: Option<&str>,
+        file_id: FileId,
+        changed: bool,
+        before: Option<&Resolved>,
+        after: Option<&Resolved>,
+        include_content: bool,
+    ) -> Value {
+        let mut text_omitted = serde_json::Map::new();
+        let before_json = self.image_side(before, "before", &mut text_omitted, include_content);
+        let after_json = self.image_side(after, "after", &mut text_omitted, include_content);
+        let (unified, diff_omitted) = if changed {
+            let display_path = path.unwrap_or("<unlinked>");
+            match unified_diff_state(display_path, before, after, &mut self.unified) {
+                UnifiedDiffState::Produced(diff) => (json!(diff), false),
+                UnifiedDiffState::NotApplicable => (Value::Null, false),
+                UnifiedDiffState::BudgetExhausted => (Value::Null, true),
+            }
+        } else {
+            (Value::Null, false)
+        };
+        let mut entry = json!({
+            "path": path.map(|p| json!(p)).unwrap_or(Value::Null),
+            "file_id": file_id,
+            "changed": changed,
+            "before": before_json,
+            "after": after_json,
+            "unified_diff": unified,
+        });
+        if !text_omitted.is_empty() {
+            entry["text_omitted"] = Value::Object(text_omitted);
+        }
+        if diff_omitted {
+            entry["diff_omitted"] = json!(true);
+        }
+        entry
+    }
+
+    /// One projection side: `null` unless inline content was requested,
+    /// with the reason for a missing text reported into `text_omitted`.
+    fn image_side(
+        &mut self,
+        image: Option<&Resolved>,
+        side: &'static str,
+        text_omitted: &mut serde_json::Map<String, Value>,
+        include_content: bool,
+    ) -> Value {
+        if !include_content {
+            return Value::Null;
+        }
+        let (value, state) = image_json_state(image, &mut self.text);
+        match state {
+            InlineTextState::BudgetExhausted => {
+                text_omitted.insert(side.to_owned(), json!("budget"));
+            }
+            InlineTextState::OverInlineLimit => {
+                text_omitted.insert(side.to_owned(), json!("inline_limit"));
+            }
+            InlineTextState::Absent | InlineTextState::Inlined | InlineTextState::NotTextual => {}
+        }
+        value
+    }
+}
+
+struct JsonSize(usize);
+
+impl std::io::Write for JsonSize {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Where a range `diff` file resolution failed, so each transport can map
+/// the phase to its own error shape without losing the distinction.
+#[derive(Debug)]
+pub enum RangeDiffError {
+    /// Historical mask state unavailable — including
+    /// `TimelineError::ExpiredReference` for references removed by
+    /// retention (§3.8.4).
+    History(TimelineError),
+    /// Content projection failed.
+    Projection(TimelineError),
+}
+
+/// Shared range response for the daemon and offline CLI. Editor snapshot
+/// requests use equal endpoints with a path, unless explicitly overridden.
+pub fn range_diff(
+    timeline: &Timeline,
+    blobs: &dyn BlobSource,
+    from: Lsn,
+    to: Lsn,
+    filter: Option<&RelPath>,
+    include_unchanged: Option<bool>,
+    include_content: bool,
+) -> Result<Value, RangeDiffError> {
+    let point = from == to;
+    let include_unchanged = include_unchanged.unwrap_or(point && filter.is_some());
+    let from_paths = timeline.path_state_at(0, from).map_err(RangeDiffError::History)?;
+    let to_paths = if point {
+        None
+    } else {
+        Some(timeline.path_state_at(0, to).map_err(RangeDiffError::History)?)
+    };
+    let to_paths = to_paths.as_ref().unwrap_or(&from_paths);
+    let mut budgets = DiffBudgets::new(include_content);
+    let mut files = Vec::new();
+    let mut omitted_paths = Vec::new();
+    let mut omitted_count = 0usize;
+    let mut truncated = false;
+    for file in timeline.file_ids() {
+        let from_path = from_paths.path_of(file);
+        let to_path = to_paths.path_of(file);
+        if from_path.is_none() && to_path.is_none() {
+            continue;
+        }
+        if let Some(prefix) = filter {
+            if !from_path.is_some_and(|p| p.starts_with(prefix))
+                && !to_path.is_some_and(|p| p.starts_with(prefix))
+            {
+                continue;
+            }
+        }
+        let mask = |lsn| timeline.mask_at(0, file, lsn).map_err(RangeDiffError::History);
+        let from_mask = from_path.map(|_| mask(from)).transpose()?;
+        let to_mask = if point { None } else { to_path.map(|_| mask(to)).transpose()? };
+        let to_mask = if point { from_mask.as_ref() } else { to_mask.as_ref() };
+        let same_mask = from_mask.as_ref() == to_mask;
+        if !include_unchanged && from_path == to_path && same_mask {
+            continue;
+        }
+        let before = range_diff_project(timeline, blobs, file, from_mask.as_ref())?;
+        let after = if same_mask { None } else { range_diff_project(timeline, blobs, file, to_mask)? };
+        let after = if same_mask { before.as_ref() } else { after.as_ref() };
+        let changed = from_path != to_path || before.as_ref() != after;
+        if (before.is_none() && after.is_none()) || (!changed && !include_unchanged) {
+            continue;
+        }
+        let path = to_path.or(from_path).map(RelPath::as_str);
+        if let Some(entry) = budgets.build_entry(path, file, changed, before.as_ref(), after, include_content) {
+            truncated |= entry.get("text_omitted").is_some() || entry.get("diff_omitted").is_some();
+            files.push(entry);
+        } else {
+            omitted_count += 1;
+            if omitted_paths.len() < MAX_OMITTED_DIFF_PATHS {
+                omitted_paths.push(path);
+            }
+        }
+    }
+    let mut out = json!({"from": from, "to": to, "truncated": truncated || omitted_count != 0});
+    out["files"] = Value::Array(files);
+    if omitted_count != 0 {
+        out["omitted_count"] = json!(omitted_count);
+        out["omitted_paths"] = json!(omitted_paths);
+    }
+    Ok(out)
+}
+
+/// The projection of `file` at `lsn` (empty mask -> absent).
+fn range_diff_project(
+    timeline: &Timeline,
+    blobs: &dyn BlobSource,
+    file: FileId,
+    mask: Option<&Mask>,
+) -> Result<Option<Resolved>, RangeDiffError> {
+    let Some(mask) = mask.filter(|m| !m.is_empty()) else {
+        return Ok(None);
+    };
+    timeline
+        .resolve_mask(file, mask, blobs)
+        .map(Some)
+        .map_err(RangeDiffError::Projection)
 }
 
 pub fn inline_text(bytes: &[u8]) -> Value {

@@ -64,8 +64,34 @@ pub const PROTOCOL_VERSION: u32 = 2;
 /// A frame larger than this is refused, never truncated into a parse.
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
-/// Read/write deadline applied to every control connection.
+/// Read/write deadline applied to fast control requests.
 pub const DEADLINE: Duration = Duration::from_secs(10);
+
+/// Extended read/write deadline for heavier control requests (`grep`, `diff`,
+/// `view`, `commit`, `compact`, `gc`, `verify`, `reconcile`, `usage`).
+pub const LONG_DEADLINE: Duration = Duration::from_secs(60);
+
+/// Returns the effective RPC timeout for a call, honoring optional
+/// `SHEAF_RPC_TIMEOUT_SECS` (clamped to `1..=600` seconds) when set.
+pub fn configured_deadline(default: Duration) -> Duration {
+    std::env::var("SHEAF_RPC_TIMEOUT_SECS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map(|secs| Duration::from_secs(secs.clamp(1, 600)))
+        .unwrap_or(default)
+}
+
+/// Returns the default deadline appropriate for `method`.
+pub fn default_deadline_for_method(method: &str) -> Duration {
+    let base = match method {
+        "grep" | "diff" | "view" | "commit" | "compact" | "gc" | "verify" | "reconcile"
+        | "reconcile_batch" | "reconcile_and_attribute" | "usage" | "doctor" | "recover" => {
+            LONG_DEADLINE
+        }
+        _ => DEADLINE,
+    };
+    configured_deadline(base)
+}
 
 /// Structured error codes. Data payloads are method-specific; every error
 /// carries a human-readable `message` and a stable `code`.
@@ -431,12 +457,17 @@ pub fn hub_socket_path() -> PathBuf {
 
 #[cfg(unix)]
 fn normalize_unix_timeout(err: io::Error) -> io::Error {
+    normalize_unix_timeout_for(err, DEADLINE)
+}
+
+#[cfg(unix)]
+fn normalize_unix_timeout_for(err: io::Error, timeout: Duration) -> io::Error {
     if err.kind() == io::ErrorKind::WouldBlock {
         io::Error::new(
             io::ErrorKind::TimedOut,
             format!(
                 "control request timed out after {}s ({err})",
-                DEADLINE.as_secs()
+                timeout.as_secs()
             ),
         )
     } else {
@@ -592,21 +623,35 @@ impl PersistentClient {
     /// Enforces [`DEADLINE`] per call, [`MAX_FRAME_BYTES`], [`PROTOCOL_VERSION`],
     /// and matching `response.id == request.id`.
     pub fn call_raw(&mut self, request: &Request) -> io::Result<Response> {
+        self.call_raw_with_timeout(request, DEADLINE)
+    }
+
+    /// Sends one raw [`Request`] over the persistent connection with an explicit
+    /// per-call timeout and reads its [`Response`].
+    pub fn call_raw_with_timeout(
+        &mut self,
+        request: &Request,
+        timeout: Duration,
+    ) -> io::Result<Response> {
         #[cfg(unix)]
         {
-            let deadline = Instant::now() + DEADLINE;
+            let timeout = timeout.max(Duration::from_millis(1));
+            let deadline = Instant::now() + timeout;
             let wire = encode_request_line(request)?;
             let rem = remaining_budget(deadline)?;
             self.stream
                 .set_write_timeout(Some(rem.max(Duration::from_millis(1))))?;
             self.stream
                 .write_all(&wire)
-                .map_err(normalize_unix_timeout)?;
-            self.stream.flush().map_err(normalize_unix_timeout)?;
+                .map_err(|err| normalize_unix_timeout_for(err, timeout))?;
+            self.stream
+                .flush()
+                .map_err(|err| normalize_unix_timeout_for(err, timeout))?;
 
             let mut reader = DeadlineUnixReader(&mut self.stream, deadline);
             let line =
-                read_frame_buffered_with_deadline(&mut reader, &mut self.read_buf, deadline)?;
+                read_frame_buffered_with_deadline(&mut reader, &mut self.read_buf, deadline)
+                    .map_err(|err| normalize_unix_timeout_for(err, timeout))?;
             let response = decode_response_line(&line)?;
             if response.id != request.id {
                 return Err(io::Error::new(
@@ -621,7 +666,7 @@ impl PersistentClient {
         }
         #[cfg(windows)]
         {
-            self.pipe.call(request)
+            self.pipe.call_with_deadline(request, timeout)
         }
     }
 
@@ -634,7 +679,8 @@ impl PersistentClient {
         let id = self.next_id;
         self.next_id = self.next_id.checked_add(1).unwrap_or(1);
         let request = Request::typed(id, method, params)?;
-        let response = self.call_raw(&request)?;
+        let response =
+            self.call_raw_with_timeout(&request, default_deadline_for_method(method))?;
         match response.into_typed::<R>()? {
             Ok(result) => Ok(result),
             Err(rpc) => Err(ClientError::Rpc(rpc)),
@@ -711,6 +757,22 @@ impl PersistentClient {
         params: &UndoBatchParams,
     ) -> Result<UndoBatchResult, ClientError> {
         self.call_method("undo_batch", params)
+    }
+
+    /// Calls hub `lsn_snapshot` without waking idle armed stores.
+    pub fn lsn_snapshot(
+        &mut self,
+        params: &LsnSnapshotParams,
+    ) -> Result<LsnSnapshotResult, ClientError> {
+        self.call_method("lsn_snapshot", params)
+    }
+
+    /// Calls hub `reconcile_batch` across enrolled roots.
+    pub fn reconcile_batch(
+        &mut self,
+        params: &ReconcileBatchParams,
+    ) -> Result<ReconcileBatchResult, ClientError> {
+        self.call_method("reconcile_batch", params)
     }
 
     /// Sends a `subscribe` request, verifies the initial [`Response`], and
@@ -859,21 +921,49 @@ impl Subscriber {
 /// daemon is running for this root.
 #[cfg(unix)]
 pub fn call(root: &Path, request: &Request) -> io::Result<Response> {
+    call_with_timeout(root, request, DEADLINE)
+}
+
+/// Sends one request to the daemon under `root` with an explicit timeout.
+#[cfg(unix)]
+pub fn call_with_timeout(
+    root: &Path,
+    request: &Request,
+    timeout: Duration,
+) -> io::Result<Response> {
     use std::os::unix::net::UnixStream;
+    let timeout = timeout.max(Duration::from_millis(1));
+    let deadline = Instant::now() + timeout;
     let path = socket_path(root);
     let mut stream = UnixStream::connect(&path)?;
-    stream.set_read_timeout(Some(DEADLINE))?;
-    stream.set_write_timeout(Some(DEADLINE))?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
     let wire = encode_request_line(request)?;
-    stream.write_all(&wire).map_err(normalize_unix_timeout)?;
-    stream.flush().map_err(normalize_unix_timeout)?;
-    let line = read_frame(&mut stream).map_err(normalize_unix_timeout)?;
+    stream
+        .write_all(&wire)
+        .map_err(|err| normalize_unix_timeout_for(err, timeout))?;
+    stream
+        .flush()
+        .map_err(|err| normalize_unix_timeout_for(err, timeout))?;
+    let mut reader = DeadlineUnixReader(&mut stream, deadline);
+    let line = read_frame_with_deadline(&mut reader, deadline)
+        .map_err(|err| normalize_unix_timeout_for(err, timeout))?;
     decode_response_line(&line)
 }
 
 #[cfg(windows)]
 pub fn call(root: &Path, request: &Request) -> io::Result<Response> {
     pipe_windows::call(root, request)
+}
+
+/// Sends one request to the daemon under `root` with an explicit timeout.
+#[cfg(windows)]
+pub fn call_with_timeout(
+    root: &Path,
+    request: &Request,
+    timeout: Duration,
+) -> io::Result<Response> {
+    pipe_windows::call_with_deadline(root, request, timeout)
 }
 
 /// Returns `true` when no daemon control listener appears active at `root`.
@@ -1198,7 +1288,7 @@ mod tests {
             }),
         );
         let decoded = ok_resp.decode_result::<ChapterResult>().unwrap().unwrap();
-        assert_eq!(decoded.chapter.label, "pre-edit");
+        assert!(matches!(&decoded, ChapterResult::Stamp { chapter, .. } if chapter.label == "pre-edit"));
         assert_eq!(ok_resp.into_typed::<ChapterResult>().unwrap().unwrap(), decoded);
 
         let err_resp = Response::err(
@@ -1372,15 +1462,15 @@ mod tests {
             .unwrap();
         assert_eq!(session.actor_id, 4);
 
-        let chapter = client
+        let ChapterResult::Stamp { chapter, .. } = client
             .chapter(&ChapterParams {
                 pinned: Some(true),
                 external_ref: Some("task-9".into()),
                 ..ChapterParams::new("milestone")
             })
-            .unwrap();
-        assert_eq!(chapter.chapter.lsn, 15);
-        assert_eq!(chapter.chapter.external_ref.as_deref(), Some("task-9"));
+            .unwrap() else { panic!("expected a stamp") };
+        assert_eq!(chapter.lsn, 15);
+        assert_eq!(chapter.external_ref.as_deref(), Some("task-9"));
 
         // Structured RPC error becomes ClientError::Rpc.
         let rpc_err = client.reconcile().unwrap_err();
@@ -1805,4 +1895,175 @@ mod tests {
 
         server.join().unwrap();
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn persistent_client_call_raw_with_timeout_reports_actual_budget() {
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::TempDir::new().unwrap();
+        let sock = dir.path().join("slow.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = read_frame(&mut s).unwrap();
+            std::thread::sleep(Duration::from_millis(250));
+        });
+
+        let mut client = PersistentClient::connect_path(&sock).unwrap();
+        let req = Request {
+            version: PROTOCOL_VERSION,
+            id: 1,
+            method: "status".to_owned(),
+            params: serde_json::json!({}),
+        };
+        let err = client
+            .call_raw_with_timeout(&req, Duration::from_millis(40))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn parse_proc_status_seccomp_and_launch_policy() {
+        let s0 = parse_proc_status_seccomp("Name:\tsheaf\nNoNewPrivs:\t0\nSeccomp:\t0\nSeccomp_filters:\t0\n");
+        assert_eq!(
+            s0,
+            SeccompStatus {
+                mode: 0,
+                no_new_privs: false,
+                filters: Some(0),
+            }
+        );
+        assert_eq!(evaluate_seccomp_daemon_launch(Some(s0), false, false), SeccompLaunchPolicy::Allow);
+        assert_eq!(evaluate_seccomp_daemon_launch(None, false, false), SeccompLaunchPolicy::Allow);
+
+        let s1 = parse_proc_status_seccomp("Seccomp:\t1\nNoNewPrivs:\t1\n");
+        assert_eq!(
+            s1,
+            SeccompStatus {
+                mode: 1,
+                no_new_privs: true,
+                filters: None,
+            }
+        );
+        assert_eq!(evaluate_seccomp_daemon_launch(Some(s1), false, false), SeccompLaunchPolicy::Allow);
+
+        let s2_nnp = parse_proc_status_seccomp("Name:\tsandbox\nNoNewPrivs:\t1\nSeccomp:\t2\nSeccomp_filters:\t3\n");
+        assert_eq!(
+            s2_nnp,
+            SeccompStatus {
+                mode: 2,
+                no_new_privs: true,
+                filters: Some(3),
+            }
+        );
+        match evaluate_seccomp_daemon_launch(Some(s2_nnp), false, false) {
+            SeccompLaunchPolicy::Refuse(msg) => {
+                assert!(msg.contains("--force") && msg.contains("SHEAF_ALLOW_SECCOMP_DAEMON=1"), "{msg}");
+            }
+            other => panic!("expected Refuse, got {other:?}"),
+        }
+        assert!(matches!(
+            evaluate_seccomp_daemon_launch(Some(s2_nnp), true, false),
+            SeccompLaunchPolicy::Warn(_)
+        ));
+        assert!(matches!(
+            evaluate_seccomp_daemon_launch(Some(s2_nnp), false, true),
+            SeccompLaunchPolicy::Warn(_)
+        ));
+
+        let s2_priv = parse_proc_status_seccomp("NoNewPrivs:\t0\nSeccomp:\t2\n");
+        assert!(matches!(
+            evaluate_seccomp_daemon_launch(Some(s2_priv), false, false),
+            SeccompLaunchPolicy::Warn(_)
+        ));
+    }
+}
+
+/// Linux seccomp state parsed from `/proc/self/status`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeccompStatus {
+    pub mode: u8,
+    pub no_new_privs: bool,
+    pub filters: Option<u32>,
+}
+
+/// Policy outcome when deciding whether to launch a detached daemon under seccomp.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SeccompLaunchPolicy {
+    Allow,
+    Warn(String),
+    Refuse(String),
+}
+
+/// Parses `Seccomp:`, `NoNewPrivs:`, and `Seccomp_filters:` fields from `/proc/self/status`.
+pub fn parse_proc_status_seccomp(content: &str) -> SeccompStatus {
+    let mut status = SeccompStatus {
+        mode: 0,
+        no_new_privs: false,
+        filters: None,
+    };
+    for line in content.lines() {
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        let val = val.trim();
+        match key.trim() {
+            "Seccomp" => {
+                if let Ok(mode) = val.parse::<u8>() {
+                    status.mode = mode;
+                }
+            }
+            "NoNewPrivs" => {
+                status.no_new_privs = val == "1";
+            }
+            "Seccomp_filters" => {
+                if let Ok(n) = val.parse::<u32>() {
+                    status.filters = Some(n);
+                }
+            }
+            _ => {}
+        }
+    }
+    status
+}
+
+/// Returns the current process's seccomp status on Linux, or `None` on other platforms.
+pub fn current_seccomp_status() -> Option<SeccompStatus> {
+    #[cfg(target_os = "linux")]
+    {
+        let raw = std::fs::read_to_string("/proc/self/status").ok()?;
+        Some(parse_proc_status_seccomp(&raw))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Evaluates whether starting a detached `sheafd` / hub daemon is safe under `status`.
+pub fn evaluate_seccomp_daemon_launch(
+    status: Option<SeccompStatus>,
+    force: bool,
+    env_allow: bool,
+) -> SeccompLaunchPolicy {
+    let Some(s) = status else {
+        return SeccompLaunchPolicy::Allow;
+    };
+    if s.mode != 2 {
+        return SeccompLaunchPolicy::Allow;
+    }
+    let filters_note = s
+        .filters
+        .map(|n| format!(", Seccomp_filters: {n}"))
+        .unwrap_or_default();
+    if s.no_new_privs && !force && !env_allow {
+        return SeccompLaunchPolicy::Refuse(format!(
+            "refusing to launch detached sheafd inside a Linux seccomp sandbox (Seccomp: 2, NoNewPrivs: 1{filters_note}): detached daemon processes may fail to watch, mount, or survive sandbox teardown. Re-run with `--force` or set `SHEAF_ALLOW_SECCOMP_DAEMON=1` to proceed anyway."
+        ));
+    }
+    SeccompLaunchPolicy::Warn(format!(
+        "starting sheafd under Linux seccomp filter mode (Seccomp: 2, NoNewPrivs: {}{filters_note}); watching/mounting/detaching may be restricted by the host sandbox",
+        u8::from(s.no_new_privs)
+    ))
 }

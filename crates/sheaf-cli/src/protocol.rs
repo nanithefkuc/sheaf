@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 use sheaf_protocol::{
-    PROTOCOL_VERSION, Request, RpcError, call, endpoint_display, probe_endpoint_absent,
+    PROTOCOL_VERSION, Request, RpcError, endpoint_display, probe_endpoint_absent,
 };
 
 use crate::error::CliError;
@@ -65,7 +65,9 @@ impl Client {
             method: method.to_owned(),
             params,
         };
-        let response = call(&self.root, &request).map_err(|err| diagnose(&self.root, &err))?;
+        let timeout = sheaf_protocol::default_deadline_for_method(method);
+        let response = sheaf_protocol::call_with_timeout(&self.root, &request, timeout)
+            .map_err(|err| diagnose(&self.root, &err))?;
         if response.version != PROTOCOL_VERSION {
             return Err(CliError::with_data(
                 "protocol_version",

@@ -58,7 +58,7 @@ use std::{
     fs,
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use sheaf_core::blob::{hash_bytes, hash_hex};
@@ -88,10 +88,23 @@ pub struct EntryMeta {
     pub last_access: u64,
 }
 
+/// Point-in-time I/O instrumentation snapshot for [`RecoveryRing`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RingIoSnapshot {
+    pub inserts_written: u64,
+    pub inserts_dedup: u64,
+    pub bytes_written: u64,
+    pub evictions: u64,
+    pub syncs: u64,
+}
+
 struct Entry {
     meta: EntryMeta,
     /// Hex blake3 of the repo-relative path: the on-disk file name stem.
     stem: String,
+    /// Last persisted payload digest (from the envelope header); `None` when
+    /// the on-disk file length disagreed with the header at load time.
+    digest: Option<[u8; 32]>,
 }
 
 /// Parsed fixed header.
@@ -294,12 +307,12 @@ fn write_envelope(
     rel: &Path,
     bytes: &[u8],
     last_access: u64,
+    digest: [u8; 32],
 ) -> io::Result<()> {
     let path_bytes = encode_rel_path(rel)?;
     let path_len = u32::try_from(path_bytes.len()).map_err(|_| {
         io::Error::new(io::ErrorKind::InvalidInput, "ring path too long")
     })?;
-    let digest = hash_bytes(bytes);
     let temp = dir.join(format!("{stem}.entry.tmp"));
     let final_path = dir.join(format!("{stem}.entry"));
     // Exclusive create. The name follows the ring's own scheme by
@@ -416,14 +429,18 @@ fn read_verified(
     Ok((payload, h.last_access))
 }
 
-/// Bounded persistent LRU ring of volatile file bytes.
+/// Bounded, persistent, local LRU mirror of volatile (Git-ignored) files.
 pub struct RecoveryRing {
     dir: PathBuf,
     ring_bytes: u64,
     max_file_bytes: u64,
     excludes: Vec<String>,
+    coalesce: Duration,
     entries: BTreeMap<PathBuf, Entry>,
+    last_write: BTreeMap<PathBuf, Instant>,
+    pending_coalesced: BTreeMap<PathBuf, Vec<u8>>,
     used: u64,
+    stats: RingIoSnapshot,
 }
 
 impl RecoveryRing {
@@ -441,11 +458,20 @@ impl RecoveryRing {
             ring_bytes: options.ring_bytes,
             max_file_bytes: options.max_volatile_file_bytes,
             excludes: options.volatile_exclude.clone(),
+            coalesce: Duration::from_millis(options.volatile_coalesce_ms),
             entries: BTreeMap::new(),
+            last_write: BTreeMap::new(),
+            pending_coalesced: BTreeMap::new(),
             used: 0,
+            stats: RingIoSnapshot::default(),
         };
         ring.load()?;
         Ok(ring)
+    }
+
+    /// Point-in-time I/O counters for this ring instance.
+    pub fn io_stats(&self) -> RingIoSnapshot {
+        self.stats
     }
 
     fn load(&mut self) -> io::Result<()> {
@@ -462,13 +488,14 @@ impl RecoveryRing {
                     continue;
                 }
                 match self.load_entry(&path, stem) {
-                    Ok(meta) => {
+                    Ok((meta, digest)) => {
                         self.used = self.used.saturating_add(meta.size);
                         self.entries.insert(
                             meta.path.clone(),
                             Entry {
                                 meta,
                                 stem: stem.to_string(),
+                                digest,
                             },
                         );
                     }
@@ -502,7 +529,7 @@ impl RecoveryRing {
     /// known) so `get` reports the corruption explicitly; anything that
     /// cannot be parsed or whose stem disagrees with its path is an error
     /// (the caller discards the ring's own file).
-    fn load_entry(&self, path: &Path, stem: &str) -> io::Result<EntryMeta> {
+    fn load_entry(&self, path: &Path, stem: &str) -> io::Result<(EntryMeta, Option<[u8; 32]>)> {
         let mut file = fs::File::open(path)?;
         let mut header = [0u8; HEADER_LEN];
         file.read_exact(&mut header).map_err(|e| {
@@ -540,19 +567,25 @@ impl RecoveryRing {
         let expected_len =
             HEADER_LEN as u64 + u64::from(h.path_len) + h.size;
         let actual_len = file.metadata()?.len();
-        if actual_len != expected_len {
+        let digest = if actual_len != expected_len {
             tracing::warn!(
                 file = %path.display(),
                 header_len = expected_len,
                 actual_len,
                 "ring entry length mismatch; indexing path, get will report corruption"
             );
-        }
-        Ok(EntryMeta {
-            path: rel,
-            size: h.size,
-            last_access: h.last_access,
-        })
+            None
+        } else {
+            Some(h.digest)
+        };
+        Ok((
+            EntryMeta {
+                path: rel,
+                size: h.size,
+                last_access: h.last_access,
+            },
+            digest,
+        ))
     }
 
     /// Total bytes currently mirrored.
@@ -579,7 +612,9 @@ impl RecoveryRing {
     }
 
     /// Mirror `bytes` for `rel`. Refuses oversized files and configured heavy
-    /// trees with explicit errors; evicts least-recently-used entries until
+    /// trees with explicit errors; suppresses identical rewrites via payload
+    /// digest; honors optional `volatile.coalesce_ms` for repeated updates to
+    /// an already-mirrored path; and evicts least-recently-used entries until
     /// the total fits the budget.
     pub fn insert(&mut self, rel: &Path, bytes: &[u8]) -> io::Result<()> {
         if rel.as_os_str().is_empty() {
@@ -600,6 +635,11 @@ impl RecoveryRing {
                 "file exceeds max_volatile_file_bytes",
             ));
         }
+        if self.ring_bytes == 0 {
+            // Budget disabled: avoid writing an envelope only to evict it immediately.
+            self.pending_coalesced.remove(rel);
+            return Ok(());
+        }
         let stem = stem_for(rel);
         // A stem whose path disagrees with the index would corrupt recovery;
         // blake3 makes this effectively impossible, but refuse rather than
@@ -612,9 +652,46 @@ impl RecoveryRing {
                 ));
             }
         }
+        let digest = hash_bytes(bytes);
+        if let Some(existing) = self.entries.get_mut(rel) {
+            if existing.digest == Some(digest) && existing.meta.size == bytes.len() as u64 {
+                existing.meta.last_access = now_nanos();
+                self.pending_coalesced.remove(rel);
+                self.stats.inserts_dedup += 1;
+                return Ok(());
+            }
+        }
+        if !self.coalesce.is_zero()
+            && self.entries.contains_key(rel)
+            && self
+                .last_write
+                .get(rel)
+                .is_some_and(|prev| prev.elapsed() < self.coalesce)
+        {
+            self.pending_coalesced
+                .insert(rel.to_path_buf(), bytes.to_vec());
+            return Ok(());
+        }
+        self.pending_coalesced.remove(rel);
+        self.write_entry_now(rel, &stem, bytes, digest)
+    }
+
+    fn write_entry_now(
+        &mut self,
+        rel: &Path,
+        stem: &str,
+        bytes: &[u8],
+        digest: [u8; 32],
+    ) -> io::Result<()> {
         let old_size = self.entries.get(rel).map(|e| e.meta.size).unwrap_or(0);
         let last_access = now_nanos();
-        write_envelope(&self.dir, &stem, rel, bytes, last_access)?;
+        write_envelope(&self.dir, stem, rel, bytes, last_access, digest)?;
+        self.stats.inserts_written += 1;
+        self.stats.bytes_written += bytes.len() as u64;
+        self.stats.syncs += 2; // file fsync + directory fsync
+        if !self.coalesce.is_zero() {
+            self.last_write.insert(rel.to_path_buf(), Instant::now());
+        }
         let meta = EntryMeta {
             path: rel.to_path_buf(),
             size: bytes.len() as u64,
@@ -624,12 +701,61 @@ impl RecoveryRing {
             rel.to_path_buf(),
             Entry {
                 meta: meta.clone(),
-                stem: stem.clone(),
+                stem: stem.to_string(),
+                digest: Some(digest),
             },
         );
         self.used = self.used.saturating_sub(old_size).saturating_add(meta.size);
         self.evict_over_budget()?;
         Ok(())
+    }
+
+    /// Flushes any coalesced entries whose per-path coalescing window has elapsed.
+    pub fn flush_coalesced(&mut self) -> io::Result<usize> {
+        if self.pending_coalesced.is_empty() {
+            return Ok(0);
+        }
+        let due: Vec<PathBuf> = self
+            .pending_coalesced
+            .keys()
+            .filter(|rel| {
+                self.last_write
+                    .get(*rel)
+                    .is_none_or(|prev| prev.elapsed() >= self.coalesce)
+            })
+            .cloned()
+            .collect();
+        let mut flushed = 0;
+        for rel in due {
+            flushed += usize::from(self.flush_path(&rel)?);
+        }
+        Ok(flushed)
+    }
+
+    /// Flushes all pending coalesced entries immediately (shutdown / barrier).
+    pub fn flush_all(&mut self) -> io::Result<usize> {
+        let mut flushed = 0;
+        while let Some((rel, bytes)) = self.pending_coalesced.pop_first() {
+            self.flush_pending(rel, bytes)?;
+            flushed += 1;
+        }
+        Ok(flushed)
+    }
+
+    fn flush_path(&mut self, rel: &Path) -> io::Result<bool> {
+        let Some((path, bytes)) = self.pending_coalesced.remove_entry(rel) else {
+            return Ok(false);
+        };
+        self.flush_pending(path, bytes)?;
+        Ok(true)
+    }
+
+    fn flush_pending(&mut self, path: PathBuf, bytes: Vec<u8>) -> io::Result<()> {
+        let result = self.write_entry_now(&path, &stem_for(&path), &bytes, hash_bytes(&bytes));
+        if result.is_err() {
+            self.pending_coalesced.insert(path, bytes);
+        }
+        result
     }
 
     fn evict_over_budget(&mut self) -> io::Result<()> {
@@ -648,7 +774,10 @@ impl RecoveryRing {
                 .expect("non-empty checked above");
             self.remove_entry_files(&victim.1)?;
             self.entries.remove(&victim.0);
+            self.last_write.remove(&victim.0);
+            self.pending_coalesced.remove(&victim.0);
             self.used = self.used.saturating_sub(victim.2);
+            self.stats.evictions += 1;
             tracing::debug!(
                 evicted = %victim.0.display(),
                 "ring evicted least-recently-used entry"
@@ -677,32 +806,22 @@ impl RecoveryRing {
         }
     }
 
-    /// Read the mirrored bytes for `rel` and refresh its LRU position. The
-    /// touch atomically rewrites the exact envelope with a fresh
-    /// `last_access`; a failed touch degrades to a warning and the (valid,
-    /// verified) bytes still return.
+    /// Read the mirrored bytes for `rel` and refresh its in-memory LRU
+    /// position (no redundant disk rewrite/fsync on read). Flushes any
+    /// pending coalesced update for `rel` first so reads observe the latest
+    /// mirrored bytes.
     pub fn get(&mut self, rel: &Path) -> io::Result<Option<Vec<u8>>> {
+        self.flush_path(rel)?;
         let Some(entry) = self.entries.get(rel) else {
             return Ok(None);
         };
         let stem = entry.stem.clone();
         let entry_path = self.dir.join(format!("{stem}.entry"));
         let (bytes, _last_access) = read_verified(&entry_path, rel, self.max_file_bytes)?;
-        // LRU touch: atomically rewrite the exact entry.
-        let now = now_nanos();
-        match write_envelope(&self.dir, &stem, rel, &bytes, now) {
-            Ok(()) => {
-                if let Some(e) = self.entries.get_mut(rel) {
-                    e.meta.last_access = now;
-                }
-            }
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    path = %rel.display(),
-                    "ring LRU touch failed; entry remains readable"
-                );
-            }
+        // Refresh LRU position in memory only (avoid rewriting+fsyncing the
+        // entire envelope on every read).
+        if let Some(e) = self.entries.get_mut(rel) {
+            e.meta.last_access = now_nanos();
         }
         Ok(Some(bytes))
     }
@@ -752,12 +871,16 @@ impl RecoveryRing {
             }
         }
         self.entries.clear();
+        self.last_write.clear();
+        self.pending_coalesced.clear();
         self.used = 0;
         Ok(())
     }
 
     /// Erase the mirrored bytes for one path. Returns `false` when absent.
     pub fn purge_path(&mut self, rel: &Path) -> io::Result<bool> {
+        self.pending_coalesced.remove(rel);
+        self.last_write.remove(rel);
         let Some(entry) = self.entries.get(rel) else {
             return Ok(false);
         };

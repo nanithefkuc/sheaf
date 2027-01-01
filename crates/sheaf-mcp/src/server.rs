@@ -54,13 +54,28 @@ struct ServerConfig {
 impl ServerConfig {
     fn from_env(dynamic_root: bool) -> Self {
         let allow_write = std::env::var("SHEAF_MCP_ALLOW_WRITE").as_deref() == Ok("1");
+        let explicit_session = std::env::var("SHEAF_SESSION")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let per_session_actor =
+            std::env::var("SHEAF_MCP_PER_SESSION_ACTOR").as_deref() == Ok("1");
         let actor = std::env::var("SHEAF_ACTOR")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "agent/mcp".to_owned());
-        let session = std::env::var("SHEAF_SESSION")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if let Some(ref s) = explicit_session {
+                    if s.starts_with("agent/") {
+                        s.clone()
+                    } else {
+                        format!("agent/{s}")
+                    }
+                } else if per_session_actor {
+                    format!("agent/mcp-{}", std::process::id())
+                } else {
+                    "agent/mcp".to_owned()
+                }
+            });
+        let session = explicit_session
             .unwrap_or_else(|| format!("agent/mcp-{}", std::process::id()));
         ServerConfig {
             allow_write,
@@ -80,6 +95,7 @@ enum ArgType {
     StringArray,
     StringMap,
     RefOrInteger,
+    ChapterGroupArray,
     Enum(&'static [&'static str]),
 }
 
@@ -113,6 +129,18 @@ impl ArgSpec {
                     { "type": "integer", "minimum": 0 },
                     { "type": "string" }
                 ]
+            }),
+            ArgType::ChapterGroupArray => json!({
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "chapters": { "type": "array", "items": { "type": "string" } },
+                        "message": { "type": "string" }
+                    },
+                    "required": ["chapters"],
+                    "additionalProperties": false
+                }
             }),
             ArgType::Enum(values) => json!({
                 "type": "string",
@@ -240,6 +268,18 @@ fn read_only_tools() -> Vec<Tool> {
                     required: false,
                     description: "When true, unfold Chapters collapsed under Git commit frames as top-level timeline entries.",
                 },
+                ArgSpec {
+                    name: "kinds",
+                    kind: ArgType::StringArray,
+                    required: false,
+                    description: "Optional filter restricting returned entry kinds to any subset of `sheet`, `dirop`, `chapter`, `branch`, `commit_frame`.",
+                },
+                ArgSpec {
+                    name: "actor",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Optional actor filter matching exact actor or dotted child actors (e.g. `agent/s1` matches `agent/s1.w1`).",
+                },
             ],
             enforce_policy: false,
             annotations: ToolAnnotations::READ_ONLY,
@@ -272,6 +312,18 @@ fn read_only_tools() -> Vec<Tool> {
                     kind: ArgType::Integer,
                     required: false,
                     description: "Exact SheetId to inspect (`before` = sheet parents, `after` = parents ∪ {sheet}); works even for undone [OFF] Sheets and multi-file transactions.",
+                },
+                ArgSpec {
+                    name: "include_unchanged",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "When true, include unchanged files in range diffs (defaults to false).",
+                },
+                ArgSpec {
+                    name: "include_content",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "When false, omit inline `before`/`after` file text to keep large range diffs compact (defaults to true).",
                 },
             ],
             enforce_policy: false,
@@ -596,13 +648,31 @@ fn write_tools() -> Vec<Tool> {
         Tool {
             name: "sheaf_v2_chapter",
             method: "chapter",
-            description: "Stamp a named Chapter boundary on the timeline (recommended at the start of every agent turn so the whole turn can be inspected or undone cleanly).",
+            description: "Stamp a named Chapter boundary on the timeline (recommended at the start of every agent turn so the whole turn can be inspected or undone cleanly), or list Chapters read-only via `action: \"list\"`.",
             args: vec![
+                ArgSpec {
+                    name: "action",
+                    kind: ArgType::Enum(&["stamp", "list"]),
+                    required: false,
+                    description: "Action: \"stamp\" (default, creates a Chapter) or \"list\" (read-only list of Chapters).",
+                },
                 ArgSpec {
                     name: "label",
                     kind: ArgType::String,
-                    required: true,
-                    description: "Non-empty Chapter label (e.g. \"before-auth-refactor\").",
+                    required: false,
+                    description: "Non-empty Chapter label (required for \"stamp\", e.g. \"before-auth-refactor\").",
+                },
+                ArgSpec {
+                    name: "limit",
+                    kind: ArgType::Integer,
+                    required: false,
+                    description: "For `list`: maximum Chapters to return (default 200, max 10000).",
+                },
+                ArgSpec {
+                    name: "uncommitted_only",
+                    kind: ArgType::Boolean,
+                    required: false,
+                    description: "For `list`: when true, return only open/uncommitted Chapters.",
                 },
                 ArgSpec {
                     name: "scope",
@@ -674,6 +744,12 @@ fn write_tools() -> Vec<Tool> {
                     description: "Widen chapter undo to include all actors in the span (still subject to `[agents].may_undo_actors`).",
                 },
                 ArgSpec {
+                    name: "actor",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Narrow undo to Sheets/DirOps authored by this actor or its dotted child actors.",
+                },
+                ArgSpec {
                     name: "force",
                     kind: ArgType::Boolean,
                     required: false,
@@ -729,6 +805,12 @@ fn write_tools() -> Vec<Tool> {
                     kind: ArgType::Boolean,
                     required: false,
                     description: "Widen chapter redo to all actors (still subject to authorization).",
+                },
+                ArgSpec {
+                    name: "actor",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "Narrow redo to Sheets/DirOps authored by this actor or its dotted child actors.",
                 },
                 ArgSpec {
                     name: "force",
@@ -921,6 +1003,9 @@ fn write_tools() -> Vec<Tool> {
                         "list",
                         "spawn",
                         "refresh",
+                        "restore",
+                        "promote",
+                        "discard",
                         "diff",
                         "exec",
                         "apply",
@@ -941,7 +1026,7 @@ fn write_tools() -> Vec<Tool> {
                     name: "name",
                     kind: ArgType::String,
                     required: false,
-                    description: "View name (required for spawn, refresh, diff, exec, apply, drop, attach_worker, detach_worker, finish, abandon, renew_lease).",
+                    description: "View name (required for spawn, refresh, restore, promote, discard, diff, exec, apply, drop, attach_worker, detach_worker, finish, abandon, renew_lease).",
                 },
                 ArgSpec {
                     name: "no_git_worktree",
@@ -972,6 +1057,18 @@ fn write_tools() -> Vec<Tool> {
                     kind: ArgType::Integer,
                     required: false,
                     description: "For `spawn`: optional owning process PID for crash/orphan detection (defaults to the MCP server PID).",
+                },
+                ArgSpec {
+                    name: "actor",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "For `spawn`: optional immutable actor bound to edits synced from this View (must match caller hierarchy when policy-enforced).",
+                },
+                ArgSpec {
+                    name: "child",
+                    kind: ArgType::String,
+                    required: false,
+                    description: "For `spawn`: optional child label deriving `<owner_actor>.<child>` as this View's immutable actor.",
                 },
                 ArgSpec {
                     name: "worker_id",
@@ -1067,7 +1164,7 @@ fn write_tools() -> Vec<Tool> {
                     name: "dry_run",
                     kind: ArgType::Boolean,
                     required: false,
-                    description: "For `refresh`, `apply`, `finish`, `abandon`, `cleanup`: preview without modifying disk, main, or dropping the View.",
+                    description: "For `spawn`, `refresh`, `apply`, `finish`, `abandon`, `cleanup`: preview without modifying disk, main, or creating/dropping the View.",
                 },
                 ArgSpec {
                     name: "force",
@@ -1217,7 +1314,13 @@ fn write_tools() -> Vec<Tool> {
                     name: "chapters",
                     kind: ArgType::StringArray,
                     required: false,
-                    description: "Chapter labels or IDs to commit into Git in order (cannot be combined with `range`, `from`, or `to`).",
+                    description: "Chapter labels or IDs to commit into Git in order (cannot be combined with `range`, `from`, `to`, or `chapter_groups`).",
+                },
+                ArgSpec {
+                    name: "chapter_groups",
+                    kind: ArgType::ChapterGroupArray,
+                    required: false,
+                    description: "Grouped multi-commit Chapter plan: each item `{ chapters: [...], message?: \"...\" }` becomes one Git commit (mutually exclusive with `chapters`, `mode`, `range`, `from`, `to`).",
                 },
                 ArgSpec {
                     name: "mode",
@@ -1872,7 +1975,8 @@ fn tools_call(
         method: tool.method.to_owned(),
         params: prepare_daemon_params(tool, validated, config),
     };
-    match call(&resolved_root, &request) {
+    let timeout = sheaf_protocol::default_deadline_for_method(tool.method);
+    match sheaf_protocol::call_with_timeout(&resolved_root, &request, timeout) {
         Ok(response) if response.version == PROTOCOL_VERSION => match response.error {
             Some(err) => {
                 let mut text = format!("{}: {}", err.code, err.message);
@@ -2073,14 +2177,95 @@ fn validate_arguments(tool: &Tool, arguments: &Value) -> Result<Value, String> {
                     ));
                 }
             }
+            ArgType::ChapterGroupArray => match value.as_array() {
+                Some(items) => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for (idx, item) in items.iter().enumerate() {
+                        let Some(obj) = item.as_object() else {
+                            return Err(format!(
+                                "invalid params: `{key}[{idx}]` must be an object with `chapters` and optional `message`"
+                            ));
+                        };
+                        for k in obj.keys() {
+                            if k != "chapters" && k != "message" {
+                                return Err(format!(
+                                    "invalid params: unknown field `{k}` in `{key}[{idx}]`"
+                                ));
+                            }
+                        }
+                        let Some(chs) = obj.get("chapters").and_then(Value::as_array) else {
+                            return Err(format!(
+                                "invalid params: `{key}[{idx}].chapters` must be a non-empty array of strings"
+                            ));
+                        };
+                        if chs.is_empty() {
+                            return Err(format!(
+                                "invalid params: `{key}[{idx}].chapters` must not be empty"
+                            ));
+                        }
+                        let mut ch_out = Vec::with_capacity(chs.len());
+                        for c in chs {
+                            let Some(s) = c.as_str() else {
+                                return Err(format!(
+                                    "invalid params: `{key}[{idx}].chapters` entries must be strings"
+                                ));
+                            };
+                            ch_out.push(s.to_owned());
+                        }
+                        let mut g_obj = serde_json::Map::new();
+                        g_obj.insert("chapters".to_owned(), json!(ch_out));
+                        if let Some(msg) = obj.get("message") {
+                            let Some(s) = msg.as_str() else {
+                                return Err(format!(
+                                    "invalid params: `{key}[{idx}].message` must be a string"
+                                ));
+                            };
+                            g_obj.insert("message".to_owned(), json!(s));
+                        }
+                        out.push(Value::Object(g_obj));
+                    }
+                    validated.insert(key.clone(), json!(out));
+                }
+                None => {
+                    return Err(format!(
+                        "invalid params: `{key}` must be an array of `{{ chapters, message? }}` objects"
+                    ));
+                }
+            },
         }
     }
     Ok(Value::Object(validated))
 }
 
+const MAX_INLINE_TEXT_CONTENT_BYTES: usize = 64 * 1024;
+
+fn format_tool_text_content(result: &Value) -> String {
+    let compact = serde_json::to_string(result).unwrap_or_else(|_| result.to_string());
+    if compact.len() <= MAX_INLINE_TEXT_CONTENT_BYTES {
+        return compact;
+    }
+    let mut parts = vec![format!("{} bytes", compact.len())];
+    if let Some(obj) = result.as_object() {
+        for key in ["files", "entries", "matches", "chapters", "views", "omitted_paths"] {
+            if let Some(arr) = obj.get(key).and_then(Value::as_array) {
+                parts.push(format!("{key}={}", arr.len()));
+            }
+        }
+        if let Some(omitted) = obj.get("omitted_count").and_then(Value::as_u64) {
+            parts.push(format!("omitted_count={omitted}"));
+        }
+        if obj.get("truncated").and_then(Value::as_bool) == Some(true) {
+            parts.push("truncated=true".to_owned());
+        }
+    }
+    format!(
+        "Response summary ({}); full payload is in structuredContent.",
+        parts.join(", ")
+    )
+}
+
 fn send_tool_result(stdout: &mut impl Write, id: &Value, result: &Value) -> io::Result<()> {
-    let text =
-        serde_json::to_string_pretty(result).unwrap_or_else(|_| result.to_string());
+    let text = format_tool_text_content(result);
     send_result(
         stdout,
         id,
@@ -2860,6 +3045,7 @@ mod tests {
         }
         for field in [
             "chapters",
+            "chapter_groups",
             "mode",
             "all_actors",
             "compact_chapters",
@@ -2873,6 +3059,55 @@ mod tests {
                 "missing description for `{field}` on sheaf_v2_commit"
             );
         }
+        assert_eq!(commit_props["chapter_groups"]["type"], json!("array"));
+    }
+
+    #[test]
+    fn wave2_mcp_chapter_list_log_kinds_and_chapter_groups_validate() {
+        let cfg = test_config(true);
+        let tools = tool_definitions(&cfg);
+        let ch_tool = tools
+            .iter()
+            .find(|t| t.name == "sheaf_v2_chapter")
+            .unwrap();
+        let ch_list = validate_arguments(
+            ch_tool,
+            &json!({ "action": "list", "uncommitted_only": true, "limit": 20 }),
+        )
+        .expect("valid chapter list");
+        assert_eq!(ch_list["action"], "list");
+
+        let log_tool = tools.iter().find(|t| t.name == "sheaf_v2_log").unwrap();
+        let log_v = validate_arguments(log_tool, &json!({ "kinds": ["chapter"] }))
+            .expect("valid log kinds");
+        assert_eq!(log_v["kinds"], json!(["chapter"]));
+
+        let commit_tool = tools.iter().find(|t| t.name == "sheaf_v2_commit").unwrap();
+        let cg = validate_arguments(
+            commit_tool,
+            &json!({
+                "chapter_groups": [
+                    { "chapters": ["c1", "c2"], "message": "feat: one" },
+                    { "chapters": ["c3"] }
+                ]
+            }),
+        )
+        .expect("valid chapter_groups");
+        assert_eq!(cg["chapter_groups"].as_array().unwrap().len(), 2);
+        assert!(
+            validate_arguments(
+                commit_tool,
+                &json!({ "chapter_groups": [{ "chapters": [] }] })
+            )
+            .is_err()
+        );
+        assert!(
+            validate_arguments(
+                commit_tool,
+                &json!({ "chapter_groups": [{ "chapters": ["c1"], "bogus": 1 }] })
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -3124,5 +3359,40 @@ mod windows_tests {
         let structured = &lines[2]["result"]["structuredContent"];
         assert_eq!(structured["backend"], json!("windows"));
         assert_eq!(structured["last_lsn"], json!(42));
+    }
+
+    #[test]
+    fn send_tool_result_summarizes_large_payload_without_duplicating_text() {
+        let large_diff = "x".repeat(80_000);
+        let payload = json!({
+            "root": "/repo",
+            "files": [{ "path": "big.txt", "unified_diff": large_diff }],
+            "truncated": true,
+            "omitted_count": 3,
+            "omitted_paths": ["a.txt", "b.txt", "c.txt"],
+        });
+        let mut out = Vec::new();
+        send_tool_result(&mut out, &json!(1), &payload).expect("send_tool_result");
+        let resp: Value = serde_json::from_slice(&out).expect("valid json");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.len() < 512,
+            "expected short summary for large payload, got {} bytes: {text}",
+            text.len()
+        );
+        assert!(text.contains("files=1"));
+        assert!(text.contains("truncated=true"));
+        assert!(text.contains("omitted_count=3"));
+        assert_eq!(
+            resp["result"]["structuredContent"]["files"][0]["path"],
+            json!("big.txt")
+        );
+        assert_eq!(
+            resp["result"]["structuredContent"]["files"][0]["unified_diff"]
+                .as_str()
+                .unwrap()
+                .len(),
+            80_000
+        );
     }
 }

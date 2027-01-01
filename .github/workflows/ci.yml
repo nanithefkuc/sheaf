@@ -53,6 +53,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      # Ubuntu's fusermount3 profile permits /tmp/** mountpoints but not
+      # /dev/shm/**. Give the real overlay test its own RAM filesystem.
+      - &overlay-tmpfs
+        name: Prepare private tmpfs for unprivileged OverlayFS Views
+        run: |
+          test -c /dev/fuse
+          command -v fuse-overlayfs || { sudo apt-get update -qq && sudo apt-get install -y -qq fuse-overlayfs; }
+          root=$(mktemp -d /tmp/sheaf-overlay.XXXXXXXX)
+          sudo mount -t tmpfs -o "size=64M,mode=0700,uid=$(id -u),gid=$(id -g),nosuid,nodev" tmpfs "$root"
+          echo "SHEAF_TEST_OVERLAY_TMPFS=$root" >> "$GITHUB_ENV"
       - name: Run workspace tests (cargo targets each crate's tests)
         run: cargo test --workspace --no-fail-fast
 
@@ -72,6 +82,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq gcc-aarch64-linux-gnu libc6-arm64-cross qemu-user file
+      - *overlay-tmpfs
       - name: Build release binaries for aarch64-unknown-linux-gnu
         run: |
           cargo build --release --workspace --target aarch64-unknown-linux-gnu

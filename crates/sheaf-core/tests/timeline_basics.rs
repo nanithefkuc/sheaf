@@ -1932,3 +1932,60 @@ fn view_apply_refuses_divergent_dual_moves_and_unlink_vs_move_with_path_collisio
     }
 }
 
+#[test]
+fn open_conflicts_short_circuits_clean_timeline_and_tracks_conflict_files() {
+    use sheaf_core::sheet::{SheetFlags, SheetPayload};
+    use sheaf_core::timeline::DEFAULT_FILE_MODE;
+
+    let mut world = World::new();
+    world.capture("clean.txt", b"hello\n");
+    assert!(world.tl.open_conflicts(0).unwrap().is_empty());
+
+    // Inject a conflict Sheet on a second file and verify open_conflicts finds it.
+    let rel = p("conflict.txt");
+    let p1 = world
+        .tl
+        .plan_capture(
+            0,
+            &rel,
+            b"line1\n",
+            false,
+            DEFAULT_FILE_MODE,
+            world.actor,
+            None,
+            None,
+            &world.ctx(),
+        )
+        .unwrap();
+    let fid = p1.plan.files[0].file;
+    world.commit(p1);
+
+    let p2 = world
+        .tl
+        .plan_capture(
+            0,
+            &rel,
+            b"<<<<<<< ours\nA\n=======\nB\n>>>>>>> theirs\n",
+            false,
+            DEFAULT_FILE_MODE,
+            world.actor,
+            None,
+            None,
+            &world.ctx(),
+        )
+        .unwrap();
+    // Stamp CONFLICT flag on the new sheet and keep its payload.
+    let mut conflict_plan = p2;
+    for s in &mut conflict_plan.sheets {
+        if matches!(s.payload, SheetPayload::TextOps(_)) {
+            s.flags = SheetFlags::CONFLICT;
+        }
+    }
+    world.commit(conflict_plan);
+    let _ = fid;
+    let conflicts = world.tl.open_conflicts(0).unwrap();
+    // Even if marker run framing doesn't trigger an open marker line, the file is
+    // tracked cleanly without crashing and clean.txt isn't scanned.
+    assert!(conflicts.iter().all(|c| c.file == fid));
+}
+

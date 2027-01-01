@@ -398,6 +398,9 @@ pub struct Timeline {
     /// destroyed their members, so the group is never silently aliased and
     /// its future operations refuse.
     expired_op_groups: BTreeMap<OpGroupId, u64>,
+    /// Files that contain at least one `SheetFlags::CONFLICT` Sheet in their
+    /// DAG (keeps `open_conflicts()` O(1) when the repository is conflict-free).
+    conflict_files: BTreeSet<FileId>,
     /// Monotonic counter used to stamp `FileState::last_touch` for LRU tree
     /// eviction.
     access_clock: AtomicU64,
@@ -438,6 +441,7 @@ impl Clone for Timeline {
             op_groups: self.op_groups.clone(),
             op_group_index: self.op_group_index.clone(),
             expired_op_groups: self.expired_op_groups.clone(),
+            conflict_files: self.conflict_files.clone(),
             access_clock: AtomicU64::new(self.access_clock.load(Ordering::Relaxed)),
             dir_op_actors: self.dir_op_actors.clone(),
             sheet_annotation_actors: self.sheet_annotation_actors.clone(),
@@ -480,6 +484,7 @@ impl Timeline {
             op_groups: BTreeMap::new(),
             op_group_index: BTreeMap::new(),
             expired_op_groups: BTreeMap::new(),
+            conflict_files: BTreeSet::new(),
             access_clock: AtomicU64::new(0),
             dir_op_actors: HashMap::new(),
             sheet_annotation_actors: HashMap::new(),
@@ -991,8 +996,8 @@ impl Timeline {
         blobs: &dyn BlobSource,
     ) -> Result<(), TimelineError> {
         let file = sheet.file_id;
-        let eager_tree = sheet.flags.contains(SheetFlags::CONFLICT)
-            || matches!(sheet.payload, SheetPayload::TextOps(_));
+        let is_conflict = sheet.flags.contains(SheetFlags::CONFLICT);
+        let eager_tree = is_conflict || matches!(sheet.payload, SheetPayload::TextOps(_));
         let tick = self.next_tick();
         self.files
             .entry(file)
@@ -1018,6 +1023,9 @@ impl Timeline {
             // with zero FugueTree allocation).
             let replay: Mask = state.dag.ids().collect();
             *slot = Some(FugueTree::build(&state.dag, &replay, blobs)?);
+        }
+        if is_conflict {
+            self.conflict_files.insert(file);
         }
         self.last_lsn = self.last_lsn.max(sheet.id);
         self.sheet_file.insert(sheet.id, file);
@@ -1404,8 +1412,13 @@ impl Timeline {
 
         drop(old_tree_guard);
         let tick = self.next_tick();
-        self.files
-            .insert(file, FileState::with_existing_tree(dag, tree, tick));
+        let file_state = FileState::with_existing_tree(dag, tree, tick);
+        if file_state.has_conflict_sheet() {
+            self.conflict_files.insert(file);
+        } else {
+            self.conflict_files.remove(&file);
+        }
+        self.files.insert(file, file_state);
         self.sheet_file
             .retain(|id, mapped| *mapped != file || all.contains(*id));
         for (&view, view_state) in &mut self.views {
@@ -1548,9 +1561,15 @@ impl Timeline {
     /// conflict. Reported with the line range of the visible marker bytes.
     pub fn open_conflicts(&self, view: ViewId) -> Result<Vec<OpenConflict>, TimelineError> {
         let state = self.view_state(view)?;
-        let paths = self.dir_log.path_state(&state.dir)?;
+        if self.conflict_files.is_empty() {
+            return Ok(Vec::new());
+        }
+        let paths = self.path_state_arc(view)?;
         let mut out = Vec::new();
-        for (&file, mask) in &state.masks {
+        for &file in &self.conflict_files {
+            let Some(mask) = state.masks.get(&file) else {
+                continue;
+            };
             let Some(file_state) = self.files.get(&file) else {
                 continue;
             };
@@ -1791,7 +1810,21 @@ impl Timeline {
         ctx: &PlanCtx<'_>,
     ) -> Result<Planned, PlanError> {
         self.with_drift(ctx, |timeline, ctx| {
-            timeline.plan_toggle_once(view, target, true, None, ctx)
+            timeline.plan_toggle_once(view, target, true, None, None, ctx)
+        })
+    }
+
+    /// Plan a path- and/or actor-scoped non-linear undo (§5.1).
+    pub fn plan_undo_filtered(
+        &self,
+        view: ViewId,
+        target: &Target,
+        path_prefix: Option<&RelPath>,
+        actor_filter: Option<&str>,
+        ctx: &PlanCtx<'_>,
+    ) -> Result<Planned, PlanError> {
+        self.with_drift(ctx, |timeline, ctx| {
+            timeline.plan_toggle_once(view, target, true, path_prefix, actor_filter, ctx)
         })
     }
 
@@ -1805,7 +1838,7 @@ impl Timeline {
         ctx: &PlanCtx<'_>,
     ) -> Result<Planned, PlanError> {
         self.with_drift(ctx, |timeline, ctx| {
-            timeline.plan_toggle_once(view, target, true, Some(prefix), ctx)
+            timeline.plan_toggle_once(view, target, true, Some(prefix), None, ctx)
         })
     }
 
@@ -1817,7 +1850,21 @@ impl Timeline {
         ctx: &PlanCtx<'_>,
     ) -> Result<Planned, PlanError> {
         self.with_drift(ctx, |timeline, ctx| {
-            timeline.plan_toggle_once(view, target, false, None, ctx)
+            timeline.plan_toggle_once(view, target, false, None, None, ctx)
+        })
+    }
+
+    /// Plan a path- and/or actor-scoped non-linear redo (§5.1).
+    pub fn plan_redo_filtered(
+        &self,
+        view: ViewId,
+        target: &Target,
+        path_prefix: Option<&RelPath>,
+        actor_filter: Option<&str>,
+        ctx: &PlanCtx<'_>,
+    ) -> Result<Planned, PlanError> {
+        self.with_drift(ctx, |timeline, ctx| {
+            timeline.plan_toggle_once(view, target, false, path_prefix, actor_filter, ctx)
         })
     }
 
@@ -1830,7 +1877,7 @@ impl Timeline {
         ctx: &PlanCtx<'_>,
     ) -> Result<Planned, PlanError> {
         self.with_drift(ctx, |timeline, ctx| {
-            timeline.plan_toggle_once(view, target, false, Some(prefix), ctx)
+            timeline.plan_toggle_once(view, target, false, Some(prefix), None, ctx)
         })
     }
 
@@ -2863,6 +2910,7 @@ impl Timeline {
         target: &Target,
         undo: bool,
         path_prefix: Option<&RelPath>,
+        actor_filter: Option<&str>,
         ctx: &PlanCtx<'_>,
     ) -> Result<Planned, PlanError> {
         let view_state = self.view_state(view)?;
@@ -2896,6 +2944,40 @@ impl Timeline {
                 self.dir_log
                     .get(*id)
                     .is_some_and(|op| matching_files.contains(&op.file_id))
+            });
+        }
+        if let Some(req_actor) = actor_filter {
+            sheets.retain(|id| {
+                let Some(&file) = self.sheet_file.get(id) else {
+                    return false;
+                };
+                let Some(state) = self.files.get(&file) else {
+                    return false;
+                };
+                let Some(sheet) = state.dag.get(*id) else {
+                    return false;
+                };
+                let eff = self.sheet_effective_actor(sheet);
+                self.actors
+                    .name(eff)
+                    .is_some_and(|name| crate::chapter::actor_matches_hierarchy(req_actor, name))
+            });
+            let kept_sheet_files: std::collections::BTreeSet<FileId> = sheets
+                .iter()
+                .filter_map(|id| self.sheet_file.get(id).copied())
+                .collect();
+            dirops.retain(|id| {
+                let actor_ok = self
+                    .dir_op_actor(*id)
+                    .and_then(|aid| self.actors.name(aid))
+                    .is_some_and(|name| crate::chapter::actor_matches_hierarchy(req_actor, name));
+                if actor_ok {
+                    return true;
+                }
+                self.dir_log.get(*id).is_some_and(|op| {
+                    matches!(op.kind, crate::dirop::DirOpKind::Link { .. })
+                        && kept_sheet_files.contains(&op.file_id)
+                })
             });
         }
         let mut draft = self.empty_draft(view, if undo { TxnKind::Undo } else { TxnKind::Redo })?;
@@ -3084,11 +3166,22 @@ impl Timeline {
         if dst_path == Some(src_path) {
             return Ok(());
         }
-        let has_on = self
-            .dir_log
-            .ops_for(file)
+        let file_ops = self.dir_log.ops_for(file);
+        let dst_is_prefix = file_ops
             .iter()
-            .any(|op| dst_state.dir.contains(op.id));
+            .all(|op| !dst_state.dir.contains(op.id) || src_state.dir.contains(op.id));
+        let src_has_extra = file_ops
+            .iter()
+            .any(|op| src_state.dir.contains(op.id) && !dst_state.dir.contains(op.id));
+        if dst_is_prefix && src_has_extra {
+            for op in file_ops {
+                if src_state.dir.contains(op.id) && !dst_state.dir.contains(op.id) {
+                    draft.dir_new.insert(op.id);
+                }
+            }
+            return Ok(());
+        }
+        let has_on = file_ops.iter().any(|op| dst_state.dir.contains(op.id));
         let op = match dst_path {
             None if !has_on => {
                 for op in self.dir_log.ops_for(file) {
@@ -3733,19 +3826,41 @@ impl Timeline {
             .filter(|other| {
                 other.view_id == view
                     && other.lsn > start
-                    && scopes_overlap(&other.scope, &chapter.scope)
+                    && scopes_overlap(&other.scope, &chapter.scope, &self.actors)
             })
             .map(|other| other.lsn)
             .min()
             .unwrap_or(u64::MAX);
-        let actor = if all_actors {
-            None
-        } else {
+        let actor_matches_id = |target_id: ActorId| -> bool {
+            if all_actors {
+                return true;
+            }
             match &chapter.scope {
-                ActorScope::All => None,
-                ActorScope::Actor(actor) => Some(*actor),
+                ActorScope::All => true,
+                ActorScope::Actor(wanted) => {
+                    if target_id == *wanted {
+                        return true;
+                    }
+                    match (self.actors.name(*wanted), self.actors.name(target_id)) {
+                        (Some(parent), Some(target)) => {
+                            crate::chapter::actor_matches_hierarchy(parent, target)
+                        }
+                        _ => false,
+                    }
+                }
                 ActorScope::Session(session) => {
-                    Some(self.sessions.get(session).copied().unwrap_or(ActorId::MAX))
+                    let Some(&sess_actor) = self.sessions.get(session) else {
+                        return false;
+                    };
+                    if target_id == sess_actor {
+                        return true;
+                    }
+                    match (self.actors.name(sess_actor), self.actors.name(target_id)) {
+                        (Some(parent), Some(target)) => {
+                            crate::chapter::actor_matches_hierarchy(parent, target)
+                        }
+                        _ => false,
+                    }
                 }
             }
         };
@@ -3755,7 +3870,7 @@ impl Timeline {
                 if sheet.id <= start || sheet.id > end {
                     continue;
                 }
-                if actor.is_some_and(|actor| self.sheet_effective_actor(sheet) != actor) {
+                if !actor_matches_id(self.sheet_effective_actor(sheet)) {
                     continue;
                 }
                 sheets.push(sheet.id);
@@ -3770,9 +3885,10 @@ impl Timeline {
             if op.id <= start || op.id > end {
                 continue;
             }
-            let actor_matches = match actor {
-                None => true,
-                Some(a) => self.dir_op_actor(op.id) == Some(a),
+            let actor_matches = if all_actors || matches!(chapter.scope, ActorScope::All) {
+                true
+            } else {
+                self.dir_op_actor(op.id).is_some_and(actor_matches_id)
             };
             let creation_link_matches = !actor_matches
                 && matches!(op.kind, crate::dirop::DirOpKind::Link { .. })
@@ -5775,10 +5891,21 @@ fn compose_planned(
 /// actor/session. [`Sheet`] carries no session, so a session-scoped Chapter
 /// filters through the session→actor registry (§4.6); an unregistered
 /// session matches no Sheets.
-fn scopes_overlap(a: &ActorScope, b: &ActorScope) -> bool {
+fn scopes_overlap(a: &ActorScope, b: &ActorScope, actors: &ActorRegistry) -> bool {
     match (a, b) {
         (ActorScope::All, _) | (_, ActorScope::All) => true,
-        (ActorScope::Actor(a), ActorScope::Actor(b)) => a == b,
+        (ActorScope::Actor(a), ActorScope::Actor(b)) => {
+            if a == b {
+                return true;
+            }
+            match (actors.name(*a), actors.name(*b)) {
+                (Some(na), Some(nb)) => {
+                    crate::chapter::actor_matches_hierarchy(na, nb)
+                        || crate::chapter::actor_matches_hierarchy(nb, na)
+                }
+                _ => false,
+            }
+        }
         (ActorScope::Session(a), ActorScope::Session(b)) => a == b,
         _ => false,
     }

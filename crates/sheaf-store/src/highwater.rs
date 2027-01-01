@@ -33,6 +33,7 @@ use std::sync::Arc;
 use sheaf_core::ids::Lsn;
 
 use crate::fs::{Fs, PublishMode, publish_file};
+use crate::metrics::StoreIoMetrics;
 
 /// Name of the watermark file inside the generation's `wal/` directory.
 pub const HIGHWATER_FILE: &str = "HIGHWATER";
@@ -145,6 +146,7 @@ pub struct Highwater {
     path: PathBuf,
     current: WatermarkSlot,
     current_slot: usize,
+    metrics: Arc<StoreIoMetrics>,
 }
 
 impl Highwater {
@@ -190,6 +192,7 @@ impl Highwater {
             path,
             current,
             current_slot,
+            metrics: Arc::new(StoreIoMetrics::default()),
         }))
     }
 
@@ -221,7 +224,13 @@ impl Highwater {
             path,
             current: slot,
             current_slot: 0,
+            metrics: Arc::new(StoreIoMetrics::default()),
         })
+    }
+
+    /// Attaches shared store I/O metrics to this watermark handle.
+    pub fn set_metrics(&mut self, metrics: Arc<StoreIoMetrics>) {
+        self.metrics = metrics;
     }
 
     /// The current slot.
@@ -234,18 +243,23 @@ impl Highwater {
         self.current.bound()
     }
 
-    /// Extends the durable reservation until it covers `until`, by at most
-    /// [`LSN_RESERVE_CHUNK`] per fsynced slot update (§6.1 allocation).
+    /// Extends the durable reservation until it covers `until`, advancing by
+    /// [`LSN_RESERVE_CHUNK`] per fsynced slot update (§6.1 allocation) so
+    /// subsequent small appends reuse the reserved range without repeating
+    /// watermark writes on every batch.
     pub fn reserve(&mut self, until: Lsn) -> Result<(), HighwaterError> {
         while self.current.reserved_lsn < until {
             let next = self
                 .current
                 .reserved_lsn
-                .saturating_add(LSN_RESERVE_CHUNK)
-                .min(until);
+                .saturating_add(LSN_RESERVE_CHUNK);
+            if next == self.current.reserved_lsn {
+                break;
+            }
             let mut slot = self.current;
             slot.reserved_lsn = next;
             self.write_slot(slot)?;
+            self.metrics.record_highwater_reserve(HW_SLOT_LEN);
         }
         Ok(())
     }
@@ -262,7 +276,9 @@ impl Highwater {
         slot.acked_seq = seq;
         slot.acked_offset = offset;
         slot.acked_last_lsn = last_lsn;
-        self.write_slot(slot)
+        self.write_slot(slot)?;
+        self.metrics.record_highwater_ack(HW_SLOT_LEN);
+        Ok(())
     }
 
     /// Writes `slot` (with `counter + 1`) to the alternate sector with
@@ -372,6 +388,22 @@ mod tests {
         let bound = hw.bound();
         hw.reserve(bound).unwrap();
         assert_eq!(hw.slot().reserved_lsn, bound);
+    }
+
+    #[test]
+    fn reserve_lookahead_amortizes_small_appends() {
+        let (fs, dir) = setup();
+        let metrics = Arc::new(StoreIoMetrics::default());
+        let mut hw = Highwater::initialize(fs.clone(), &dir, 1).unwrap();
+        hw.set_metrics(Arc::clone(&metrics));
+        // 100 consecutive small 3-LSN appends should trigger only ONE
+        // reservation sync (reserving LSN_RESERVE_CHUNK ahead).
+        for i in 1..=100u64 {
+            hw.reserve(1 + i * 3).unwrap();
+        }
+        assert_eq!(hw.slot().reserved_lsn, 1 + LSN_RESERVE_CHUNK);
+        assert_eq!(hw.slot().counter, 1);
+        assert_eq!(metrics.snapshot().highwater_reserve_syncs, 1);
     }
 
     #[test]
