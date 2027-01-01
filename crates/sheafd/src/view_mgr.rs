@@ -8197,8 +8197,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn overlayfs_views_share_immutable_lower_handle_unmount_restore_and_gc() {
-        let shm = Path::new("/dev/shm");
+        let configured = std::env::var_os("SHEAF_TEST_OVERLAY_TMPFS");
+        let shm = configured.as_deref().map(Path::new).unwrap_or(Path::new("/dev/shm"));
         if !shm.is_dir() || !is_tmpfs_path(shm).unwrap_or(false) {
+            assert!(configured.is_none(), "expected a tmpfs directory at {}", shm.display());
             return;
         }
         let has_fuse_overlayfs = Command::new("fuse-overlayfs")
@@ -8210,6 +8212,7 @@ mod tests {
             .map(|s| s.success())
             .unwrap_or(false);
         if !has_fuse_overlayfs {
+            assert!(configured.is_none(), "configured overlay tests require fuse-overlayfs");
             return;
         }
 
