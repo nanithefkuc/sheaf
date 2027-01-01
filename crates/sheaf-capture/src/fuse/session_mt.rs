@@ -24,10 +24,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use fuser::consts;
 use tracing::{debug, warn};
 
-use super::backing::Backing;
 use super::inodes::{FuseAttr, NodeKind, SetattrRequest, TimespecRequest, XattrOut};
-use super::reconcile::state_lock;
-use super::vfs::{ENTRY_TTL, NEG_ENTRY_TTL, READDIRPLUS_BATCH, FuseVfs};
+use super::vfs::{ENTRY_TTL, NEG_ENTRY_TTL, FuseVfs, ReaddirPlusItem};
 
 /// Max write payload advertised in `FUSE_INIT`. Keeps per-worker read buffers
 /// small (~132 KiB each vs 16 MiB in `fuser`).
@@ -635,11 +633,13 @@ fn handle_init(fd: RawFd, unique: u64, body: &[u8]) -> io::Result<bool> {
         return Ok(false);
     }
     // Negotiate high-performance FUSE capabilities supported by the kernel
-    // WITHOUT enabling FUSE_WRITEBACK_CACHE (§4.2).
+    // WITHOUT enabling FUSE_WRITEBACK_CACHE (§4.2) and WITHOUT
+    // FUSE_READDIRPLUS_AUTO (which disables READDIRPLUS after the first batch
+    // when tools like `rg` or `git status` drain getdents before stating/opening
+    // entries, turning ~40 batched RPCs into thousands of FUSE_LOOKUPs).
     let wanted: u32 = (consts::FUSE_ASYNC_READ
         | consts::FUSE_BIG_WRITES
         | consts::FUSE_DO_READDIRPLUS
-        | consts::FUSE_READDIRPLUS_AUTO
         | consts::FUSE_PARALLEL_DIROPS
         | consts::FUSE_CACHE_SYMLINKS
         | consts::FUSE_EXPLICIT_INVAL_DATA
@@ -963,8 +963,8 @@ fn dispatch(
                 return;
             }
             let arg = unsafe { read_pod::<WireReadIn>(body) };
-            match vfs.read(arg.fh, arg.offset, arg.size) {
-                Ok(data) => reply_bytes(fd, unique, &data),
+            match vfs.read_into(arg.fh, arg.offset, arg.size, scratch) {
+                Ok(()) => reply_bytes(fd, unique, scratch),
                 Err(e) => reply_err(fd, unique, errno_of(&e)),
             }
         }
@@ -1035,11 +1035,13 @@ fn dispatch(
             let max_bytes = arg.size as usize;
             match vfs.readdir(arg.fh, arg.offset) {
                 Ok(entries) => {
+                    let hdr_len = size_of::<WireOutHeader>();
                     scratch.clear();
+                    scratch.resize(hdr_len, 0);
                     for e in entries {
                         let name_bytes = e.name.as_bytes();
                         let ent_len = align8(size_of::<WireDirent>() + name_bytes.len());
-                        if scratch.len() + ent_len > max_bytes {
+                        if (scratch.len() - hdr_len) + ent_len > max_bytes {
                             break;
                         }
                         let dirent = WireDirent {
@@ -1053,7 +1055,7 @@ fn dispatch(
                         let pad = ent_len - size_of::<WireDirent>() - name_bytes.len();
                         scratch.resize(scratch.len() + pad, 0);
                     }
-                    reply_bytes(fd, unique, scratch);
+                    send_prefixed_reply(fd, unique, scratch);
                 }
                 Err(e) => reply_err(fd, unique, errno_of(&e)),
             }
@@ -1198,85 +1200,63 @@ fn handle_readdirplus(
     scratch: &mut Vec<u8>,
 ) {
     vfs.record_readdirplus_metric();
-    if let Err(e) = vfs.ensure_dir_snapshot(fh) {
-        reply_err(fd, unique, errno_of(&e));
-        return;
-    }
-    let (dir_fd, batch) = {
-        let st = state_lock(&vfs.state);
-        let Some(snap) = st.dir_snaps.get(&fh) else {
-            reply_err(fd, unique, libc::EINVAL);
+    let items = match vfs.readdirplus_batch(fh, offset, max_bytes, size_of::<WireDirentPlus>()) {
+        Ok(items) => items,
+        Err(e) => {
+            reply_err(fd, unique, errno_of(&e));
             return;
-        };
-        let (Some(dir_fd), Some(entries)) = (&snap.dir_fd, &snap.entries) else {
-            reply_err(fd, unique, libc::EINVAL);
-            return;
-        };
-        let start = offset.max(0) as usize;
-        let batch: Vec<(std::ffi::OsString, u64, NodeKind, i64)> = entries
-            .iter()
-            .enumerate()
-            .skip(start)
-            .take(READDIRPLUS_BATCH)
-            .map(|(idx, (name, ino, kind))| (name.clone(), *ino, *kind, (idx + 1) as i64))
-            .collect();
-        (dir_fd.clone(), batch)
+        }
     };
-
+    let hdr_len = size_of::<WireOutHeader>();
     scratch.clear();
-    let mut added_lookups: Vec<(u64, libc::stat)> = Vec::new();
-    for (name, ino, _kind, next_off) in batch {
-        let name_bytes = name.as_bytes();
-        let ent_len = align8(size_of::<WireDirentPlus>() + name_bytes.len());
-        if scratch.len() + ent_len > max_bytes {
-            break;
-        }
-        if name_bytes == b"." || name_bytes == b".." {
-            // Kernel skips d_add/nlookup for "." and ".."; emit nodeid=0.
-            let mut entry_out = make_negative_entry_out(Duration::ZERO);
-            entry_out.attr.mode = libc::S_IFDIR as u32;
-            let plus = WireDirentPlus {
-                entry_out,
-                dirent: WireDirent {
-                    ino: 0,
-                    off: next_off,
-                    namelen: name_bytes.len() as u32,
-                    typ: libc::DT_DIR as u32,
-                },
-            };
-            push_pod(scratch, &plus);
-            scratch.extend_from_slice(name_bytes);
-            let pad = ent_len - size_of::<WireDirentPlus>() - name_bytes.len();
-            scratch.resize(scratch.len() + pad, 0);
-            continue;
-        }
-        let stat = match Backing::stat_in_dir(&dir_fd, &name) {
-            Ok(s) => s,
-            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => continue,
-            Err(e) => {
-                vfs.commit_readdirplus_lookups(&added_lookups);
-                reply_err(fd, unique, errno_of(&e));
-                return;
+    scratch.resize(hdr_len, 0);
+    for item in items {
+        match item {
+            ReaddirPlusItem::Dot { name, off } => {
+                let name_bytes = name.as_bytes();
+                let ent_len = align8(size_of::<WireDirentPlus>() + name_bytes.len());
+                let mut entry_out = make_negative_entry_out(Duration::ZERO);
+                entry_out.attr.mode = libc::S_IFDIR as u32;
+                let plus = WireDirentPlus {
+                    entry_out,
+                    dirent: WireDirent {
+                        ino: 0,
+                        off,
+                        namelen: name_bytes.len() as u32,
+                        typ: libc::DT_DIR as u32,
+                    },
+                };
+                push_pod(scratch, &plus);
+                scratch.extend_from_slice(name_bytes);
+                let pad = ent_len - size_of::<WireDirentPlus>() - name_bytes.len();
+                scratch.resize(scratch.len() + pad, 0);
             }
-        };
-        let attr = FuseAttr::from_stat(ino, &stat);
-        let plus = WireDirentPlus {
-            entry_out: make_entry_out(&attr, ENTRY_TTL),
-            dirent: WireDirent {
-                ino,
-                off: next_off,
-                namelen: name_bytes.len() as u32,
-                typ: kind_to_dt(attr.kind),
-            },
-        };
-        push_pod(scratch, &plus);
-        scratch.extend_from_slice(name_bytes);
-        let pad = ent_len - size_of::<WireDirentPlus>() - name_bytes.len();
-        scratch.resize(scratch.len() + pad, 0);
-        added_lookups.push((ino, stat));
+            ReaddirPlusItem::Entry {
+                nodeid,
+                name,
+                off,
+                stat,
+            } => {
+                let name_bytes = name.as_bytes();
+                let ent_len = align8(size_of::<WireDirentPlus>() + name_bytes.len());
+                let kind = NodeKind::from_mode(stat.st_mode);
+                let plus = WireDirentPlus {
+                    entry_out: make_entry_out_from_stat(nodeid, &stat, ENTRY_TTL),
+                    dirent: WireDirent {
+                        ino: nodeid,
+                        off,
+                        namelen: name_bytes.len() as u32,
+                        typ: kind_to_dt(kind),
+                    },
+                };
+                push_pod(scratch, &plus);
+                scratch.extend_from_slice(name_bytes);
+                let pad = ent_len - size_of::<WireDirentPlus>() - name_bytes.len();
+                scratch.resize(scratch.len() + pad, 0);
+            }
+        }
     }
-    vfs.commit_readdirplus_lookups(&added_lookups);
-    reply_bytes(fd, unique, scratch);
+    send_prefixed_reply(fd, unique, scratch);
 }
 
 // ----------------------------------------------------------------------
@@ -1305,6 +1285,27 @@ fn push_pod<T: Copy>(dst: &mut Vec<u8>, val: &T) {
     dst.extend_from_slice(as_bytes(val));
 }
 
+fn send_bytes(fd: RawFd, data: &[u8]) {
+    let rc = unsafe { libc::write(fd, data.as_ptr() as *const libc::c_void, data.len()) };
+    if rc < 0 {
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() != Some(libc::ENOENT) && e.raw_os_error() != Some(libc::ENODEV) {
+            debug!(errno = e.raw_os_error(), "fuse write failed");
+        }
+    }
+}
+
+fn send_prefixed_reply(fd: RawFd, unique: u64, buf: &mut [u8]) {
+    debug_assert!(buf.len() >= size_of::<WireOutHeader>());
+    let hdr = WireOutHeader {
+        len: buf.len() as u32,
+        error: 0,
+        unique,
+    };
+    buf[..size_of::<WireOutHeader>()].copy_from_slice(as_bytes(&hdr));
+    send_bytes(fd, buf);
+}
+
 fn send_iov(fd: RawFd, iovs: &[libc::iovec]) {
     let rc = unsafe { libc::writev(fd, iovs.as_ptr(), iovs.len() as libc::c_int) };
     if rc < 0 {
@@ -1321,12 +1322,7 @@ fn reply_ok(fd: RawFd, unique: u64) {
         error: 0,
         unique,
     };
-    let b = as_bytes(&hdr);
-    let iov = [libc::iovec {
-        iov_base: b.as_ptr() as *mut libc::c_void,
-        iov_len: b.len(),
-    }];
-    send_iov(fd, &iov);
+    send_bytes(fd, as_bytes(&hdr));
 }
 
 fn reply_err(fd: RawFd, unique: u64, errno: libc::c_int) {
@@ -1335,17 +1331,33 @@ fn reply_err(fd: RawFd, unique: u64, errno: libc::c_int) {
         error: -errno.abs(),
         unique,
     };
-    let b = as_bytes(&hdr);
-    let iov = [libc::iovec {
-        iov_base: b.as_ptr() as *mut libc::c_void,
-        iov_len: b.len(),
-    }];
-    send_iov(fd, &iov);
+    send_bytes(fd, as_bytes(&hdr));
 }
 
 fn reply_pod<T: Copy>(fd: RawFd, unique: u64, body: &T) {
+    #[repr(C)]
+    struct Combined<T: Copy> {
+        hdr: WireOutHeader,
+        body: T,
+    }
+    let total = size_of::<WireOutHeader>() + size_of::<T>();
+    if size_of::<Combined<T>>() == total {
+        let msg = Combined {
+            hdr: WireOutHeader {
+                len: total as u32,
+                error: 0,
+                unique,
+            },
+            body: *body,
+        };
+        let bytes = unsafe {
+            std::slice::from_raw_parts(&msg as *const Combined<T> as *const u8, total)
+        };
+        send_bytes(fd, bytes);
+        return;
+    }
     let hdr = WireOutHeader {
-        len: (size_of::<WireOutHeader>() + size_of::<T>()) as u32,
+        len: total as u32,
         error: 0,
         unique,
     };
@@ -1365,18 +1377,26 @@ fn reply_pod<T: Copy>(fd: RawFd, unique: u64, body: &T) {
 }
 
 fn reply_bytes(fd: RawFd, unique: u64, data: &[u8]) {
+    let hdr_len = size_of::<WireOutHeader>();
+    let total = hdr_len + data.len();
     let hdr = WireOutHeader {
-        len: (size_of::<WireOutHeader>() + data.len()) as u32,
+        len: total as u32,
         error: 0,
         unique,
     };
     let hb = as_bytes(&hdr);
     if data.is_empty() {
-        let iov = [libc::iovec {
-            iov_base: hb.as_ptr() as *mut libc::c_void,
-            iov_len: hb.len(),
-        }];
-        send_iov(fd, &iov);
+        send_bytes(fd, hb);
+    } else if total <= 8192 {
+        // Coalesce small reads (most source files) into a single `write(2)`
+        // to skip kernel `import_iovec` overhead.
+        let mut stack = [std::mem::MaybeUninit::<u8>::uninit(); 8192];
+        unsafe {
+            let ptr = stack.as_mut_ptr() as *mut u8;
+            std::ptr::copy_nonoverlapping(hb.as_ptr(), ptr, hdr_len);
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.add(hdr_len), data.len());
+            send_bytes(fd, std::slice::from_raw_parts(ptr, total));
+        }
     } else {
         let iov = [
             libc::iovec {
@@ -1477,6 +1497,39 @@ fn make_entry_out(attr: &FuseAttr, ttl: Duration) -> WireEntryOut {
         entry_valid_nsec: ttl.subsec_nanos(),
         attr_valid_nsec: ttl.subsec_nanos(),
         attr: fuse_attr_to_wire(attr),
+    }
+}
+
+/// Build `WireEntryOut` directly from `libc::stat` without intermediate
+/// `SystemTime` conversions (hot path for `READDIRPLUS`).
+fn make_entry_out_from_stat(nodeid: u64, st: &libc::stat, ttl: Duration) -> WireEntryOut {
+    let clamp_sec = |s: i64| if s < 0 { 0 } else { s };
+    let clamp_nsec = |s: i64, ns: i64| if s < 0 { 0 } else { ns.max(0) as u32 };
+    WireEntryOut {
+        nodeid,
+        generation: 0,
+        entry_valid: ttl.as_secs(),
+        attr_valid: ttl.as_secs(),
+        entry_valid_nsec: ttl.subsec_nanos(),
+        attr_valid_nsec: ttl.subsec_nanos(),
+        attr: WireAttr {
+            ino: nodeid,
+            size: st.st_size as u64,
+            blocks: st.st_blocks as u64,
+            atime: clamp_sec(st.st_atime),
+            mtime: clamp_sec(st.st_mtime),
+            ctime: clamp_sec(st.st_ctime),
+            atimensec: clamp_nsec(st.st_atime, st.st_atime_nsec),
+            mtimensec: clamp_nsec(st.st_mtime, st.st_mtime_nsec),
+            ctimensec: clamp_nsec(st.st_ctime, st.st_ctime_nsec),
+            mode: st.st_mode,
+            nlink: st.st_nlink as u32,
+            uid: st.st_uid,
+            gid: st.st_gid,
+            rdev: st.st_rdev as u32,
+            blksize: st.st_blksize as u32,
+            padding: 0,
+        },
     }
 }
 

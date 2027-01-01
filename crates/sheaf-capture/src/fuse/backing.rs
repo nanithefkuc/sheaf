@@ -24,6 +24,8 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug)]
 pub struct RawDirent {
     pub ino: u64,
+    /// Kernel `d_off` cookie for seeking to the next entry via `lseek`.
+    pub off: i64,
     /// Linux `d_type` value (DT_DIR=4, DT_REG=8, DT_LNK=10, ...).
     pub d_type: u8,
     pub name: OsString,
@@ -102,30 +104,30 @@ impl Backing {
     /// Uses `O_NOFOLLOW` on the final component so a racing symlink swap
     /// fails with `ELOOP` instead of redirecting outside the tree.
     pub fn read_whole(&self, rel: &Path) -> io::Result<Vec<u8>> {
+        self.read_whole_with_hint(rel, None)
+    }
+
+    /// Read a whole regular file relative to `dirfd` with an optional size hint
+    /// (avoids oversized buffer allocations for typical small source files).
+    pub fn read_whole_with_hint(&self, rel: &Path, size_hint: Option<u64>) -> io::Result<Vec<u8>> {
         let fd = self.open_file(rel, libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW, 0)?;
-        let mut out = Vec::with_capacity(64 * 1024);
-        let mut buf = vec![0u8; 256 * 1024];
-        loop {
-            let n = unsafe {
-                libc::read(
-                    fd.as_raw_fd(),
-                    buf.as_mut_ptr() as *mut libc::c_void,
-                    buf.len(),
-                )
-            };
-            if n < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(err);
-            }
-            if n == 0 {
-                break;
-            }
-            out.extend_from_slice(&buf[..n as usize]);
-        }
-        Ok(out)
+        read_fd_all(&fd, size_hint)
+    }
+
+    /// Read a whole regular file relative to an already-open parent directory
+    /// fd (single-component `openat` + sized read, no root-to-leaf walk).
+    pub fn read_whole_in_dir(
+        dirfd: &OwnedFd,
+        name: &OsStr,
+        size_hint: Option<u64>,
+    ) -> io::Result<Vec<u8>> {
+        let fd = Self::open_in_dir(
+            dirfd,
+            name,
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            0,
+        )?;
+        read_fd_all(&fd, size_hint)
     }
 
     /// `readlinkat` relative to `dirfd`; returns the raw target bytes.
@@ -383,28 +385,47 @@ impl Backing {
     }
 
     /// `fstatat(dirfd, name, AT_SYMLINK_NOFOLLOW)` relative to an already-open
-    /// directory descriptor (avoids full path traversal from repo root).
+    /// directory descriptor (avoids full path traversal from repo root and
+    /// stack-allocates the NUL-terminated name for typical filenames).
     pub fn stat_in_dir(dirfd: &OwnedFd, name: &OsStr) -> io::Result<libc::stat> {
-        let c_name = CString::new(name.as_bytes())
-            .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
-        Self::stat_in_dir_cstr(dirfd, &c_name)
+        with_c_name(name, |c_name| Self::stat_in_dir_cstr(dirfd, c_name))
     }
 
     /// `openat(dirfd, name, flags, mode)` relative to an already-open
-    /// directory descriptor (single-component lookup, no root-to-leaf walk).
+    /// directory descriptor (single-component lookup, stack-allocated CStr).
     pub fn open_in_dir(
         dirfd: &OwnedFd,
         name: &OsStr,
         flags: libc::c_int,
         mode: libc::mode_t,
     ) -> io::Result<OwnedFd> {
-        let c_name = CString::new(name.as_bytes())
-            .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
-        let fd = unsafe { libc::openat(dirfd.as_raw_fd(), c_name.as_ptr(), flags, mode) };
-        if fd < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+        with_c_name(name, |c_name| Self::open_in_dir_cstr(dirfd, c_name, flags, mode))
+    }
+
+    /// Read a single `getdents64` chunk from an already-open directory fd into
+    /// `buf`. Returns an empty `Vec` at EOF. Used for incremental directory
+    /// streaming so early-exit readers (`git status`) do O(batch) work.
+    pub fn read_dirents_chunk(fd: &OwnedFd, buf: &mut [u8]) -> io::Result<Vec<RawDirent>> {
+        loop {
+            let n = unsafe {
+                libc::syscall(
+                    libc::SYS_getdents64,
+                    fd.as_raw_fd(),
+                    buf.as_mut_ptr() as *mut libc::c_char,
+                    buf.len(),
+                )
+            };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if n == 0 {
+                return Ok(Vec::new());
+            }
+            return Ok(parse_dirents(&buf[..n as usize]));
         }
     }
 
@@ -471,6 +492,74 @@ fn c_path(rel: &Path) -> io::Result<CString> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "interior NUL in path"))
 }
 
+/// Invoke `f` with a NUL-terminated single-component name without heap
+/// allocation for filenames shorter than 256 bytes.
+fn with_c_name<R>(name: &OsStr, f: impl FnOnce(&CStr) -> io::Result<R>) -> io::Result<R> {
+    let bytes = name.as_bytes();
+    if bytes.contains(&0) {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    if bytes.len() < 256 {
+        let mut stack = [0u8; 256];
+        stack[..bytes.len()].copy_from_slice(bytes);
+        stack[bytes.len()] = 0;
+        // Safety: checked no interior NUL and NUL-terminated at bytes.len().
+        let c_str = unsafe { CStr::from_bytes_with_nul_unchecked(&stack[..=bytes.len()]) };
+        f(c_str)
+    } else {
+        let c_string =
+            CString::new(bytes).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+        f(&c_string)
+    }
+}
+
+/// Read an entire open regular file fd without wasting oversized heap buffers
+/// on typical small source files.
+fn read_fd_all(fd: &OwnedFd, size_hint: Option<u64>) -> io::Result<Vec<u8>> {
+    let hint = match size_hint {
+        Some(s) => s as usize,
+        None => {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } == 0 && st.st_size > 0 {
+                st.st_size as usize
+            } else {
+                0
+            }
+        }
+    };
+    let mut out = Vec::with_capacity(hint.min(4 * 1024 * 1024).saturating_add(1));
+    let mut stack_buf = [0u8; 8192];
+    let mut heap_buf: Option<Vec<u8>> = None;
+    loop {
+        let buf: &mut [u8] = if out.len() >= 16 * 1024 {
+            heap_buf
+                .get_or_insert_with(|| vec![0u8; 64 * 1024])
+                .as_mut_slice()
+        } else {
+            &mut stack_buf
+        };
+        let n = unsafe {
+            libc::read(
+                fd.as_raw_fd(),
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+            )
+        };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n as usize]);
+    }
+    Ok(out)
+}
+
 /// Parse `linux_dirent64` records out of a `getdents64` buffer.
 /// Layout: d_ino (8) | d_off (8) | d_reclen (2) | d_type (1) | d_name (...).
 fn parse_dirents(buf: &[u8]) -> Vec<RawDirent> {
@@ -478,6 +567,7 @@ fn parse_dirents(buf: &[u8]) -> Vec<RawDirent> {
     let mut off = 0usize;
     while off + 19 <= buf.len() {
         let ino = u64::from_ne_bytes(buf[off..off + 8].try_into().unwrap());
+        let d_off = i64::from_ne_bytes(buf[off + 8..off + 16].try_into().unwrap());
         let reclen = u16::from_ne_bytes(buf[off + 16..off + 18].try_into().unwrap()) as usize;
         if reclen < 19 || off + reclen > buf.len() {
             break;
@@ -489,7 +579,12 @@ fn parse_dirents(buf: &[u8]) -> Vec<RawDirent> {
             .position(|&b| b == 0)
             .unwrap_or(name_area.len());
         let name = OsString::from_vec(name_area[..end].to_vec());
-        out.push(RawDirent { ino, d_type, name });
+        out.push(RawDirent {
+            ino,
+            off: d_off,
+            d_type,
+            name,
+        });
         off += reclen;
     }
     out

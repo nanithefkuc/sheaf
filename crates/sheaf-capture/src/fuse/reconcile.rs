@@ -30,9 +30,10 @@ use super::backing::{Backing, is_hard_ignored};
 use super::inodes::{InoKey, NodeKind, Observed, Projection, hash_image};
 use super::save::{CaptureBoundary, FuseState, PendingObs};
 
-/// Batch size for unlocked import image reads so `Mutex<FuseState>` is only
-/// held for microseconds at a time during initial mount import.
-const IMPORT_BATCH: usize = 64;
+/// Batch size for unlocked import inode registration and image reads so
+/// `Mutex<FuseState>` is only held for microseconds at a time during initial
+/// mount import (never stalling live `git status` / `rg` requests).
+const IMPORT_BATCH: usize = 32;
 
 /// Walk the backing tree completely outside `Mutex<FuseState>`, using per-dir
 /// `openat(O_DIRECTORY|O_NOFOLLOW)` + `getdents64` + `fstatat(dir_fd, name)`.
@@ -79,6 +80,12 @@ fn walk_backing_unlocked(
                 dir_fds.push((dir.clone(), (ds.st_dev as u64, ds.st_ino), dir_fd.clone()));
             }
         }
+        let dir_abs = if dir.as_os_str().is_empty() {
+            classifier.root().to_path_buf()
+        } else {
+            classifier.root().join(&dir)
+        };
+        let dir_ctx = classifier.dir_context(&dir_abs);
         for e in raw {
             if e.name == "." || e.name == ".." {
                 continue;
@@ -99,7 +106,7 @@ fn walk_backing_unlocked(
             // (`volatile.exclude`, e.g. `target/`, `node_modules/`), as well
             // as oversized volatile files (> `max_volatile_file_bytes`): they
             // never receive Sheets or recovery-ring entries (§4.3).
-            let class = classifier.classify(&classifier.root().join(&path), is_dir);
+            let class = dir_ctx.classify_child(&e.name, is_dir);
             match class {
                 PathClass::HardIgnored => continue,
                 PathClass::Volatile => {
@@ -212,14 +219,30 @@ impl FuseState {
             &walk_classifier,
             options.max_volatile_file_bytes,
         )?;
-        // Brief lock: classify entries and baseline discovered inodes.
-        let to_read: Vec<(u64, PathBuf, Observed, NodeKind, u32)> = {
+        // Build a fast local lookup of opened dirfds so import reads use
+        // single-component `openat(parent_dfd, file_name)` with exact size hint.
+        let dir_fd_map: std::collections::HashMap<PathBuf, Arc<std::os::fd::OwnedFd>> = dir_fds
+            .iter()
+            .map(|(p, _, fd)| (p.clone(), Arc::clone(fd)))
+            .collect();
+        // Register discovered inodes in small chunks so `Mutex<FuseState>` is
+        // never held across thousands of entries while live FUSE requests run.
+        let mut to_read: Vec<(u64, PathBuf, Observed, NodeKind, u32)> =
+            Vec::with_capacity(raw.len());
+        let mut raw_iter = raw.into_iter();
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let chunk: Vec<WalkEntry> = raw_iter.by_ref().take(IMPORT_BATCH).collect();
+            if chunk.is_empty() {
+                break;
+            }
             let mut st = state_lock(state);
             if st.import_done {
                 return Ok(());
             }
-            let out = st.classify_walk(raw, complete, WalkMode::Import);
-            let mut work = Vec::new();
+            let out = st.classify_walk(chunk, complete, WalkMode::Import);
             for entry in out.entries {
                 if stop.load(Ordering::Relaxed) {
                     break;
@@ -255,16 +278,18 @@ impl FuseState {
                     continue;
                 }
                 let read_path = rec.primary_path.clone().unwrap_or(path);
-                work.push((nodeid, read_path, observed, kind, mode));
+                to_read.push((nodeid, read_path, observed, kind, mode));
             }
-            // Populate dir_fd_cache before building FastInode entries in Phase 4.
+        }
+        // Populate dir_fd_cache before building FastInode entries in Phase 4.
+        if !dir_fds.is_empty() {
+            let mut st = state_lock(state);
             for (dir_path, key, dfd) in dir_fds {
                 if let Some(&dir_nodeid) = st.by_key.get(&key) {
                     st.cache_dir_fd(dir_nodeid, dir_path, dfd);
                 }
             }
-            work
-        };
+        }
         // Read + hash outside Mutex<FuseState> in small chunks, committing
         // each chunk under a brief lock.
         for chunk in to_read.chunks(IMPORT_BATCH) {
@@ -277,7 +302,18 @@ impl FuseState {
                     break;
                 }
                 let bytes = match kind {
-                    NodeKind::Regular => backing.read_whole(path),
+                    NodeKind::Regular => {
+                        let parent_dfd = path
+                            .parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .and_then(|p| dir_fd_map.get(p));
+                        match (parent_dfd, path.file_name()) {
+                            (Some(dfd), Some(name)) => {
+                                Backing::read_whole_in_dir(dfd, name, Some(observed.size))
+                            }
+                            _ => backing.read_whole_with_hint(path, Some(observed.size)),
+                        }
+                    }
                     NodeKind::Symlink => backing.readlink(path),
                     _ => continue,
                 };
@@ -448,7 +484,7 @@ impl FuseState {
         // verified-clean and skip queueing a redundant no-op Upsert.
         let is_symlink = kind == NodeKind::Symlink;
         let executable = !is_symlink && (mode & 0o111 != 0);
-        if let Some(committed) = self.committed_projection_for(&emit_path) {
+        if let Some((committed, revision)) = self.committed_projection_for(&emit_path) {
             if committed.hash == new_proj.hash
                 && committed.size == new_proj.size
                 && committed.executable == executable
@@ -458,7 +494,7 @@ impl FuseState {
                     rec.projection = Some(Box::new(new_proj));
                 }
                 if !is_symlink {
-                    self.record_verified_clean(nodeid, observed, committed, false);
+                    self.record_verified_clean(nodeid, observed, committed, revision, false);
                 }
                 return;
             }
@@ -810,8 +846,9 @@ impl FuseState {
         }
 
         // 6. Reap dead unlinked inodes (nlookup == 0, no open handles/pending)
-        // so `self.inodes` stays bounded by live tree size across long builds.
+        // and exited synthetic `pid:*` read episodes so memory stays bounded.
         self.reap_dead_inodes();
+        self.episodes.reap_dead_pid_sessions();
     }
 
 }
@@ -844,13 +881,6 @@ pub fn reconcile_loop(
     let mut next_drain_retry: Option<Instant> = None;
     let mut last_drain_warn: Option<Instant> = None;
     let mut suppressed_drain_warns: u64 = 0;
-    // Give `mount_fuse`'s `seed_projection_tracking()` a brief head start so
-    // `run_import_pass_unlocked` observes the seeded store projections and
-    // skips queueing redundant no-op upserts on mount.
-    {
-        let wake = state_lock(&state).delivery_wake.clone();
-        wake.wait(Duration::from_millis(15));
-    }
     loop {
         if stop.load(Ordering::Relaxed) || !session_alive.load(Ordering::Relaxed) {
             break;

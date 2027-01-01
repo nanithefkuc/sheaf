@@ -528,27 +528,56 @@ impl Classifier {
         LITTER_PATTERNS.iter().any(|p| glob_match(p, name))
     }
 
+    /// Build a reusable per-directory context for top-down tree walks where
+    /// `dir_abs` (and all of its ancestors) are already known to be
+    /// non-ignored. Ensures `.gitignore` matchers for `dir_abs` and its
+    /// ancestors once so classifying thousands of direct children avoids
+    /// repeated ancestor walks and allocations.
+    pub fn dir_context(&self, dir_abs: &Path) -> DirClassifyCtx<'_> {
+        let mut ancestors = self.ancestor_dirs(dir_abs);
+        if dir_abs != self.root && dir_abs.starts_with(&self.root) {
+            ancestors.push(dir_abs.to_path_buf());
+        }
+        {
+            let mut st = self.state.borrow_mut();
+            st.ensure_dir(&self.root);
+            for dir in &ancestors {
+                st.ensure_dir(dir);
+            }
+        }
+        DirClassifyCtx {
+            classifier: self,
+            dir_abs: dir_abs.to_path_buf(),
+            ancestors,
+        }
+    }
+
     /// Evaluate the full rule chain for one absolute path (git precedence:
     /// last match wins; deeper `.gitignore` files override shallower ones;
     /// `.sheaf/ignore` wins over everything). Lazily registers directories
     /// it encounters.
     fn chain_match(&self, abs: &Path, is_dir: bool) -> MatchState {
+        let ancestors = self.ancestor_dirs(abs);
         // Pass 1: ensure matchers exist for the root and every ancestor
         // directory of `abs`.
         {
             let mut st = self.state.borrow_mut();
             st.ensure_dir(&self.root);
-            for dir in self.ancestor_dirs(abs) {
-                st.ensure_dir(&dir);
+            for dir in &ancestors {
+                st.ensure_dir(dir);
             }
         }
         // Pass 2: fold matches, shallowest source first, last match wins.
+        self.chain_match_with_ancestors(abs, is_dir, &ancestors)
+    }
+
+    fn chain_match_with_ancestors(&self, abs: &Path, is_dir: bool, ancestors: &[PathBuf]) -> MatchState {
         let st = self.state.borrow();
         let mut state = MatchState::None;
         state = fold(state, st.global.matched(abs, is_dir));
         state = fold(state, st.repo_exclude.matched(abs, is_dir));
-        for dir in self.ancestor_dirs(abs) {
-            if let Some(gi) = st.dir_gitignores.get(&dir) {
+        for dir in ancestors {
+            if let Some(gi) = st.dir_gitignores.get(dir) {
                 state = fold(state, gi.matched(abs, is_dir));
             }
         }
@@ -591,6 +620,39 @@ impl Classifier {
             candidates.push(p.clone());
         }
         candidates
+    }
+}
+
+/// Pre-computed ancestor context for classifying direct children of a known
+/// non-ignored directory during top-down tree walks.
+pub struct DirClassifyCtx<'a> {
+    classifier: &'a Classifier,
+    dir_abs: PathBuf,
+    ancestors: Vec<PathBuf>,
+}
+
+impl<'a> DirClassifyCtx<'a> {
+    /// Classify direct child `name` under `self.dir_abs` without re-checking
+    /// already-verified non-ignored ancestors or allocating `ancestor_dirs`.
+    pub fn classify_child(&self, name: &std::ffi::OsStr, is_dir: bool) -> PathClass {
+        let name_str = name.to_string_lossy();
+        if HARD_IGNORED_DIRS.contains(&name_str.as_ref())
+            || name_str.starts_with(HARD_IGNORED_PREFIX)
+        {
+            return PathClass::HardIgnored;
+        }
+        let child_abs = self.dir_abs.join(name);
+        if self
+            .classifier
+            .chain_match_with_ancestors(&child_abs, is_dir, &self.ancestors)
+            .is_ignore()
+        {
+            return PathClass::Volatile;
+        }
+        if LITTER_PATTERNS.iter().any(|p| glob_match(p, &name_str)) {
+            return PathClass::Litter;
+        }
+        PathClass::Tracked
     }
 }
 

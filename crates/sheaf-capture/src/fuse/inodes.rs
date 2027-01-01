@@ -267,20 +267,38 @@ impl TimespecRequest {
     }
 }
 
-/// Result of `opendir`: lazily materialized directory snapshot.
+/// Streaming directory handle for `opendir`/`readdir`/`readdirplus`.
 ///
 /// With `FOPEN_CACHE_DIR`, warm directory reads are served from kernel cache
-/// without calling `readdir`/`readdirplus`; deferring `openat`+`getdents64`
-/// until the first `readdir`/`readdirplus` avoids scanning thousands of entries
-/// on cached `opendir`+`releasedir` pairs.
+/// without calling `readdir`/`readdirplus`; deferring `openat` + `getdents64`
+/// until the first `readdir`/`readdirplus` avoids syscalls on cached
+/// `opendir`+`releasedir` pairs. Once read, entries are streamed incrementally
+/// via `getdents64` (4 KiB initial chunk, 32 KiB thereafter) using kernel
+/// `d_off` cookies so early-exit callers (`git status`) do O(batch) work.
 #[derive(Debug)]
 pub struct DirSnapshot {
     pub nodeid: u64,
     pub path: PathBuf,
+    pub is_root: bool,
     /// Backing directory fd held open once `readdir`/`readdirplus` runs.
     pub dir_fd: Option<Arc<OwnedFd>>,
-    /// `(name, ino, kind)` in listing order once materialized; offset = index + 1.
-    pub entries: Option<Vec<(std::ffi::OsString, u64, NodeKind)>>,
+    /// Backing device id (`st_dev`) of `dir_fd`.
+    pub dev: u64,
+    /// Cached parent FUSE nodeid (for `..` in `readdir`).
+    pub parent_ino: Option<u64>,
+    /// Unconsumed raw entries buffered from the last `getdents64` chunk.
+    pub buf: Vec<super::backing::RawDirent>,
+    /// Index of next unconsumed entry in `buf`.
+    pub buf_idx: usize,
+    /// Kernel `d_off` expected by the next sequential `readdir`/`readdirplus`.
+    pub expected_off: i64,
+    /// Raw scratch buffer reused across `chunks_read >= 1` `getdents64` calls
+    /// (avoids allocating/zeroing 32 KiB per chunk on large directories).
+    pub raw_buf: Vec<u8>,
+    /// Number of `getdents64` chunks fetched so far.
+    pub chunks_read: u32,
+    /// True once `getdents64` returned 0 (EOF).
+    pub eof: bool,
 }
 
 /// Result of `opendir` registration.

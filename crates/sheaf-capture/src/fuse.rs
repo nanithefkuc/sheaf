@@ -87,6 +87,19 @@ impl FuseVfsBackend {
         sink: Box<dyn CaptureSink>,
         force: bool,
     ) -> io::Result<MountHandle> {
+        Self::mount_with_projections(root, options, sink, force, Vec::new())
+    }
+
+    /// Mount over `root` in place with initial committed projections seeded
+    /// before the background reconciliation/import thread starts (eliminating
+    /// startup races between `seed_projection_tracking` and initial import).
+    pub fn mount_with_projections(
+        root: PathBuf,
+        options: CaptureOptions,
+        sink: Box<dyn CaptureSink>,
+        force: bool,
+        initial_projections: Vec<(PathBuf, Option<CommittedProjection>)>,
+    ) -> io::Result<MountHandle> {
         match mount_at(&root)? {
             MountState::Absent => {}
             MountState::Fuse { .. } => {
@@ -114,9 +127,28 @@ impl FuseVfsBackend {
         // Backing dirfd opened BEFORE the mount (inside FuseVfs::new).
         let vfs = Arc::new(FuseVfs::new(&root, options, sink)?);
         let state = vfs.state.clone();
-        // Operations from the mounting process itself are daemon
-        // materialisation (§4.7): they skip blocking sink delivery.
-        state_lock(&state).daemon_pid = std::process::id();
+        let has_initial_projections = !initial_projections.is_empty();
+        {
+            let mut st = state_lock(&state);
+            // Operations from the mounting process itself are daemon
+            // materialisation (§4.7): they skip blocking sink delivery.
+            st.daemon_pid = std::process::id();
+            if has_initial_projections {
+                st.seed_committed_projections(initial_projections);
+            }
+        }
+        // When invoked from `sheaf up` with Store-seeded projections, complete
+        // the backing-dirfd baseline pass before exposing the mount so the very
+        // first `git status`/`rg` after `sheaf up` sees a warm `FastInodeTable`
+        // and `fast_dirs` with zero background import mutex/I/O contention.
+        // (`run_import_pass_unlocked` never calls the sink or touches the mount,
+        // so it cannot deadlock against the calling Store thread; any drift
+        // queued into `outbox` is drained by `reconcile_loop` below.)
+        if has_initial_projections {
+            if let Err(e) = FuseState::run_import_pass_unlocked(&state) {
+                warn!(errno = e.raw_os_error(), "pre-mount import pass failed; reconcile loop will retry");
+            }
+        }
         let mount_options = [
             MountOption::RW,
             MountOption::DefaultPermissions,

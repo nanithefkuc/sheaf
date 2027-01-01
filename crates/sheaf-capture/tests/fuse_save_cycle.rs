@@ -1658,3 +1658,132 @@ fn ignored_inodes_reap_on_forget_and_tracked_remain_resident() {
     let (re_ino, _) = h.vfs.lookup(target_dir, name("dep.rmeta")).unwrap();
     assert!(h.vfs.getattr(re_ino, None).is_ok());
 }
+
+#[test]
+fn streaming_readdir_and_readdirplus_paginate_and_rewind_cleanly() {
+    use std::collections::BTreeSet;
+
+    let h = Harness::new("stream-readdir");
+    std::fs::create_dir(h.repo.file("many")).unwrap();
+    let expected: BTreeSet<String> = (0..260).map(|i| format!("f_{i:04}.rs")).collect();
+    for fname in &expected {
+        std::fs::write(h.repo.file(&format!("many/{fname}")), format!("// {fname}\n")).unwrap();
+    }
+    let many_ino = lookup(&h, 1, "many");
+
+    // 1. Streaming `readdirplus` paginates from 1 KiB initial chunk through 32 KiB chunks to EOF.
+    let dir_fh = h.vfs.opendir(many_ino).unwrap().fh;
+    let mut seen_plus = BTreeSet::new();
+    let mut off = 0i64;
+    let mut batches = 0usize;
+    loop {
+        let page = h.vfs.readdirplus(dir_fh, off).unwrap();
+        if page.is_empty() {
+            break;
+        }
+        batches += 1;
+        for (de, attr) in page {
+            off = de.offset;
+            assert_eq!(attr.ino, de.ino);
+            assert!(attr.size > 0);
+            assert!(seen_plus.insert(de.name.to_string_lossy().into_owned()));
+        }
+    }
+    assert!(batches >= 2, "expected multi-chunk streaming, got {batches} batch(es)");
+    assert_eq!(seen_plus, expected);
+
+    // Rewind to offset 0 on the same open dir handle yields the full set again.
+    let mut seen_rewind = BTreeSet::new();
+    let mut off = 0i64;
+    loop {
+        let page = h.vfs.readdirplus(dir_fh, off).unwrap();
+        if page.is_empty() {
+            break;
+        }
+        for (de, _) in page {
+            off = de.offset;
+            seen_rewind.insert(de.name.to_string_lossy().into_owned());
+        }
+    }
+    assert_eq!(seen_rewind, expected);
+    h.vfs.releasedir(many_ino, dir_fh).unwrap();
+
+    // 2. Streaming plain `readdir` yields `.`, `..`, and all 260 files without duplicates.
+    let dir_fh2 = h.vfs.opendir(many_ino).unwrap().fh;
+    let mut seen_plain = BTreeSet::new();
+    let mut saw_dot = false;
+    let mut saw_dotdot = false;
+    let mut off = 0i64;
+    loop {
+        let page = h.vfs.readdir(dir_fh2, off).unwrap();
+        if page.is_empty() {
+            break;
+        }
+        for de in page {
+            off = de.offset;
+            let s = de.name.to_string_lossy().into_owned();
+            if s == "." {
+                saw_dot = true;
+            } else if s == ".." {
+                saw_dotdot = true;
+            } else {
+                assert!(seen_plain.insert(s));
+            }
+        }
+    }
+    h.vfs.releasedir(many_ino, dir_fh2).unwrap();
+    assert!(saw_dot && saw_dotdot);
+    assert_eq!(seen_plain, expected);
+}
+
+#[test]
+fn fast_ro_cold_verify_records_hint_and_evicts_on_bypass_change() {
+    // Tests the lock-free `FastInodeTable` `ColdUnverified -> VerifyOnRead -> Verified`
+    // path directly: cold `O_RDONLY` read on a tracked file records a §4.6 Hint
+    // episode without touching `Mutex<FuseState>`, promotes to `Verified`,
+    // survives warm `O_RDONLY` reuse, and refuses to bless after a bypass edit.
+    let h = Harness::new("fast-ro-verify");
+    std::fs::write(h.repo.file("a.txt"), b"v1-bytes").unwrap();
+    // Seed committed projection BEFORE lookup (no `run_import_pass` yet), so
+    // `lookup` registers `ColdUnverified` in `FastInodeTable`.
+    seed_projection(&h, "a.txt", fingerprint(b"v1-bytes", 101, false));
+    let a = lookup(&h, 1, "a.txt");
+
+    // Cold O_RDONLY open + read verifies bytes, records episode (mask 101),
+    // and promotes to `Verified` with `page_cached = true`.
+    let o1 = h.vfs.open(a, O_RDONLY, pid()).unwrap();
+    assert_eq!(h.vfs.read(o1.fh, 0, 128).unwrap(), b"v1-bytes");
+    h.vfs.release(o1.fh, pid()).unwrap();
+
+    // Subsequent blind write by the same session carries Hint(mask 101).
+    let w1 = h.vfs.open(a, O_RDWR, pid()).unwrap();
+    h.vfs.write(w1.fh, 0, b"v2-bytes", 0, pid()).unwrap();
+    h.vfs.release(w1.fh, pid()).unwrap();
+    let upserts = h.upserts("a.txt");
+    assert_eq!(upserts.len(), 1);
+    assert_eq!(upserts[0].2, Provenance::Hint);
+    assert_eq!(upserts[0].4, Some(mask_with(101)));
+
+    // Commit v2 projection, then bypass-modify disk to divergent bytes before
+    // opening O_RDONLY: the fast path must refuse to bind/bless mask 202.
+    h.vfs
+        .note_projection_committed(
+            Path::new("a.txt"),
+            Some(fingerprint(b"v2-bytes", 202, false)),
+            Some(&format!("pid:{}:0", pid())),
+        )
+        .unwrap();
+    std::fs::write(h.repo.file("a.txt"), b"bypass-diverged").unwrap();
+
+    let o2 = h.vfs.open(a, O_RDONLY, pid()).unwrap();
+    assert_eq!(h.vfs.read(o2.fh, 0, 128).unwrap(), b"bypass-diverged");
+    h.vfs.release(o2.fh, pid()).unwrap();
+
+    let w2 = h.vfs.open(a, O_RDWR, pid()).unwrap();
+    h.vfs.write(w2.fh, 0, b"v3-bytes", 0, pid()).unwrap();
+    h.vfs.release(w2.fh, pid()).unwrap();
+    let upserts2 = h.upserts("a.txt");
+    assert_eq!(upserts2.len(), 2);
+    assert_eq!(upserts2[1].2, Provenance::Unknown);
+    assert_eq!(upserts2[1].4, None);
+}

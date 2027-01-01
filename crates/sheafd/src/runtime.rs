@@ -2576,7 +2576,15 @@ impl Runtime {
     /// marker + the independent watchdog, mounts, records the mount id.
     #[cfg(target_os = "linux")]
     pub(crate) fn mount_fuse(&mut self, force: bool) -> Result<u32, DaemonError> {
-        let state = mount_fuse_state(&self.root, force)?;
+        // §4.6: compute initial committed projections from the Store BEFORE
+        // mounting so `FuseVfsBackend::mount_with_projections` seeds them into
+        // `PathMaskTable` atomically before `reconcile_loop` begins its
+        // initial import pass (zero race, zero redundant upserts).
+        let initial_projections = current_projection_entries(self.store())?
+            .into_iter()
+            .map(|(path, proj, _)| (path, proj))
+            .collect();
+        let state = mount_fuse_state(&self.root, force, initial_projections)?;
         let watchdog_pid = state.watchdog.as_ref().map_or(0, |child| child.id());
         self.store_fs.set_backing_fd(&state.backing_fd);
         self.git.set_backing_root(Some(PathBuf::from(format!(
@@ -2585,9 +2593,6 @@ impl Runtime {
             state.backing_fd.as_fd().as_raw_fd()
         ))));
         self.backend = Backend::Fuse(state);
-        // §4.6: the mount starts from the committed state: seed projection
-        // tracking with exact typed fingerprints (fail closed on failure).
-        self.seed_projection_tracking()?;
         self.maybe_emit_health_change();
         Ok(watchdog_pid)
     }
@@ -2776,7 +2781,7 @@ impl Runtime {
     /// fingerprints for all current tracked paths after mount (§4.6: the
     /// mount starts from the committed state). Errors propagate (fail
     /// closed).
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(windows)]
     pub(crate) fn seed_projection_tracking(&mut self) -> Result<(), DaemonError> {
         #[cfg(target_os = "linux")]
         if !matches!(self.backend, Backend::Fuse(_)) {
@@ -3734,7 +3739,11 @@ pub fn run(root: PathBuf, backend: BackendChoice) -> Result<(), DaemonError> {
 /// iteration, and FUSE request handlers never wait on delivery, so no
 /// thread ever waits on one that waits on it (loop design, §4.2).
 #[cfg(target_os = "linux")]
-fn mount_fuse_state(root: &Path, force: bool) -> Result<FuseState, DaemonError> {
+fn mount_fuse_state(
+    root: &Path,
+    force: bool,
+    initial_projections: Vec<(PathBuf, Option<CommittedProjection>)>,
+) -> Result<FuseState, DaemonError> {
     // User config loads here too (both startup and runtime `up`): tuning is
     // never silently defaulted; malformed config is an explicit error.
     let options = CaptureOptions::from_config(&root.join(".sheaf").join("config.toml"))
@@ -3772,7 +3781,13 @@ fn mount_fuse_state(root: &Path, force: bool) -> Result<FuseState, DaemonError> 
     let sink: Box<dyn CaptureSink> = Box::new(FuseSinkBridge::new(tx));
     // Holder policy was applied above; the only holder added since is the
     // own watchdog, so the backend's re-check is satisfied explicitly.
-    let handle = match FuseVfsBackend::mount(root.to_path_buf(), options, sink, true) {
+    let handle = match FuseVfsBackend::mount_with_projections(
+        root.to_path_buf(),
+        options,
+        sink,
+        true,
+        initial_projections,
+    ) {
         Ok(handle) => handle,
         Err(err) => {
             // Mount/setup failure: clean ONLY the own marker and stop/reap

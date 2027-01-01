@@ -20,13 +20,13 @@
 //! before the temp ever receives a FileId downstream (§4.5 pattern 2).
 
 use std::collections::{HashMap, VecDeque};
-use std::ffi::{CString, OsStr, OsString};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use fuser::Notifier;
@@ -133,7 +133,7 @@ pub struct OutboxItem {
 /// monotonic revision per commit through `note_projection_committed`.
 #[derive(Clone, Debug, Default)]
 pub struct PathMaskState {
-    pub projection: Option<CommittedProjection>,
+    pub projection: Option<Arc<CommittedProjection>>,
     pub revision: u64,
 }
 
@@ -144,7 +144,7 @@ pub struct PathMaskState {
 /// successful save.
 #[derive(Clone, Debug)]
 pub struct Episode {
-    pub mask: Option<Mask>,
+    pub mask: Option<Arc<Mask>>,
     pub revision: u64,
     /// An external change landed since the episode's read (another
     /// session's save, bypass write, materialized undo): the episode no
@@ -162,9 +162,411 @@ pub enum CaptureBoundary {
     Deadline,
 }
 
+/// Fast non-cryptographic hasher (FxHash-style) for internal FUSE lookup
+/// tables keyed by kernel nodeids and local repo-relative paths.
+#[derive(Default)]
+struct FastHasher(u64);
+
+impl std::hash::Hasher for FastHasher {
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.0;
+        while bytes.len() >= 8 {
+            let chunk = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+            h = (h.rotate_left(5) ^ chunk).wrapping_mul(K);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let chunk = u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64;
+            h = (h.rotate_left(5) ^ chunk).wrapping_mul(K);
+            bytes = &bytes[4..];
+        }
+        for &b in bytes {
+            h = (h.rotate_left(5) ^ b as u64).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(K);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.write_u64(i as u64);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Clone, Default, Debug)]
+struct FastBuildHasher;
+
+impl std::hash::BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> FastHasher {
+        FastHasher(0)
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
+
 /// Number of shards for hot read-mostly FUSE lookup tables (`FastInodeTable`,
-/// `ShardedAttrCache`) to eliminate cross-core `RwLock` cache-line bouncing.
+/// `PathMaskTable`, `EpisodeTable`, `ShardedAttrCache`) to eliminate cross-core
+/// `RwLock` cache-line bouncing.
 pub const FAST_SHARDS: usize = 16;
+
+#[inline]
+fn path_shard(path: &Path) -> usize {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in path.as_os_str().as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    (h as usize) & (FAST_SHARDS - 1)
+}
+
+/// 16-way sharded committed-projection table keyed by repo-relative `Path`,
+/// allowing lock-free (off-`Mutex<FuseState>`) reads on hot `O_RDONLY` paths.
+#[derive(Debug)]
+pub struct PathMaskTable {
+    shards: [RwLock<FastMap<PathBuf, PathMaskState>>; FAST_SHARDS],
+}
+
+impl PathMaskTable {
+    pub fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| RwLock::new(FastMap::default())),
+        }
+    }
+
+    pub fn has_committed(&self, path: &Path) -> bool {
+        let idx = path_shard(path);
+        self.shards[idx]
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(path)
+            .is_some_and(|m| m.projection.is_some())
+    }
+
+    pub fn get_committed(&self, path: &Path) -> Option<(Arc<CommittedProjection>, u64)> {
+        let idx = path_shard(path);
+        self.shards[idx]
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(path)
+            .and_then(|m| m.projection.as_ref().map(|p| (Arc::clone(p), m.revision)))
+    }
+
+    pub fn revision_of(&self, path: &Path) -> u64 {
+        let idx = path_shard(path);
+        self.shards[idx]
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(path)
+            .map(|m| m.revision)
+            .unwrap_or(0)
+    }
+
+    pub fn set(&self, path: PathBuf, projection: Option<CommittedProjection>) -> u64 {
+        let idx = path_shard(&path);
+        let mut guard = self.shards[idx].write().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(path).or_default();
+        entry.projection = projection.map(Arc::new);
+        entry.revision = entry.revision.wrapping_add(1).max(1);
+        entry.revision
+    }
+
+    pub fn seed_batch(&self, entries: Vec<(PathBuf, Option<CommittedProjection>)>) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut by_shard: [Vec<(PathBuf, Option<CommittedProjection>)>; FAST_SHARDS] =
+            std::array::from_fn(|_| Vec::new());
+        for (p, proj) in entries {
+            let idx = path_shard(&p);
+            by_shard[idx].push((p, proj));
+        }
+        for (idx, bucket) in by_shard.into_iter().enumerate() {
+            if bucket.is_empty() {
+                continue;
+            }
+            let mut guard = self.shards[idx].write().unwrap_or_else(|e| e.into_inner());
+            guard.reserve(bucket.len());
+            for (p, proj) in bucket {
+                let entry = guard.entry(p).or_default();
+                entry.projection = proj.map(Arc::new);
+                entry.revision = entry.revision.wrapping_add(1).max(1);
+            }
+        }
+    }
+}
+
+/// Inline-optimized per-path episode list: avoids heap-allocating a `Vec`
+/// for the 99.9% case where a path has only a single active reader session.
+#[derive(Debug)]
+enum PathEpisodes {
+    One(Arc<str>, Episode),
+    Many(Vec<(Arc<str>, Episode)>),
+}
+
+impl PathEpisodes {
+    fn record_if_absent(&mut self, session: &Arc<str>, mask: Arc<Mask>, revision: u64) {
+        match self {
+            PathEpisodes::One(s, _) if s.as_ref() == session.as_ref() => {}
+            PathEpisodes::One(_, _) => {
+                let prev = std::mem::replace(self, PathEpisodes::Many(Vec::with_capacity(2)));
+                if let (PathEpisodes::One(s0, e0), PathEpisodes::Many(v)) = (prev, self) {
+                    v.push((s0, e0));
+                    v.push((
+                        Arc::clone(session),
+                        Episode {
+                            mask: Some(mask),
+                            revision,
+                            stale: false,
+                        },
+                    ));
+                }
+            }
+            PathEpisodes::Many(list) => {
+                if !list.iter().any(|(s, _)| s.as_ref() == session.as_ref()) {
+                    list.push((
+                        Arc::clone(session),
+                        Episode {
+                            mask: Some(mask),
+                            revision,
+                            stale: false,
+                        },
+                    ));
+                }
+            }
+        }
+    }
+
+    fn find(&self, session: &str) -> Option<&Episode> {
+        match self {
+            PathEpisodes::One(s, ep) => (s.as_ref() == session).then_some(ep),
+            PathEpisodes::Many(list) => list
+                .iter()
+                .find(|(s, _)| s.as_ref() == session)
+                .map(|(_, ep)| ep),
+        }
+    }
+
+    fn mark_all_stale(&mut self) {
+        match self {
+            PathEpisodes::One(_, ep) => ep.stale = true,
+            PathEpisodes::Many(list) => {
+                for (_, ep) in list.iter_mut() {
+                    ep.stale = true;
+                }
+            }
+        }
+    }
+
+    /// Remove `session` and return true if no episodes remain.
+    fn remove_session(&mut self, session: &str) -> bool {
+        match self {
+            PathEpisodes::One(s, _) => s.as_ref() == session,
+            PathEpisodes::Many(list) => {
+                list.retain(|(s, _)| s.as_ref() != session);
+                list.is_empty()
+            }
+        }
+    }
+
+    /// Remove `session` (if any), mark all other sessions stale, and return
+    /// true if no episodes remain.
+    fn end_saving(&mut self, session: Option<&str>) -> bool {
+        match self {
+            PathEpisodes::One(s, ep) => {
+                if session == Some(s.as_ref()) {
+                    true
+                } else {
+                    ep.stale = true;
+                    false
+                }
+            }
+            PathEpisodes::Many(list) => {
+                if let Some(sess) = session {
+                    list.retain(|(s, _)| s.as_ref() != sess);
+                }
+                for (_, ep) in list.iter_mut() {
+                    ep.stale = true;
+                }
+                list.is_empty()
+            }
+        }
+    }
+
+    fn retain_sessions(&mut self, mut keep: impl FnMut(&str) -> bool) -> bool {
+        match self {
+            PathEpisodes::One(s, _) => keep(s.as_ref()),
+            PathEpisodes::Many(list) => {
+                list.retain(|(s, _)| keep(s.as_ref()));
+                !list.is_empty()
+            }
+        }
+    }
+}
+
+/// 16-way sharded read-episode table (§4.6) keyed by repo-relative path so:
+/// - `O_RDONLY` episode recording never contends on `Mutex<FuseState>`,
+/// - single-session paths incur zero `Vec` heap allocations (`PathEpisodes::One`),
+/// - `stale_path` and `end_saving` run in O(1) per path instead of O(total_episodes),
+/// - exited `pid:<pid>:<starttime>` read-only tools (`rg`, `git`) can be reaped
+///   periodically without unbounded memory growth.
+#[derive(Debug)]
+pub struct EpisodeTable {
+    shards: [Mutex<FastMap<Arc<Path>, PathEpisodes>>; FAST_SHARDS],
+}
+
+impl EpisodeTable {
+    pub fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(FastMap::default())),
+        }
+    }
+
+    /// Record the earliest read episode for `(session, path)` if none exists.
+    /// Never overwrites or refreshes an existing (fresh or stale) episode.
+    pub fn record_if_absent(
+        &self,
+        session: &Arc<str>,
+        path: &Arc<Path>,
+        mask: Arc<Mask>,
+        revision: u64,
+    ) {
+        let idx = path_shard(path);
+        let mut guard = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
+        match guard.get_mut(path.as_ref()) {
+            Some(eps) => eps.record_if_absent(session, mask, revision),
+            None => {
+                guard.insert(
+                    Arc::clone(path),
+                    PathEpisodes::One(
+                        Arc::clone(session),
+                        Episode {
+                            mask: Some(mask),
+                            revision,
+                            stale: false,
+                        },
+                    ),
+                );
+            }
+        }
+    }
+
+    pub fn get(&self, session: &str, path: &Path) -> Option<Episode> {
+        let idx = path_shard(path);
+        let guard = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(path).and_then(|eps| eps.find(session)).cloned()
+    }
+
+    pub fn is_overridden(
+        &self,
+        session: &str,
+        path: &Path,
+        current_revision: u64,
+        current_mask: Option<&Mask>,
+    ) -> bool {
+        let idx = path_shard(path);
+        let guard = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(path)
+            .and_then(|eps| eps.find(session))
+            .is_some_and(|ep| {
+                ep.stale
+                    || ep.revision < current_revision
+                    || ep.mask.as_deref() != current_mask
+            })
+    }
+
+    pub fn stale_path(&self, path: &Path) {
+        let idx = path_shard(path);
+        let mut guard = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(eps) = guard.get_mut(path) {
+            eps.mark_all_stale();
+        }
+    }
+
+    pub fn remove_session_on_path(&self, session: &str, path: &Path) {
+        let idx = path_shard(path);
+        let mut guard = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
+        let empty = guard
+            .get_mut(path)
+            .is_some_and(|eps| eps.remove_session(session));
+        if empty {
+            guard.remove(path);
+        }
+    }
+
+    pub fn end_saving(&self, session: Option<&str>, path: &Path) {
+        let idx = path_shard(path);
+        let mut guard = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
+        let empty = guard
+            .get_mut(path)
+            .is_some_and(|eps| eps.end_saving(session));
+        if empty {
+            guard.remove(path);
+        }
+    }
+
+    /// Reap episodes owned by synthetic `pid:<pid>:<starttime>` sessions whose
+    /// process has already exited (Design §4.6: episodes end when a process
+    /// exits). Explicit `SHEAF_SESSION` labels are never reaped here.
+    pub fn reap_dead_pid_sessions(&self) {
+        let mut alive_cache: HashMap<String, bool> = HashMap::new();
+        for shard in &self.shards {
+            let mut guard = shard.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|_, eps| {
+                eps.retain_sessions(|sess| {
+                    let Some(rest) = sess.strip_prefix("pid:") else {
+                        return true;
+                    };
+                    if let Some(&alive) = alive_cache.get(sess) {
+                        return alive;
+                    }
+                    let alive = rest
+                        .split_once(':')
+                        .and_then(|(p, st)| Some((p.parse::<u32>().ok()?, st.parse::<u64>().ok()?)))
+                        .is_some_and(|(pid, starttime)| proc_starttime(pid) == Some(starttime));
+                    alive_cache.insert(sess.to_string(), alive);
+                    alive
+                })
+            });
+        }
+    }
+}
+
+/// Verification state of a clean regular inode cached in [`FastInodeTable`].
+#[derive(Clone, Debug)]
+pub enum FastCleanState {
+    /// Confirmed to have no committed projection (`.git/*`, volatile,
+    /// untracked) at `expected_obs`. Needs zero `/proc` attribution or
+    /// episode tracking on `O_RDONLY` opens.
+    Untracked { expected_obs: Observed },
+    /// Tracked file whose bytes at `expected_obs` were BLAKE3-verified equal
+    /// to `committed` at `revision`.
+    Verified {
+        expected_obs: Observed,
+        committed: Arc<CommittedProjection>,
+        mask: Arc<Mask>,
+        revision: u64,
+    },
+    /// Clean regular file discovered by `lookup`/`readdirplus` before import
+    /// verified its content against `path_masks`. Cold `O_RDONLY` opens verify
+    /// and promote on first `OP_READ` completely off `Mutex<FuseState>`.
+    ColdUnverified,
+}
 
 /// Read-only fast-path snapshot for a clean regular inode. Shared across
 /// FUSE worker threads under a sharded `RwLock` so `open(O_RDONLY)` on clean
@@ -173,30 +575,41 @@ pub const FAST_SHARDS: usize = 16;
 /// bypass drift, or committed projection update.
 #[derive(Clone, Debug)]
 pub struct FastInode {
-    pub path: PathBuf,
+    pub path: Arc<Path>,
     /// Weak reference to the parent directory's cached `OwnedFd` so evicting
     /// the directory from `dir_fd_cache` closes the OS fd immediately instead
     /// of pinning thousands of fds across `FastInodeTable`.
     pub parent_dir_fd: Option<Weak<OwnedFd>>,
-    pub c_name: Option<CString>,
+    pub c_name: Option<Arc<CStr>>,
     pub key: InoKey,
-    pub expected_obs: Observed,
+    pub state: FastCleanState,
     /// `true` once the kernel has served at least one `FUSE_READ` on this
     /// inode since mount (so `FOPEN_KEEP_CACHE` can serve warm opens with a
     /// stateless handle without opening a backing fd).
     pub page_cached: Arc<AtomicBool>,
+    /// Monotonic generation bumped on every insert so a racing cold `OP_READ`
+    /// verify can never promote stale state after a concurrent eviction.
+    pub generation: u64,
 }
 
-/// 16-way sharded `FastInode` map keyed by `nodeid & 15`.
+/// 16-way sharded `FastInode` map keyed by `nodeid & 15`, paired with a 16-way
+/// sharded `by_path` reverse index for O(1) `evict_by_path`.
+///
+/// Lock order invariant: whenever both tables are locked, `by_path` is ALWAYS
+/// acquired strictly before `shards` (deadlock-free by construction).
 #[derive(Debug)]
 pub struct FastInodeTable {
-    shards: [RwLock<HashMap<u64, FastInode>>; FAST_SHARDS],
+    next_gen: AtomicU64,
+    shards: [RwLock<FastMap<u64, FastInode>>; FAST_SHARDS],
+    by_path: [RwLock<FastMap<Arc<Path>, Vec<u64>>>; FAST_SHARDS],
 }
 
 impl FastInodeTable {
     pub fn new() -> Self {
         Self {
-            shards: std::array::from_fn(|_| RwLock::new(HashMap::new())),
+            next_gen: AtomicU64::new(1),
+            shards: std::array::from_fn(|_| RwLock::new(FastMap::default())),
+            by_path: std::array::from_fn(|_| RwLock::new(FastMap::default())),
         }
     }
 
@@ -210,27 +623,154 @@ impl FastInodeTable {
     }
 
     /// Execute a closure while holding the shared shard read lock — avoids
-    /// cloning `PathBuf`/`CString`/`Arc` on the ultra-hot `open(O_RDONLY)` path.
+    /// cloning `Arc<Path>`/`CString` on the ultra-hot `open(O_RDONLY)` path.
     pub fn with_entry<R>(&self, nodeid: u64, f: impl FnOnce(Option<&FastInode>) -> R) -> R {
         let idx = (nodeid as usize) & (FAST_SHARDS - 1);
         let guard = self.shards[idx].read().unwrap_or_else(|e| e.into_inner());
         f(guard.get(&nodeid))
     }
 
-    pub fn insert(&self, nodeid: u64, entry: FastInode) {
+    pub fn contains(&self, nodeid: u64) -> bool {
         let idx = (nodeid as usize) & (FAST_SHARDS - 1);
         self.shards[idx]
-            .write()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(nodeid, entry);
+            .contains_key(&nodeid)
+    }
+
+    pub fn is_same_gen(&self, nodeid: u64, expected_gen: u64) -> bool {
+        let idx = (nodeid as usize) & (FAST_SHARDS - 1);
+        self.shards[idx]
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&nodeid)
+            .is_some_and(|e| e.generation == expected_gen)
+    }
+
+    pub fn insert(&self, nodeid: u64, mut entry: FastInode) {
+        entry.generation = self.next_gen.fetch_add(1, Ordering::Relaxed);
+        let p_idx = path_shard(&entry.path);
+        let n_idx = (nodeid as usize) & (FAST_SHARDS - 1);
+        let old_path = {
+            let mut p_guard = self.by_path[p_idx].write().unwrap_or_else(|e| e.into_inner());
+            let mut n_guard = self.shards[n_idx].write().unwrap_or_else(|e| e.into_inner());
+            let list = p_guard.entry(Arc::clone(&entry.path)).or_default();
+            if !list.contains(&nodeid) {
+                list.push(nodeid);
+            }
+            let new_path = Arc::clone(&entry.path);
+            n_guard
+                .insert(nodeid, entry)
+                .map(|old| old.path)
+                .filter(|old| old.as_ref() != new_path.as_ref())
+        };
+        if let Some(old_p) = old_path {
+            self.prune_by_path_if_gone(&old_p, nodeid);
+        }
+    }
+
+    /// Insert `entry` (typically `ColdUnverified`) ONLY if `nodeid` is not
+    /// already present (preserving an already-`Verified`/`Untracked` entry).
+    pub fn insert_if_absent(&self, nodeid: u64, mut entry: FastInode) {
+        let n_idx = (nodeid as usize) & (FAST_SHARDS - 1);
+        if self.shards[n_idx]
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&nodeid)
+        {
+            return;
+        }
+        entry.generation = self.next_gen.fetch_add(1, Ordering::Relaxed);
+        let p_idx = path_shard(&entry.path);
+        let mut p_guard = self.by_path[p_idx].write().unwrap_or_else(|e| e.into_inner());
+        let mut n_guard = self.shards[n_idx].write().unwrap_or_else(|e| e.into_inner());
+        if n_guard.contains_key(&nodeid) {
+            return;
+        }
+        let list = p_guard.entry(Arc::clone(&entry.path)).or_default();
+        if !list.contains(&nodeid) {
+            list.push(nodeid);
+        }
+        n_guard.insert(nodeid, entry);
+    }
+
+    /// Upgrade an existing entry's state (e.g. `ColdUnverified` -> `Untracked`
+    /// or `Verified`) ONLY if its generation still equals `expected_gen`.
+    pub fn try_promote(
+        &self,
+        nodeid: u64,
+        expected_gen: u64,
+        new_state: FastCleanState,
+        mark_page_cached: bool,
+    ) -> bool {
+        let n_idx = (nodeid as usize) & (FAST_SHARDS - 1);
+        let mut n_guard = self.shards[n_idx].write().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = n_guard.get_mut(&nodeid) else {
+            return false;
+        };
+        if entry.generation != expected_gen {
+            return false;
+        }
+        entry.state = new_state;
+        if mark_page_cached {
+            entry.page_cached.store(true, Ordering::Release);
+        }
+        true
     }
 
     pub fn remove(&self, nodeid: u64) {
-        let idx = (nodeid as usize) & (FAST_SHARDS - 1);
-        self.shards[idx]
+        let n_idx = (nodeid as usize) & (FAST_SHARDS - 1);
+        let old_path = self.shards[n_idx]
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&nodeid);
+            .remove(&nodeid)
+            .map(|e| e.path);
+        if let Some(p) = old_path {
+            self.prune_by_path_if_gone(&p, nodeid);
+        }
+    }
+
+    /// Evict every cached `FastInode` claiming `path` in O(1), returning the
+    /// evicted nodeids.
+    pub fn evict_by_path(&self, path: &Path) -> Vec<u64> {
+        let p_idx = path_shard(path);
+        let mut p_guard = self.by_path[p_idx].write().unwrap_or_else(|e| e.into_inner());
+        let Some(nids) = p_guard.remove(path) else {
+            return Vec::new();
+        };
+        for &nid in &nids {
+            let n_idx = (nid as usize) & (FAST_SHARDS - 1);
+            let mut n_guard = self.shards[n_idx].write().unwrap_or_else(|e| e.into_inner());
+            if n_guard
+                .get(&nid)
+                .is_some_and(|e| e.path.as_ref() == path)
+            {
+                n_guard.remove(&nid);
+            }
+        }
+        nids
+    }
+
+    fn prune_by_path_if_gone(&self, path: &Path, nodeid: u64) {
+        let p_idx = path_shard(path);
+        let n_idx = (nodeid as usize) & (FAST_SHARDS - 1);
+        let mut p_guard = self.by_path[p_idx].write().unwrap_or_else(|e| e.into_inner());
+        let n_guard = self.shards[n_idx].read().unwrap_or_else(|e| e.into_inner());
+        if n_guard
+            .get(&nodeid)
+            .is_some_and(|e| e.path.as_ref() == path)
+        {
+            return;
+        }
+        let empty = if let Some(list) = p_guard.get_mut(path) {
+            list.retain(|&id| id != nodeid);
+            list.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            p_guard.remove(path);
+        }
     }
 }
 
@@ -266,26 +806,24 @@ impl ShardedAttrCache {
             .attribute(pid)
     }
 
-    /// Fast check for whether `pid` has no Sheaf session without cloning Strings
-    /// on the hot `open(O_RDONLY)` path.
-    pub fn has_no_session(&self, pid: u32) -> bool {
+    /// Zero-allocation lookup of the caller's session key (`Arc<str>`) for
+    /// hot `O_RDONLY` paths.
+    pub fn session_arc(&self, pid: u32) -> Option<Arc<str>> {
         if pid == 0 {
-            return true;
+            return None;
         }
         let idx = (pid as usize) & (FAST_SHARDS - 1);
-        if let Some(attr) = self.shards[idx]
+        if let Some(sess) = self.shards[idx]
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .get_cached_fresh(pid)
+            .get_session_fresh(pid)
         {
-            return attr.session.is_none();
+            return sess;
         }
         self.shards[idx]
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .attribute(pid)
-            .session
-            .is_none()
+            .session_arc(pid)
     }
 }
 
@@ -341,8 +879,9 @@ pub struct FuseState {
     /// pathname metadata IO resolves through it directly to the real
     /// backing tree — never through the visible-root overmount.
     alias_root: PathBuf,
-    /// repo-relative path -> committed mask state (runtime-fed).
-    path_masks: HashMap<PathBuf, PathMaskState>,
+    /// repo-relative path -> committed mask state (runtime-fed, 16-way sharded
+    /// for off-`Mutex<FuseState>` `O_RDONLY` verification).
+    pub path_masks: Arc<PathMaskTable>,
     /// Reverse index of paths currently associated with `InodeRec::verified_clean`
     /// so `note_projection_committed` invalidates them in O(1) instead of scanning
     /// all inodes.
@@ -352,21 +891,23 @@ pub struct FuseState {
     dir_fd_cache: HashMap<u64, Arc<OwnedFd>>,
     dir_fd_by_path: HashMap<PathBuf, Arc<OwnedFd>>,
     dir_fd_order: VecDeque<(u64, PathBuf)>,
-    /// Sharded read-only mirror of clean verified inodes for contention-free
+    /// Sharded read-only mirror of clean inodes for contention-free
     /// `open(O_RDONLY)` across parallel FUSE worker threads.
     pub fast_inodes: Arc<FastInodeTable>,
     /// Shared read-only mirror of cached directory paths + dirfds for
     /// contention-free `lookup(parent, name)`.
     pub fast_dirs: Arc<RwLock<HashMap<u64, (PathBuf, Arc<OwnedFd>)>>>,
-    /// (session, repo-relative path) -> earliest read episode.
-    episodes: HashMap<(String, PathBuf), Episode>,
+    /// Sharded read episodes (§4.6): repo-relative path -> earliest per-session
+    /// read episode, accessible without `Mutex<FuseState>`.
+    pub episodes: Arc<EpisodeTable>,
     /// Litter path -> first observation time (§4.3 grace window).
     litter_first_seen: HashMap<PathBuf, Instant>,
     pub attr_cache: Arc<ShardedAttrCache>,
     pub import_done: bool,
-    /// fh -> opendir snapshot (directory listing frozen at opendir).
-    pub dir_snaps: HashMap<u64, DirSnapshot>,
-    next_dir_fh: u64,
+    /// fh -> streaming directory handle (shared outside `Mutex<FuseState>`
+    /// via per-handle `Mutex<DirSnapshot>` so directory reads don't stall
+    /// unrelated FUSE traffic).
+    pub dir_snaps: Arc<RwLock<HashMap<u64, Arc<Mutex<DirSnapshot>>>>>,
     /// Queued kernel-cache invalidations (§4.7); drained by
     /// [`FuseState::flush_invalidations`] — never sent inline (see
     /// [`InvalOp`]).
@@ -451,19 +992,18 @@ impl FuseState {
             ring,
             ring_outbox: std::collections::BTreeMap::new(),
             alias_root: alias,
-            path_masks: HashMap::new(),
+            path_masks: Arc::new(PathMaskTable::new()),
             verified_by_path: HashMap::new(),
             dir_fd_cache: HashMap::new(),
             dir_fd_by_path: HashMap::new(),
             dir_fd_order: VecDeque::new(),
             fast_inodes: Arc::new(FastInodeTable::new()),
             fast_dirs: Arc::new(RwLock::new(HashMap::new())),
-            episodes: HashMap::new(),
+            episodes: Arc::new(EpisodeTable::new()),
             litter_first_seen: HashMap::new(),
             attr_cache: Arc::new(ShardedAttrCache::new()),
             import_done: false,
-            dir_snaps: HashMap::new(),
-            next_dir_fh: 1,
+            dir_snaps: Arc::new(RwLock::new(HashMap::new())),
             pending_inval: Vec::new(),
             root_nodeid: 1,
             stop: Arc::new(AtomicBool::new(false)),
@@ -535,7 +1075,12 @@ impl FuseState {
             || rec.writable_handles > 0
             || self.pending.contains_key(&nodeid)
             || self.handles.any_on(nodeid).is_some()
-            || self.dir_snaps.values().any(|s| s.nodeid == nodeid)
+            || self
+                .dir_snaps
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .any(|s| s.lock().unwrap_or_else(|e| e.into_inner()).nodeid == nodeid)
         {
             return false;
         }
@@ -618,46 +1163,94 @@ impl FuseState {
     /// runtime has fed a committed fingerprint for this repo-relative path
     /// (§4.6 read-time served-generation check).
     pub(crate) fn has_committed_projection(&self, path: &Path) -> bool {
-        self.path_masks
-            .get(path)
-            .map(|m| m.projection.is_some())
-            .unwrap_or(false)
+        self.path_masks.has_committed(path)
     }
 
-    pub(crate) fn committed_projection_for(&self, path: &Path) -> Option<CommittedProjection> {
-        self.path_masks
-            .get(path)
-            .and_then(|m| m.projection.clone())
+    pub(crate) fn committed_projection_for(&self, path: &Path) -> Option<(Arc<CommittedProjection>, u64)> {
+        self.path_masks.get_committed(path)
     }
 
-    fn build_fast_inode(&self, path: &Path, key: InoKey, obs: Observed, page_cached: bool) -> FastInode {
-        let parent_dir_fd = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .and_then(|p| self.dir_fd_by_path.get(p).map(Arc::downgrade));
+    /// Batch-seed initial committed projections before `reconcile_loop` begins
+    /// its startup import pass (eliminating startup seeding races).
+    pub fn seed_committed_projections(&mut self, entries: Vec<(PathBuf, Option<CommittedProjection>)>) {
+        self.path_masks.seed_batch(entries);
+    }
+
+    fn build_fast_inode(
+        &self,
+        path: &Path,
+        parent_dir_fd_override: Option<Weak<OwnedFd>>,
+        key: InoKey,
+        state: FastCleanState,
+        page_cached: bool,
+    ) -> FastInode {
+        let parent_dir_fd = parent_dir_fd_override.or_else(|| {
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .and_then(|p| self.dir_fd_by_path.get(p).map(Arc::downgrade))
+        });
         let c_name = path
             .file_name()
-            .and_then(|n| CString::new(n.as_bytes()).ok());
+            .and_then(|n| CString::new(n.as_bytes()).ok())
+            .map(Arc::<CStr>::from);
         FastInode {
-            path: path.to_path_buf(),
+            path: Arc::from(path),
             parent_dir_fd,
             c_name,
             key,
-            expected_obs: obs,
+            state,
             page_cached: Arc::new(AtomicBool::new(page_cached)),
+            generation: 0,
         }
+    }
+
+    /// Register a clean regular inode in `FastInodeTable` as `ColdUnverified`
+    /// if not already cached (e.g. from `lookup` / `readdirplus`). Checks
+    /// `contains` first to avoid any heap allocation or `Weak::clone` atomic
+    /// traffic when already present.
+    pub(crate) fn register_fast_cold_if_clean(
+        &self,
+        nodeid: u64,
+        parent_dir_fd: Option<&Weak<OwnedFd>>,
+    ) {
+        if self.fast_inodes.contains(nodeid) {
+            return;
+        }
+        let Some(rec) = self.inodes.get(&nodeid) else {
+            return;
+        };
+        if rec.kind != NodeKind::Regular
+            || rec.dirty
+            || rec.daemon_pending
+            || rec.unlinked
+            || rec.writable_handles > 0
+        {
+            return;
+        }
+        let Some(path) = rec.primary_path.as_deref() else {
+            return;
+        };
+        let fi = self.build_fast_inode(
+            path,
+            parent_dir_fd.cloned(),
+            rec.key,
+            FastCleanState::ColdUnverified,
+            false,
+        );
+        self.fast_inodes.insert_if_absent(nodeid, fi);
     }
 
     pub(crate) fn record_verified_clean(
         &mut self,
         nodeid: u64,
         obs: Observed,
-        committed: CommittedProjection,
+        committed: Arc<CommittedProjection>,
+        revision: u64,
         from_fuse_read: bool,
     ) {
         let (paths, fast_entry) = match self.inodes.get_mut(&nodeid) {
-            Some(rec) if !rec.dirty && !rec.unlinked && rec.writable_handles == 0 => {
-                rec.verified_clean = Some(Box::new((obs.clone(), committed)));
+            Some(rec) if !rec.dirty && !rec.daemon_pending && !rec.unlinked && rec.writable_handles == 0 => {
+                rec.verified_clean = Some(Box::new((obs.clone(), (*committed).clone())));
                 let mut ps = Vec::with_capacity(1 + rec.extra_paths.len());
                 if let Some(p) = &rec.primary_path {
                     ps.push(p.clone());
@@ -673,7 +1266,22 @@ impl FuseState {
             _ => return,
         };
         if let Some((p, key)) = fast_entry {
-            let fi = self.build_fast_inode(&p, key, obs, from_fuse_read);
+            let already_cached = self.fast_inodes.with_entry(nodeid, |opt| {
+                opt.is_some_and(|fi| fi.page_cached.load(Ordering::Acquire))
+            });
+            let mask = Arc::new(committed.mask.clone());
+            let fi = self.build_fast_inode(
+                &p,
+                None,
+                key,
+                FastCleanState::Verified {
+                    expected_obs: obs,
+                    committed,
+                    mask,
+                    revision,
+                },
+                from_fuse_read || already_cached,
+            );
             self.fast_inodes.insert(nodeid, fi);
         }
         for p in paths {
@@ -696,7 +1304,13 @@ impl FuseState {
         obs: Observed,
         page_cached: bool,
     ) {
-        let fi = self.build_fast_inode(&path, key, obs, page_cached);
+        let fi = self.build_fast_inode(
+            &path,
+            None,
+            key,
+            FastCleanState::Untracked { expected_obs: obs },
+            page_cached,
+        );
         self.fast_inodes.insert(nodeid, fi);
     }
 
@@ -809,13 +1423,6 @@ impl FuseState {
         if let Err(e) = flush_res {
             warn!(errno = e.raw_os_error(), "volatile ring coalesced flush failed");
         }
-    }
-
-    /// Allocate the next directory-handle id (sibling `vfs` opendir).
-    pub(crate) fn alloc_dir_fh(&mut self) -> u64 {
-        let fh = self.next_dir_fh;
-        self.next_dir_fh = self.next_dir_fh.wrapping_add(1).max(1);
-        fh
     }
 
     /// nodeid for a repo-relative path (used for invalidation lookups;
@@ -1082,17 +1689,7 @@ impl FuseState {
     }
 
     fn stale_episodes_on_path(&mut self, path: &Path) {
-        let keys: Vec<(String, PathBuf)> = self
-            .episodes
-            .keys()
-            .filter(|(_, p)| p == path)
-            .cloned()
-            .collect();
-        for k in keys {
-            if let Some(ep) = self.episodes.get_mut(&k) {
-                ep.stale = true;
-            }
-        }
+        self.episodes.stale_path(path);
     }
 
     /// Bind-or-validate a served read (§4.6): `served_hash`/`served_size`/
@@ -1120,7 +1717,7 @@ impl FuseState {
             /// Nothing to do (refused handle, or validation passed).
             None,
             /// The handle served the committed generation: bind.
-            Bind(CommittedProjection, u64, PathBuf, Option<String>),
+            Bind(Arc<CommittedProjection>, u64, PathBuf, Option<String>),
             /// A bound handle served different bytes: generation changed.
             Ambiguous,
             /// First check ran and refused: consume it (never retried).
@@ -1154,17 +1751,12 @@ impl FuseState {
                     // is not consumed.
                     return;
                 };
-                let Some(committed) = self
-                    .path_masks
-                    .get(&path)
-                    .and_then(|m| m.projection.clone())
-                else {
+                let Some((committed, revision)) = self.path_masks.get_committed(&path) else {
                     // No committed fingerprint: nothing to check against;
                     // the check is not consumed (a later read after the
                     // runtime feeds the path may bind).
                     return;
                 };
-                let revision = self.path_masks.get(&path).map(|m| m.revision).unwrap_or(0);
                 let clean = self
                     .rec_of(h.nodeid)
                     .map(|r| !r.dirty && !r.daemon_pending && !r.unlinked)
@@ -1175,19 +1767,13 @@ impl FuseState {
                 } else {
                     // Episode override: an older/stale episode blocks the
                     // bind (it wins later as Hint with the old base).
-                    let overridden = match h.attribution.session.clone() {
-                        Some(ref s) => self
-                            .episodes
-                            .get(&(s.clone(), path.clone()))
-                            .map(|ep| {
-                                let cur_mask = self
-                                    .path_masks
-                                    .get(&path)
-                                    .and_then(|m| m.projection.as_ref())
-                                    .map(|cp| cp.mask.clone());
-                                ep.stale || ep.revision < revision || ep.mask != cur_mask
-                            })
-                            .unwrap_or(false),
+                    let overridden = match h.attribution.session.as_deref() {
+                        Some(s) => self.episodes.is_overridden(
+                            s,
+                            &path,
+                            revision,
+                            Some(&committed.mask),
+                        ),
                         None => false,
                     };
                     if overridden {
@@ -1222,22 +1808,20 @@ impl FuseState {
             Action::Bind(committed, revision, path, session) => {
                 let mut bound_nodeid = None;
                 if let Some(h) = self.handles.get_mut(fh) {
-                    h.served_projection = Some(committed.clone());
+                    h.served_projection = Some((*committed).clone());
                     h.served_checked = true;
                     bound_nodeid = Some(h.nodeid);
                 }
                 if let (Some(nid), Some(obs)) = (bound_nodeid, observed) {
-                    self.record_verified_clean(nid, obs, committed.clone(), true);
+                    self.record_verified_clean(nid, obs, Arc::clone(&committed), revision, true);
                 }
                 // Earliest session episode: created once, never renewed.
                 if let Some(session) = session {
+                    let sess_arc: Arc<str> = Arc::from(session);
+                    let path_arc: Arc<Path> = Arc::from(path.as_path());
+                    let mask_arc = Arc::new(committed.mask.clone());
                     self.episodes
-                        .entry((session, path))
-                        .or_insert_with(|| Episode {
-                            mask: Some(committed.mask.clone()),
-                            revision,
-                            stale: false,
-                        });
+                        .record_if_absent(&sess_arc, &path_arc, mask_arc, revision);
                 }
             }
         }
@@ -1267,29 +1851,26 @@ impl FuseState {
         if rec.dirty || rec.writable_handles > 0 {
             return (false, None);
         }
-        match self.path_masks.get(path) {
-            Some(state) if state.projection.is_some() => {
-                let committed = state.projection.as_ref().unwrap();
-                let revision = state.revision;
+        match self.path_masks.get_committed(path) {
+            Some((committed, revision)) => {
                 let verified = rec
                     .verified_clean
                     .as_deref()
-                    .is_some_and(|(v_obs, v_proj)| v_obs == obs && v_proj == committed);
+                    .is_some_and(|(v_obs, v_proj)| v_obs == obs && v_proj == committed.as_ref());
                 if !verified {
                     return (false, None);
                 }
-                let committed_clone = committed.clone();
+                let committed_clone = (*committed).clone();
                 if let Some(sess) = session {
-                    let key = (sess.to_owned(), path.to_path_buf());
-                    self.episodes.entry(key).or_insert_with(|| Episode {
-                        mask: Some(committed_clone.mask.clone()),
-                        revision,
-                        stale: false,
-                    });
+                    let sess_arc: Arc<str> = Arc::from(sess);
+                    let path_arc: Arc<Path> = Arc::from(path);
+                    let mask_arc = Arc::new(committed_clone.mask.clone());
+                    self.episodes
+                        .record_if_absent(&sess_arc, &path_arc, mask_arc, revision);
                 }
                 (true, Some(committed_clone))
             }
-            _ => {
+            None => {
                 // No committed projection: safe to keep page cache if stat is unchanged.
                 let unchanged = rec.observed.as_ref().is_some_and(|o| o == obs);
                 (unchanged, None)
@@ -1310,14 +1891,14 @@ impl FuseState {
         projection: Option<CommittedProjection>,
         writer_session: Option<&str>,
     ) {
-        let entry = self
-            .path_masks
-            .entry(path.to_path_buf())
-            .or_insert_with(PathMaskState::default);
-        entry.projection = projection;
-        entry.revision = entry.revision.wrapping_add(1).max(1);
+        self.path_masks.set(path.to_path_buf(), projection);
         // Any committed projection change invalidates cached verified-clean
-        // proofs on inodes claiming this path in O(1) via `verified_by_path`.
+        // proofs and FastInode entries on inodes claiming this path in O(1).
+        for nid in self.fast_inodes.evict_by_path(path) {
+            if let Some(rec) = self.inodes.get_mut(&nid) {
+                rec.verified_clean = None;
+            }
+        }
         if let Some(nodeids) = self.verified_by_path.remove(path) {
             for nid in nodeids {
                 self.fast_inodes.remove(nid);
@@ -1328,10 +1909,10 @@ impl FuseState {
         }
         match writer_session {
             Some(s) => {
-                self.episodes.remove(&(s.to_string(), path.to_path_buf()));
+                self.episodes.remove_session_on_path(s, path);
             }
             None => {
-                self.stale_episodes_on_path(path);
+                self.episodes.stale_path(path);
             }
         }
     }
@@ -1340,21 +1921,7 @@ impl FuseState {
     /// session's episode ends; every other session's episode on the path
     /// goes stale — retained, never cleared.
     pub fn end_saving_episode(&mut self, session: Option<&str>, path: &Path) {
-        if let Some(s) = session {
-            self.episodes.remove(&(s.to_string(), path.to_path_buf()));
-        }
-        let exclude = session.map(|s| s.to_string());
-        let keys: Vec<(String, PathBuf)> = self
-            .episodes
-            .keys()
-            .filter(|(s, p)| p == path && Some(s.as_str()) != exclude.as_deref())
-            .cloned()
-            .collect();
-        for k in keys {
-            if let Some(ep) = self.episodes.get_mut(&k) {
-                ep.stale = true;
-            }
-        }
+        self.episodes.end_saving(session, path);
     }
 
     // ------------------------------------------------------------------
@@ -1389,7 +1956,7 @@ impl FuseState {
         // 1. Handle binding: exact served snapshot, still matching the
         // current committed fingerprint, nonempty base.
         if let Some(t) = trigger {
-            let committed = self.path_masks.get(path);
+            let committed = self.path_masks.get_committed(path);
             let release_ok = boundary != CaptureBoundary::LastRelease
                 || self
                     .rec_of(nodeid)
@@ -1397,8 +1964,8 @@ impl FuseState {
                     .unwrap_or(false);
             let matches_current = t.served_projection.as_ref().is_some_and(|sp| {
                 committed
-                    .and_then(|m| m.projection.as_ref())
-                    .is_some_and(|cp| cp == sp)
+                    .as_ref()
+                    .is_some_and(|(cp, _)| cp.as_ref() == sp)
             });
             let bound = t.writable
                 && t.read_seen
@@ -1415,8 +1982,8 @@ impl FuseState {
         // 2. Episode evidence (any state — stale episodes were the reason
         // a bind was refused): Hint with the earliest retained mask.
         if let Some(session) = &attribution.session {
-            if let Some(ep) = self.episodes.get(&(session.clone(), path.to_path_buf())) {
-                return (Provenance::Hint, ep.mask.clone());
+            if let Some(ep) = self.episodes.get(session, path) {
+                return (Provenance::Hint, ep.mask.as_deref().cloned());
             }
         }
         (Provenance::Unknown, None)
@@ -1432,8 +1999,8 @@ impl FuseState {
         path: &Path,
     ) -> (Provenance, Option<Mask>) {
         if let Some(session) = &attribution.session {
-            if let Some(ep) = self.episodes.get(&(session.clone(), path.to_path_buf())) {
-                return (Provenance::Hint, ep.mask.clone());
+            if let Some(ep) = self.episodes.get(session, path) {
+                return (Provenance::Hint, ep.mask.as_deref().cloned());
             }
         }
         (Provenance::Unknown, None)
