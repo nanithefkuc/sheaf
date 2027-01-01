@@ -1,22 +1,30 @@
 [package]
 name = "sheaf-mcp"
+description = "Sheaf v2 MCP stdio server: read-only by default, write-gated with SHEAF_MCP_ALLOW_WRITE=1"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
-repository.workspace = true
-homepage.workspace = true
-authors.workspace = true
-description = "Model Context Protocol adapter for the Sheaf worktree flight recorder"
-readme = "../../README.md"
-keywords = ["version-control", "mcp", "agent", "undo"]
-categories = ["development-tools"]
+publish.workspace = true
+
+[[bin]]
+name = "sheaf-mcp"
+path = "src/main.rs"
 
 [dependencies]
-sheaf-core = { version = "0.1.0", path = "../sheaf-core" }
-anyhow.workspace = true
-serde_json.workspace = true
-tracing.workspace = true
+sheaf-protocol = { path = "../sheaf-protocol" }
+sheaf-store.workspace = true
+blake3.workspace = true
+clap = { version = "4", features = ["derive"] }
+regex.workspace = true
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+sheafd = { path = "../sheafd" }

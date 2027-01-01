@@ -1,0 +1,12 @@
+[package]
+name = "sheaf-oracle"
+description = "Independent reference models and history generators for Sheaf conformance tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+sheaf-core.workspace = true
+proptest.workspace = true
+thiserror.workspace = true

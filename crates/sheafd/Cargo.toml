@@ -1,0 +1,54 @@
+[package]
+name = "sheafd"
+description = "Sheaf daemon: control server, capture runtime, serialized store commits, and FUSE supervision (design §2, §4, §6)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "sheafd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sheafd"
+path = "src/main.rs"
+
+[dependencies]
+sheaf-core.workspace = true
+sheaf-store.workspace = true
+sheaf-protocol = { path = "../sheaf-protocol" }
+sheaf-capture = { path = "../sheaf-capture" }
+serde.workspace = true
+serde_json = "1"
+thiserror.workspace = true
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive"] }
+imara-diff.workspace = true
+regex.workspace = true
+regex-syntax.workspace = true
+roaring.workspace = true
+blake3.workspace = true
+postcard.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+crc32c.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,21 +1,129 @@
 {
-  "budgets": {
-    "boot_ready_ms": 134,
-    "checkpoint_create_ms": 190,
-    "daemon_rss_kb": 84736,
-    "edit_settle_max_ms": 1054,
-    "initial_capture_ms": 2213,
-    "read_diff_ms": 320,
-    "read_grep_ms": 231,
-    "read_log_ms": 191,
-    "restore_apply_ms": 3353,
-    "restore_plan_ms": 370,
-    "store_bytes": 3380526
+  "$comment": [
+    "Sheaf v2 §10.3 performance budgets. Checked in, enforced by scripts/perf_gate.py.",
+    "These budgets are ASPIRATIONAL until measured on CI hardware. No ratchet history",
+    "exists yet — do not claim otherwise. `perf_gate.py --update` only TIGHTENS a budget",
+    "(lower it); widening requires an explicit `--allow-widen`. Budgets with status",
+    "\"report_only\" are never enforced. Status \"measured\" means the value has been",
+    "observed on a real runner and may be enforced with --strict."
+  ],
+  "policy": {
+    "ratchet": "tighten_only",
+    "widening_requires": "--allow-widen",
+    "measurements_on_record": false,
+    "note": "Aspirational until CI measurements; no ratchet data exists yet."
   },
-  "comment": "Performance ratchet: tighten with `python3 scripts/perf_gate.py --update` after optimizations; widening requires --allow-widen and a stated reason in the commit that does it.",
-  "slack": {
-    "bytes": 1.15,
-    "rss_kb": 2.0,
-    "time_ms": 2.5
+  "micro": {
+    "undo_transition_typical_warm": {
+      "budget": 1.0,
+      "unit": "ms",
+      "status": "aspirational",
+      "direction": "lower_is_better",
+      "requires_fuse": false,
+      "criterion": "replay:typical_500_lines_200_sheets/warm_undo_project",
+      "note": "§10.3 micro: 500-line/200-Sheet undo transition incl. hazard check, warm. < 1 ms."
+    },
+    "large_file_cold": {
+      "budget": 10.0,
+      "unit": "ms",
+      "status": "aspirational",
+      "direction": "lower_is_better",
+      "requires_fuse": false,
+      "criterion": "replay:large_5000_lines_2000_sheets/cold_checkpoint_256_tail_project",
+      "note": "§10.3 micro: 5,000-line/2,000-Sheet cold start (checkpoint 256 + tail). < 10 ms."
+    },
+    "diff_sheet_append": {
+      "budget": 0.5,
+      "unit": "ms",
+      "status": "aspirational",
+      "direction": "lower_is_better",
+      "requires_fuse": false,
+      "criterion": "diff:diff_5000_lines_10_changed",
+      "note": "§10.3 micro: diff 5,000-line file with 10 changed lines, excl. fsync. < 500 µs."
+    },
+    "trigram_recall": {
+      "budget": 20.0,
+      "unit": "ms",
+      "status": "aspirational",
+      "direction": "lower_is_better",
+      "requires_fuse": false,
+      "criterion": null,
+      "note": "§10.3 micro [aspirational]: trigram recall over 5,000 files/50,000 Sheets. No benchmark exists yet; reported unavailable."
+    }
+  },
+  "e2e": {
+    "git_status_ratio": {
+      "budget": 1.3,
+      "unit": "ratio",
+      "status": "aspirational",
+      "direction": "lower_is_better",
+      "requires_fuse": true,
+      "note": "§10.3 end-to-end [aspirational]: git status over a 100k-file repo through the Tier F mount, ratio vs. no-Sheaf. ≤ 1.3×."
+    },
+    "rg_ratio": {
+      "budget": 1.3,
+      "unit": "ratio",
+      "status": "aspirational",
+      "direction": "lower_is_better",
+      "requires_fuse": true,
+      "note": "§10.3 end-to-end [aspirational]: rg over the repo through the mount, ratio vs. no-Sheaf. ≤ 1.3×."
+    },
+    "cargo_build_incremental_ratio": {
+      "budget": 1.1,
+      "unit": "ratio",
+      "status": "aspirational",
+      "direction": "lower_is_better",
+      "requires_fuse": true,
+      "note": "§10.3 end-to-end [aspirational]: incremental cargo build, mid-size workspace, ratio vs. no-Sheaf. ≤ 1.1×. Requires compilation (opt-in)."
+    },
+    "cargo_build_clean_ratio": {
+      "budget": 1.1,
+      "unit": "ratio",
+      "status": "aspirational",
+      "direction": "lower_is_better",
+      "requires_fuse": true,
+      "note": "§10.3 end-to-end [aspirational]: clean cargo build, ratio vs. no-Sheaf. ≤ 1.1×. Requires compilation (opt-in)."
+    },
+    "rust_analyzer_index_ratio": {
+      "budget": 1.2,
+      "unit": "ratio",
+      "status": "aspirational",
+      "direction": "lower_is_better",
+      "requires_fuse": true,
+      "criterion_env": "SHEAF_RA_INDEX_CMD",
+      "note": "§10.3 end-to-end [aspirational]: rust-analyzer initial index, ratio vs. no-Sheaf. ≤ 1.2×. Uses the real `rust-analyzer analysis-stats` CLI on SHEAF_BENCH_WORKSPACE, or an operator command via SHEAF_RA_INDEX_CMD on a valid workspace; reported unavailable when prerequisites are missing (never fabricated)."
+    },
+    "checkout_capture_latency": {
+      "budget": 5.0,
+      "unit": "s",
+      "status": "aspirational",
+      "direction": "lower_is_better",
+      "requires_fuse": false,
+      "note": "§10.3 end-to-end: git checkout touching 10k files; capture complete ≤ 5 s after Git exits (watcher backend)."
+    },
+    "undo_300_files": {
+      "budget": 2.0,
+      "unit": "s",
+      "status": "aspirational",
+      "direction": "lower_is_better",
+      "requires_fuse": false,
+      "note": "§10.3 end-to-end: chapter undo across 300 files incl. materialization. < 2 s."
+    },
+    "daemon_rss_idle": {
+      "budget": 200.0,
+      "unit": "MB",
+      "status": "aspirational",
+      "direction": "lower_is_better",
+      "requires_fuse": false,
+      "note": "§10.3 end-to-end: daemon RSS idle with 100k tracked files. ≤ 200 MB."
+    },
+    "store_growth_8h": {
+      "budget": null,
+      "unit": "MB",
+      "status": "report_only",
+      "direction": "lower_is_better",
+      "requires_fuse": false,
+      "note": "§10.3: store growth per 8 h agent session. Reported, no budget until measured. This gate records a current .sheaf size snapshot, not an 8 h measurement."
+    }
   }
 }

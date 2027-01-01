@@ -1,10 +1,5 @@
-/target
-/.cargo-home
-/.sheaf
-/coverage
-*.profraw
-__pycache__/
-/editors/vscode/node_modules/
-/editors/vscode/out/
-/editors/vscode/.vscode-test/
-/editors/vscode/*.vsix
+**/target/
+.sheaf/
+.sheaf-v1/
+**/__pycache__/
+**/.pytest_cache/

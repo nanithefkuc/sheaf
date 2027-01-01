@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 75e554cd5f52c9685f8f1ec6bed674c1a23060518c8d79c94f4f1cc9294277c8 # shrinks to history = History { file: 1, sheets: [Sheet { id: 1, file_id: 1, parents: Mask(RoaringTreemap<[]>), actor: 0, op_group: None, flags: SheetFlags(0), stale_base: None, timestamp_ns: 1, payload: Meta { mode: 0 } }], blobs: MemBlobs({}), views: {0: Mask(RoaringTreemap<[1]>)}, live_masks: [(0, 0, Mask(RoaringTreemap<[]>)), (1, 0, Mask(RoaringTreemap<[1]>))] }
+cc 5abaa10b19c0efd6927f577ec870db180c26df881c390ea73e65856d0e0bb7d5 # shrinks to history = History { file: 1, sheets: [Sheet { id: 1, file_id: 1, parents: Mask(RoaringTreemap<[]>), actor: 0, op_group: None, flags: SheetFlags(0), stale_base: None, timestamp_ns: 1, payload: Meta { mode: 0 } }], blobs: MemBlobs({}), views: {0: Mask(RoaringTreemap<[1]>)}, live_masks: [(0, 0, Mask(RoaringTreemap<[]>)), (1, 0, Mask(RoaringTreemap<[1]>))] }, pick = []
