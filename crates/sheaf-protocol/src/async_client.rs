@@ -23,7 +23,7 @@ use crate::dto::{
 };
 use crate::{
     ClientError, DEADLINE, MAX_FRAME_BYTES, Request, Response, decode_response_line,
-    encode_request_line, socket_path,
+    default_deadline_for_method, encode_request_line, socket_path,
 };
 
 /// Persistent multi-request async client over `.sheaf/run/control-v2.sock`.
@@ -129,7 +129,9 @@ impl AsyncClient {
         let id = self.next_id;
         self.next_id = self.next_id.checked_add(1).unwrap_or(1);
         let request = Request::typed(id, method, params)?;
-        let response = self.call_raw(&request).await?;
+        let response = self
+            .call_raw_with_timeout(&request, default_deadline_for_method(method))
+            .await?;
         match response.into_typed::<R>()? {
             Ok(result) => Ok(result),
             Err(rpc) => Err(ClientError::Rpc(rpc)),
@@ -339,6 +341,18 @@ mod tests {
                                 "actor_id": 2,
                             }),
                         ),
+                        "chapter" if req.params["action"] == "list" => Response::ok(
+                            req.id,
+                            serde_json::json!({
+                                "root": root_srv,
+                                "chapters": [{
+                                    "id": 8, "lsn": 8, "label": "work", "scope": "all",
+                                    "pinned": false, "view": 0, "collapsed": true, "commit_sha": "abc"
+                                }],
+                                "total": 2,
+                                "truncated": true
+                            }),
+                        ),
                         "reconcile" => Response::ok(
                             req.id,
                             serde_json::json!({
@@ -389,6 +403,13 @@ mod tests {
             let rec = client.reconcile().await.unwrap();
             assert_eq!(rec.committed_sheets, vec![11, 12]);
             assert_eq!(rec.last_lsn, 12);
+
+            let ChapterResult::List { chapters, total, truncated, .. } =
+                client.chapter(&ChapterParams::list()).await.unwrap()
+            else { panic!("expected a chapter listing") };
+            assert_eq!(chapters[0].commit_sha.as_deref(), Some("abc"));
+            assert_eq!(total, 2);
+            assert!(truncated);
 
             let rpc_err = client
                 .call_method::<_, serde_json::Value>("bogus", &EmptyParams {})

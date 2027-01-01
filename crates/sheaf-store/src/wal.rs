@@ -563,6 +563,10 @@ impl WalWriter {
         self.poisoned
     }
 
+    pub(crate) fn poison(&mut self) {
+        self.poisoned = true;
+    }
+
     /// The valid-but-unacknowledged frames found at open, for adoption.
     pub fn unacknowledged(&self) -> &[UnackedBatch] {
         &self.unacked
@@ -1047,10 +1051,22 @@ impl WalReader {
     /// become visible before acknowledgement; crash/forensic callers use
     /// [`WalReader::read_all`].
     pub fn read_acknowledged(&self) -> ReadOutcome {
+        let Some(slot) = self.watermark else {
+            return ReadOutcome {
+                records: Vec::new(),
+                error: if self.info.watermark_damaged {
+                    Some(WalError::WatermarkDamaged {
+                        reason: "cannot establish the acknowledged boundary".to_owned(),
+                    })
+                } else if !self.segments.is_empty() {
+                    Some(WalError::MissingWatermark)
+                } else {
+                    None
+                },
+            };
+        };
         let mut outcome = self.read_all();
-        if let Some(slot) = self.watermark {
-            outcome.records.retain(|r| r.lsn <= slot.acked_last_lsn);
-        }
+        outcome.records.truncate(outcome.records.partition_point(|r| r.lsn <= slot.acked_last_lsn));
         outcome
     }
 
@@ -3439,6 +3455,10 @@ mod tests {
         // watermark without modifying anything.
         let (reader, _) = open_reader(&fs);
         assert!(reader.info().watermark.is_none());
+        let acknowledged = reader.read_acknowledged();
+        assert!(acknowledged.records.is_empty());
+        assert!(matches!(acknowledged.error, Some(WalError::MissingWatermark)));
+        assert_eq!(reader.read_all().records.len(), 1);
     }
 
     #[test]
@@ -3462,6 +3482,11 @@ mod tests {
             WalWriter::open(Arc::new(fs.clone()), p("/wal"), WalOptions::default()).unwrap_err();
         assert!(matches!(err, WalError::WatermarkDamaged { .. }));
         assert!(fs.exists(&p("/wal/REPAIR_REQUIRED")));
+
+        let (reader, _) = open_reader(&fs);
+        let acknowledged = reader.read_acknowledged();
+        assert!(acknowledged.records.is_empty());
+        assert!(matches!(acknowledged.error, Some(WalError::WatermarkDamaged { .. })));
 
         // A truncated watermark file is damage too.
         let fs = FaultFs::new();

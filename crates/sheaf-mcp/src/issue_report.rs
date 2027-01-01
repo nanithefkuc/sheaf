@@ -500,7 +500,7 @@ pub fn scan_privacy_and_secrets_with_env(
     ];
     let url_re = Regex::new(r#"https?://[^\s"'`<>)]+"#).unwrap();
     let sheaf_literal_re =
-        Regex::new(r"(?:agent/mcp|\.agent/skills/sheaf/SKILL\.md|sheaf_v2_[a-z0-9_]+)").unwrap();
+        Regex::new(r"(?:\bagent/mcp|\.agent/skills/sheaf/SKILL\.md|\bsheaf_v2_[a-z0-9_]+)\b").unwrap();
     let path_res = [
         Regex::new(r#"(?:^|[\s("'`=:,\[{;])/(?:home|Users|root|tmp|var|etc|opt|mnt|media|srv)/[^\s"'`<>),;]+"#).unwrap(),
         Regex::new(r#"(?:^|[\s("'`=:,\[{;])/[A-Za-z0-9._~+-]+(?:/[A-Za-z0-9._~+-]+)+"#).unwrap(),
@@ -570,7 +570,9 @@ pub fn scan_privacy_and_secrets_with_env(
             );
         }
         let scan_for_paths = url_re.replace_all(text, " URL ");
-        let scan_for_ident = sheaf_literal_re.replace_all(&scan_for_paths, " SHEAF_LITERAL ");
+        // URL paths are not filesystem paths, but can still contain local
+        // machine, user or project names.
+        let scan_for_ident = sheaf_literal_re.replace_all(text, " SHEAF_LITERAL ");
         let has_unsafe_path = path_res.iter().any(|re| {
             re.find_iter(&scan_for_paths).any(|m| {
                 let trimmed = m
@@ -800,6 +802,13 @@ fn url_contains_sensitive_material(url: &str) -> bool {
 }
 
 fn contains_high_entropy_token(text: &str) -> bool {
+    static PUBLIC_ID: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(?:sheaf-fp-[0-9a-f]{16}|sheaf-issue-[0-9a-f]{32}|",
+            r"tplan-[0-9a-f]{16}-[0-9a-f]{16}|vplan-[0-9a-f]{16}-[0-9a-f]{16}-[0-9a-f]{16}|",
+            r"sheaf_v2_[a-z_]+)$"
+        )).unwrap()
+    });
     for tok in text.split(|c: char| {
         c.is_whitespace() || matches!(c, '=' | ':' | '?' | '&' | '#' | ';')
     }) {
@@ -807,12 +816,7 @@ fn contains_high_entropy_token(text: &str) -> bool {
         if cleaned.len() < 24 {
             continue;
         }
-        if cleaned.starts_with("sheaf-fp-")
-            || cleaned.starts_with("sheaf-issue-")
-            || cleaned.starts_with("vplan-")
-            || cleaned.starts_with("tplan-")
-            || cleaned.starts_with("sheaf_v2_")
-        {
+        if PUBLIC_ID.is_match(cleaned) {
             continue;
         }
         if cleaned.contains('/') || cleaned.contains('\\') {
@@ -1873,6 +1877,10 @@ mod tests {
             ("secret_token", r#"{"password":"hunter22"}"#),
             ("secret_token", "sk-LiveSecretKey999999999"),
             ("repo_identifier", "Occurred inside acme-secret-client-proj"),
+            ("repo_identifier", "https://example.org/acme-secret-client-proj"),
+            ("hostname", "https://skills.example.org/diagnostics"),
+            ("username", "https://example.org/agent/diagnostics"),
+            ("secret_token", "tplan-a9K2mP7qR4sT8vW1zX3cB5nM"),
         ];
         for &(expected_cat, text) in blocked_cases {
             let findings = scan_privacy_and_secrets_with_env(

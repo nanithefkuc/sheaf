@@ -846,6 +846,12 @@ pub struct ChapterSummary {
     pub scope: Value,
     pub pinned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collapsed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_ref: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, String>,
@@ -853,9 +859,15 @@ pub struct ChapterSummary {
 
 /// Result payload returned by `chapter`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ChapterResult {
-    pub root: String,
-    pub chapter: ChapterSummary,
+#[serde(untagged)]
+pub enum ChapterResult {
+    Stamp { root: String, chapter: ChapterSummary },
+    List {
+        root: String,
+        chapters: Vec<ChapterSummary>,
+        total: usize,
+        truncated: bool,
+    },
 }
 
 /// Result payload returned by `register_session`.
@@ -1511,9 +1523,11 @@ mod tests {
                 "pinned": true
             }
         });
-        let chap: ChapterResult = serde_json::from_value(chapter_fixture).unwrap();
-        assert_eq!(chap.chapter.id, 7);
-        assert!(chap.chapter.metadata.is_empty());
+        let ChapterResult::Stamp { chapter, .. } = serde_json::from_value(chapter_fixture).unwrap()
+        else { panic!("expected a stamped chapter") };
+        assert_eq!(chapter.id, 7);
+        assert!(chapter.metadata.is_empty());
+        assert!(serde_json::from_value::<ChapterResult>(json!({"root": "/repo"})).is_err());
 
         let drift: PlanDriftData =
             serde_json::from_value(json!({ "stale_plan": true, "drift_side": "source" })).unwrap();

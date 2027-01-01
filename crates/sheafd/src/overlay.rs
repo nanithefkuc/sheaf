@@ -18,9 +18,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// Sentinel placed inside an immutable lower snapshot directory only once
-/// materialization has finished; excluded from View walks.
-pub const LOWER_READY_SENTINEL: &str = ".sheaf-lower-ready";
+/// Keep readiness metadata inside the reserved Git boundary, never at a user path.
+pub const LOWER_READY_SENTINEL: &str = ".git/SHEAF_LOWER_READY";
 
 /// Selected host-visible OverlayFS mount driver.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,53 +105,45 @@ pub fn remove_readonly_tree(root: &Path) -> io::Result<()> {
 /// Unescapes octal sequences (`\040`, `\011`, `\012`, `\134`) used in
 /// `/proc/self/mountinfo` mountpoint fields.
 #[cfg(target_os = "linux")]
-fn unescape_mountinfo(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = String::with_capacity(raw.len());
+fn unescape_mountinfo(bytes: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStringExt;
+    let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 3 < bytes.len() {
             if let Ok(oct) = std::str::from_utf8(&bytes[i + 1..i + 4]) {
                 if let Ok(val) = u8::from_str_radix(oct, 8) {
-                    out.push(val as char);
+                    out.push(val);
                     i += 4;
                     continue;
                 }
             }
         }
-        out.push(bytes[i] as char);
+        out.push(bytes[i]);
         i += 1;
     }
-    out
+    std::ffi::OsString::from_vec(out).into()
 }
 
 /// Checks `/proc/self/mountinfo` to determine whether `mountpoint` currently
 /// has an active OverlayFS mount (`overlay` or `fuse.fuse-overlayfs`).
 #[cfg(target_os = "linux")]
 pub fn is_overlay_mounted(mountpoint: &Path) -> bool {
-    let Ok(info) = fs::read_to_string("/proc/self/mountinfo") else {
+    let Ok(info) = fs::read("/proc/self/mountinfo") else {
         return false;
     };
-    let target = mountpoint
-        .canonicalize()
-        .unwrap_or_else(|_| mountpoint.to_path_buf());
-    let target_str = target.to_string_lossy();
-    let raw_str = mountpoint.to_string_lossy();
-    for line in info.lines() {
-        let Some((pre, post)) = line.split_once(" - ") else {
-            continue;
-        };
-        let fields: Vec<&str> = pre.split_whitespace().collect();
-        if fields.len() < 5 {
+    let target = mountpoint.canonicalize().unwrap_or_else(|_| mountpoint.to_path_buf());
+    for line in info.split(|&b| b == b'\n') {
+        let mut fields = line.split(|&b| b == b' ');
+        let Some(raw) = fields.nth(4) else { continue };
+        if !fields.any(|field| field == b"-") {
             continue;
         }
-        let mp = unescape_mountinfo(fields[4]);
-        if mp != target_str && mp != raw_str {
-            continue;
-        }
-        let fstype = post.split_whitespace().next().unwrap_or("");
-        if fstype == "overlay" || fstype == "fuse.fuse-overlayfs" {
-            return true;
+        if matches!(fields.next(), Some(b"overlay" | b"fuse.fuse-overlayfs")) {
+            let mp = unescape_mountinfo(raw);
+            if mp == target || mp == mountpoint {
+                return true;
+            }
         }
     }
     false
@@ -333,6 +324,12 @@ pub fn unmount_overlay(_mountpoint: &Path, _driver: Option<OverlayDriver>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mountinfo_decodes_escaped_spaces_without_corrupting_utf8() {
+        assert_eq!(unescape_mountinfo(r"/tmp/作業\040tree".as_bytes()), Path::new("/tmp/作業 tree"));
+    }
 
     #[test]
     fn format_overlay_mount_failure_preserves_stderr_without_missing_binary_text() {

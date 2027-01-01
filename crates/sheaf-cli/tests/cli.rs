@@ -780,6 +780,115 @@ fn offline_content_and_diff_report_real_state() {
 }
 
 #[test]
+fn offline_diff_serves_equal_ref_snapshot_and_directory_only_changes() {
+    let repo = tmp_repo(&[("alpha.txt", "base\n"), ("beta.txt", "beta\n")]);
+    init_repo(repo.path());
+    let root_arg = repo_arg(repo.path());
+
+    // Build directory-only history with the daemon: a pure rename (Move)
+    // and a pure deletion (Unlink) each change only the directory mask, so
+    // offline diff must project both endpoints to keep them visible.
+    let daemon = spawn_daemon(repo.path());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = wait_for_daemon(&root_arg, deadline);
+    let lsn_arg = status["last_lsn"].as_u64().unwrap().to_string();
+    std::fs::rename(repo.path().join("alpha.txt"), repo.path().join("gamma.txt"))
+        .expect("rename alpha.txt");
+    std::fs::remove_file(repo.path().join("beta.txt")).expect("delete beta.txt");
+    sheaf_protocol::PersistentClient::connect(repo.path()).unwrap().reconcile().unwrap();
+    let stop = run_sheaf(&[&root_arg, "daemon", "stop"]);
+    assert!(stop.status.success(), "daemon stop failed: {}", stderr_str(&stop));
+    drop(daemon);
+
+    // Equal refs, path-specific, no include_unchanged: exactly the request
+    // VS Code's snapshot provider and Neovim's snapshot viewer issue. It
+    // must serve the point-in-time snapshot offline as well.
+    let output = run_sheaf(&[
+        &root_arg,
+        "--json",
+        "diff",
+        "--from",
+        &lsn_arg,
+        "--to",
+        &lsn_arg,
+        "--path",
+        "alpha.txt",
+    ]);
+    assert!(output.status.success(), "diff failed: {}", stderr_str(&output));
+    let diff: Value = serde_json::from_str(&stdout_str(&output)).expect("diff JSON");
+    let files = diff["files"].as_array().expect("files");
+    assert_eq!(files.len(), 1, "equal-ref diff must serve the snapshot: {diff}");
+    assert_eq!(files[0]["path"], json!("alpha.txt"));
+    assert_eq!(files[0]["changed"], json!(false));
+    assert_eq!(files[0]["after"]["text"], json!("base\n"));
+
+    // Rename and deletion ranges offline: endpoint-aware paths, present
+    // sides projected, path changes reported as changed.
+    let output = run_sheaf(&[&root_arg, "--json", "diff", "--from", &lsn_arg]);
+    assert!(output.status.success(), "diff failed: {}", stderr_str(&output));
+    let diff: Value = serde_json::from_str(&stdout_str(&output)).expect("diff JSON");
+    let files = diff["files"].as_array().expect("files");
+    let gamma = files
+        .iter()
+        .find(|file| file["path"].as_str() == Some("gamma.txt"))
+        .unwrap_or_else(|| panic!("renamed file must appear offline: {diff}"));
+    assert_eq!(gamma["changed"], json!(true));
+    assert_eq!(gamma["before"]["text"], json!("base\n"));
+    assert_eq!(gamma["after"]["text"], json!("base\n"));
+    assert_eq!(gamma["unified_diff"], Value::Null);
+    let beta = files
+        .iter()
+        .find(|file| file["path"].as_str() == Some("beta.txt"))
+        .unwrap_or_else(|| panic!("deleted file must appear offline: {diff}"));
+    assert_eq!(beta["changed"], json!(true));
+    assert_eq!(beta["before"]["text"], json!("beta\n"));
+    assert_eq!(beta["after"], Value::Null);
+
+    // The path filter matches either endpoint: the old names reach the
+    // renamed and the deleted file.
+    for (old_path, expected) in [("alpha.txt", "gamma.txt"), ("beta.txt", "beta.txt")] {
+        let output = run_sheaf(&[
+            &root_arg,
+            "--json",
+            "diff",
+            "--from",
+            &lsn_arg,
+            "--path",
+            old_path,
+        ]);
+        assert!(output.status.success(), "diff failed: {}", stderr_str(&output));
+        let diff: Value = serde_json::from_str(&stdout_str(&output)).expect("diff JSON");
+        let files = diff["files"].as_array().expect("files");
+        assert_eq!(files.len(), 1, "--path {old_path}: {diff}");
+        assert_eq!(files[0]["path"], json!(expected), "--path {old_path}: {diff}");
+    }
+}
+
+#[test]
+fn offline_diff_enforces_serialized_budget_and_reports_omissions() {
+    // 400 KiB of quotation marks: the raw unified diff stays under the 512
+    // KiB bound, but the JSON-escaped entry exceeds the 768 KiB cumulative
+    // cap, so the entry must be omitted with truncation reported instead of
+    // being appended past the advertised bound.
+    let big = "\"".repeat(400 * 1024);
+    let repo = tmp_repo(&[("big.txt", big.as_str())]);
+    init_repo(repo.path());
+    let root_arg = repo_arg(repo.path());
+
+    let output = run_sheaf(&[&root_arg, "--json", "diff"]);
+    assert!(
+        output.status.success(),
+        "offline diff failed: {}",
+        stderr_str(&output)
+    );
+    let diff: Value = serde_json::from_str(&stdout_str(&output)).expect("diff JSON");
+    assert_eq!(diff["truncated"], json!(true), "{diff}");
+    assert_eq!(diff["files"].as_array().expect("files").len(), 0, "{diff}");
+    assert_eq!(diff["omitted_count"], json!(1));
+    assert_eq!(diff["omitted_paths"], json!(["big.txt"]), "{diff}");
+}
+
+#[test]
 fn init_import_creates_no_duplicate_records() {
     let repo = tmp_repo(&[("alpha.txt", "a\n"), ("beta.txt", "b\n")]);
     std::fs::create_dir(repo.path().join("emptydir")).expect("empty dir");

@@ -25,13 +25,13 @@ use serde_json::{Value, json};
 use sheaf_protocol::dto::{
     AttributionLeaseParams, AttributionLeaseResult, BranchParams, ChapterParams, CommitParams,
     DirtyBuffersParams, EmptyParams, ExpectedWrite, LogParams, ReconcileAndAttributeParams,
-    RegisterSessionParams, StatusParams, ToggleParams, ViewActionResult, ViewParams,
+    RegisterSessionParams, StatusParams, SubscribeParams, ToggleParams, ViewActionResult, ViewParams,
     ViewRefreshResult,
 };
 #[cfg(unix)]
 use sheaf_protocol::dto::{
     HubDetachParams, HubEnrollParams, HubStatusParams, ReconcileAndAttributeResult,
-    StatusCompactResult, SubscribeParams, UndoBatchOperation, UndoBatchParams, UndoBatchResult,
+    StatusCompactResult, UndoBatchOperation, UndoBatchParams, UndoBatchResult,
 };
 use sheaf_protocol::{ClientError, PersistentClient, RpcError, codes};
 #[cfg(unix)]
@@ -1403,10 +1403,13 @@ fn wave2_gitignored_chapter_commit_grouped_plans_chapter_list_and_slash_filters(
     client.reconcile().unwrap();
 
     // #41: lightweight chapter listing + log `kinds` filter.
-    let ch_list: Value = client
-        .call_method("chapter", &ChapterParams::list())
-        .expect("chapter list");
-    assert_eq!(ch_list["chapters"].as_array().unwrap().len(), 4);
+    let sheaf_protocol::ChapterResult::List { chapters, total, truncated, .. } =
+        client.chapter(&ChapterParams::list()).expect("chapter list")
+    else { panic!("expected a chapter listing") };
+    assert_eq!(chapters.len(), 4);
+    assert_eq!(total, 4);
+    assert!(!truncated);
+    assert_eq!(chapters[0].label, "g4");
     let log_ch = client
         .log(&LogParams {
             kinds: Some(vec!["chapter".into()]),
@@ -1495,6 +1498,362 @@ fn wave2_gitignored_chapter_commit_grouped_plans_chapter_list_and_slash_filters(
         )
         .expect("sequential chapter squash after grouped commit");
     assert_eq!(seq_res["committed"], json!(true));
+
+    shutdown_daemon(client, guard);
+}
+
+#[test]
+fn wave5_chapter_commit_uses_committed_ignore_rules_not_live_worktree() {
+    // -------------------------------------------------------------------
+    // Direction 1: an UNSELECTED Chapter removes the ignore rule. The
+    // selected Chapter's commit must evaluate the COMMITTED `.gitignore`
+    // (still carrying the rule), not the live worktree's edited one.
+    // -------------------------------------------------------------------
+    let repo = init_git_sheaf_repo(
+        &[(".gitignore", "x.txt\n"), ("base.txt", "base\n")],
+        20,
+        "",
+    );
+    let root = repo.path();
+    fs::write(root.join(".sheaf").join("ignore"), "!x.txt\n").unwrap();
+    let guard = DaemonGuard::spawn_watcher(root);
+    let mut client = connect_daemon_ready(root);
+    wait_watching(&mut client, 2);
+
+    // Unselected later: rewrites `.gitignore`, dropping the `x.txt` rule.
+    client.chapter(&ChapterParams::new("ch_rule")).unwrap();
+    fs::write(root.join(".gitignore"), "# no rules\n").unwrap();
+    client.reconcile().unwrap();
+
+    // Selected: creates the ignored file (captured via `.sheaf/ignore`) plus
+    // a tracked edit so the commit is not empty.
+    client.chapter(&ChapterParams::new("ch_env")).unwrap();
+    fs::write(root.join("x.txt"), "secret\n").unwrap();
+    fs::write(root.join("base.txt"), "base-v2\n").unwrap();
+    client.reconcile().unwrap();
+
+    let res: Value = client
+        .call_method(
+            "commit",
+            &CommitParams {
+                chapters: Some(vec!["ch_env".into()]),
+                ..Default::default()
+            },
+        )
+        .expect("commit ch_env with the committed ignore rule");
+    assert_eq!(res["committed"], json!(true));
+    let sha1 = res["sha"].as_str().unwrap();
+    let tree1 = git_stdout(root, &["ls-tree", "-r", "--name-only", sha1]);
+    assert!(!tree1.contains("x.txt"), "ignored file force-staged: {tree1}");
+    // The commit carries the selected (old) `.gitignore` content even though
+    // the live worktree's file no longer has the rule.
+    assert_eq!(git_stdout(root, &["show", &format!("{sha1}:.gitignore")]), "x.txt\n");
+    assert_eq!(git_stdout(root, &["show", &format!("{sha1}:base.txt")]), "base-v2\n");
+
+    // Committing the rule removal now stages the previously ignored file.
+    let res2: Value = client
+        .call_method(
+            "commit",
+            &CommitParams {
+                chapters: Some(vec!["ch_rule".into()]),
+                ..Default::default()
+            },
+        )
+        .expect("commit ch_rule stages the un-ignored file");
+    let sha2 = res2["sha"].as_str().unwrap();
+    let tree2 = git_stdout(root, &["ls-tree", "-r", "--name-only", sha2]);
+    assert!(tree2.contains("x.txt"), "un-ignored file not staged: {tree2}");
+    assert_eq!(git_stdout(root, &["show", &format!("{sha2}:x.txt")]), "secret\n");
+    assert_eq!(
+        git_stdout(root, &["show", &format!("{sha2}:.gitignore")]),
+        "# no rules\n"
+    );
+
+    shutdown_daemon(client, guard);
+
+    // -------------------------------------------------------------------
+    // Direction 2: an UNSELECTED Chapter adds an ignore rule. The selected
+    // Chapter's commit must NOT silently drop the new file: the COMMITTED
+    // `.gitignore` (without the rule) decides.
+    // -------------------------------------------------------------------
+    let repo2 = init_git_sheaf_repo(&[(".gitignore", ""), ("base.txt", "base\n")], 20, "");
+    let root2 = repo2.path();
+    fs::write(root2.join(".sheaf").join("ignore"), "!y.txt\n").unwrap();
+    let guard2 = DaemonGuard::spawn_watcher(root2);
+    let mut client2 = connect_daemon_ready(root2);
+    wait_watching(&mut client2, 2);
+
+    // Unselected later: adds a `y.txt` ignore rule.
+    client2.chapter(&ChapterParams::new("ch_add")).unwrap();
+    fs::write(root2.join(".gitignore"), "y.txt\n").unwrap();
+    client2.reconcile().unwrap();
+
+    // Selected: creates the file plus a tracked edit.
+    client2.chapter(&ChapterParams::new("ch_make")).unwrap();
+    fs::write(root2.join("y.txt"), "data\n").unwrap();
+    fs::write(root2.join("base.txt"), "base-v2\n").unwrap();
+    client2.reconcile().unwrap();
+
+    let res3: Value = client2
+        .call_method(
+            "commit",
+            &CommitParams {
+                chapters: Some(vec!["ch_make".into()]),
+                ..Default::default()
+            },
+        )
+        .expect("commit ch_make keeps the file the committed rules allow");
+    let sha3 = res3["sha"].as_str().unwrap();
+    let tree3 = git_stdout(root2, &["ls-tree", "-r", "--name-only", sha3]);
+    assert!(
+        tree3.contains("y.txt"),
+        "file silently dropped via live-worktree ignore rules: {tree3}"
+    );
+    assert_eq!(git_stdout(root2, &["show", &format!("{sha3}:.gitignore")]), "");
+    assert_eq!(git_stdout(root2, &["show", &format!("{sha3}:y.txt")]), "data\n");
+
+    shutdown_daemon(client2, guard2);
+}
+
+#[cfg(unix)]
+#[test]
+fn wave5_chapter_commit_preserves_literal_backslash_paths() {
+    let repo = init_git_sheaf_repo(
+        &[(".gitignore", "dir?name\n"), ("base.txt", "base\n")],
+        20,
+        "",
+    );
+    let root = repo.path();
+    fs::write(root.join(".sheaf").join("ignore"), "!dir?name\n").unwrap();
+    let guard = DaemonGuard::spawn_watcher(root);
+    let mut client = connect_daemon_ready(root);
+    wait_watching(&mut client, 2);
+
+    client.chapter(&ChapterParams::new("ch_bs")).unwrap();
+    // `dir\name` is a single POSIX filename containing a literal backslash;
+    // `dir/name` is the nested file. Git's rule matches only the first.
+    fs::write(root.join("dir\\name"), "ignored\n").unwrap();
+    fs::create_dir_all(root.join("dir")).unwrap();
+    fs::write(root.join("dir").join("name"), "kept\n").unwrap();
+    client.reconcile().unwrap();
+
+    let res: Value = client
+        .call_method(
+            "commit",
+            &CommitParams {
+                chapters: Some(vec!["ch_bs".into()]),
+                ..Default::default()
+            },
+        )
+        .expect("commit ch_bs");
+    let sha = res["sha"].as_str().unwrap();
+    let tree = git_stdout(root, &["ls-tree", "-r", "--name-only", sha]);
+    assert!(tree.contains("dir/name"), "nested file dropped: {tree}");
+    assert!(
+        !tree.contains("dir\\name"),
+        "ignored literal-backslash file staged: {tree}"
+    );
+    assert_eq!(git_stdout(root, &["show", &format!("{sha}:dir/name")]), "kept\n");
+
+    shutdown_daemon(client, guard);
+}
+
+#[test]
+fn wave5_chapter_commit_verify_hook_sees_gitignored_projection() {
+    let verify_cmd = if cfg!(windows) {
+        "cmd /C if not exist generated.inc exit 1"
+    } else {
+        "test -f generated.inc"
+    };
+    let repo = init_git_sheaf_repo(
+        &[(".gitignore", "generated.inc\n"), ("base.txt", "base\n")],
+        20,
+        &format!("[verify]\ncommand = \"{verify_cmd}\"\ntimeout_s = 15\n"),
+    );
+    let root = repo.path();
+    fs::write(root.join(".sheaf").join("ignore"), "!generated.inc\n").unwrap();
+    let guard = DaemonGuard::spawn_watcher(root);
+    let mut client = connect_daemon_ready(root);
+    wait_watching(&mut client, 2);
+
+    // The chapter creates a gitignored generated file plus a tracked file.
+    client.chapter(&ChapterParams::new("ch_gen")).unwrap();
+    fs::write(root.join("generated.inc"), "auto\n").unwrap();
+    fs::write(root.join("required.txt"), "required\n").unwrap();
+    client.reconcile().unwrap();
+
+    // The scratch verify hook materializes the Git projection WITHOUT the
+    // ignored file, so a hook requiring it must fail and block the commit.
+    let head_before = git_stdout(root, &["rev-parse", "HEAD"]);
+    let err = expect_rpc_code(
+        client.call_method::<_, Value>(
+            "commit",
+            &CommitParams {
+                chapters: Some(vec!["ch_gen".into()]),
+                ..Default::default()
+            },
+        ),
+        codes::REJECTED,
+    );
+    assert!(err.message.contains("verify hook"), "{err:?}");
+    assert_eq!(git_stdout(root, &["rev-parse", "HEAD"]), head_before);
+
+    // Removing the ignore rule (and selecting the creating chapter) puts the
+    // file into the synthesized tree; the hook now sees it and the commit lands.
+    client.chapter(&ChapterParams::new("ch_open")).unwrap();
+    fs::write(root.join(".gitignore"), "# no ignores\n").unwrap();
+    client.reconcile().unwrap();
+
+    let res: Value = client
+        .call_method(
+            "commit",
+            &CommitParams {
+                chapters: Some(vec!["ch_gen".into(), "ch_open".into()]),
+                mode: Some("squash".into()),
+                ..Default::default()
+            },
+        )
+        .expect("commit after ignore-rule removal includes the file");
+    let sha = res["sha"].as_str().unwrap();
+    let tree = git_stdout(root, &["ls-tree", "-r", "--name-only", sha]);
+    assert!(tree.contains("generated.inc"), "un-ignored file missing: {tree}");
+    assert!(tree.contains("required.txt"));
+    assert_eq!(
+        git_stdout(root, &["show", &format!("{sha}:.gitignore")]),
+        "# no ignores\n"
+    );
+
+    shutdown_daemon(client, guard);
+}
+
+#[test]
+fn wave5_chapter_commit_group_edit_undo_redo_replays_net_masks() {
+    use sheaf_protocol::dto::CommitChapterGroup;
+
+    let repo = init_git_sheaf_repo(&[("a.txt", "a0\n"), ("base.txt", "b\n")], 20, "");
+    let root = repo.path();
+    let guard = DaemonGuard::spawn_watcher(root);
+    let mut client = connect_daemon_ready(root);
+    wait_watching(&mut client, 2);
+
+    // ch_edit: edit; ch_undo: undo it; ch_redo: redo it — the group then
+    // spans the same Sheet on its on- and off-sides.
+    client.chapter(&ChapterParams::new("ch_edit")).unwrap();
+    fs::write(root.join("a.txt"), "a1\n").unwrap();
+    client.reconcile().unwrap();
+    let sheet_lsn = sheets_for_path(&mut client, "a.txt")[0]["lsn"]
+        .as_u64()
+        .unwrap();
+
+    client.chapter(&ChapterParams::new("ch_undo")).unwrap();
+    client
+        .undo(&ToggleParams {
+            sheets: Some(vec![sheet_lsn]),
+            ..Default::default()
+        })
+        .expect("undo the edit");
+    assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "a0\n");
+
+    client.chapter(&ChapterParams::new("ch_redo")).unwrap();
+    client
+        .redo(&ToggleParams {
+            sheets: Some(vec![sheet_lsn]),
+            ..Default::default()
+        })
+        .expect("redo the edit");
+    assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "a1\n");
+
+    // Independent follow-up chapter.
+    client.chapter(&ChapterParams::new("ch_next")).unwrap();
+    fs::write(root.join("b.txt"), "b1\n").unwrap();
+    client.reconcile().unwrap();
+
+    // One grouped commit covering edit + undo + redo must persist the NET
+    // mask transition (edit on), and the synthesized tree keeps the edit.
+    let res: Value = client
+        .call_method(
+            "commit",
+            &CommitParams {
+                chapter_groups: Some(vec![CommitChapterGroup {
+                    chapters: vec!["ch_edit".into(), "ch_undo".into(), "ch_redo".into()],
+                    message: Some("feat: edit undo redo".into()),
+                }]),
+                ..Default::default()
+            },
+        )
+        .expect("grouped edit/undo/redo commit");
+    assert_eq!(res["committed"], json!(true));
+    let sha1 = res["commits"][0]["sha"].as_str().unwrap();
+    assert_eq!(git_stdout(root, &["show", &format!("{sha1}:a.txt")]), "a1\n");
+
+    // The next independent commit must not fail HEAD drift verification
+    // against a stale replayed mask.
+    let res2: Value = client
+        .call_method(
+            "commit",
+            &CommitParams {
+                chapters: Some(vec!["ch_next".into()]),
+                ..Default::default()
+            },
+        )
+        .expect("follow-up commit after edit/undo/redo group");
+    let sha2 = res2["sha"].as_str().unwrap();
+    let tree2 = git_stdout(root, &["ls-tree", "-r", "--name-only", sha2]);
+    assert!(tree2.contains("b.txt"));
+    assert_eq!(git_stdout(root, &["show", &format!("{sha2}:a.txt")]), "a1\n");
+
+    shutdown_daemon(client, guard);
+}
+
+#[test]
+fn wave5_chapter_commit_group_message_conflicts_with_external_message_source() {
+    use sheaf_protocol::dto::CommitChapterGroup;
+
+    let repo = init_git_sheaf_repo(&[("base.txt", "base\n")], 20, "");
+    let root = repo.path();
+    let guard = DaemonGuard::spawn_watcher(root);
+    let mut client = connect_daemon_ready(root);
+    wait_watching(&mut client, 1);
+
+    client.chapter(&ChapterParams::new("ch_msg")).unwrap();
+    fs::write(root.join("base.txt"), "base-v2\n").unwrap();
+    client.reconcile().unwrap();
+
+    let head_before = git_stdout(root, &["rev-parse", "HEAD"]);
+    let groups = vec![CommitChapterGroup {
+        chapters: vec!["ch_msg".into()],
+        message: Some("feat: grouped message".into()),
+    }];
+
+    // The dry-run preview must refuse too — previously it previewed the group
+    // message while the actual commit silently used `-C HEAD`'s message.
+    let dry_err = expect_rpc_code(
+        client.call_method::<_, Value>(
+            "commit",
+            &CommitParams {
+                chapter_groups: Some(groups.clone()),
+                git_args: Some(vec!["-C".into(), "HEAD".into()]),
+                dry_run: Some(true),
+                ..Default::default()
+            },
+        ),
+        codes::INVALID_PARAMS,
+    );
+    assert!(dry_err.message.contains("per-group"), "{dry_err:?}");
+
+    let err = expect_rpc_code(
+        client.call_method::<_, Value>(
+            "commit",
+            &CommitParams {
+                chapter_groups: Some(groups),
+                git_args: Some(vec!["-C".into(), "HEAD".into()]),
+                ..Default::default()
+            },
+        ),
+        codes::INVALID_PARAMS,
+    );
+    assert!(err.message.contains("per-group"), "{err:?}");
+    assert_eq!(git_stdout(root, &["rev-parse", "HEAD"]), head_before);
 
     shutdown_daemon(client, guard);
 }
@@ -1999,7 +2358,7 @@ fn wave4_worker_leases_and_dirty_health_subscribe_events() {
             .cloned();
         let entry = entry_opt.expect("wl-v present in orphans candidates or blocked");
         if entry["active_workers_count"] == json!(0) {
-            assert_eq!(entry["safe_to_reap"], json!(true), "{entry}");
+            assert_eq!(entry["safe_to_reap"], json!(cfg!(target_os = "linux")), "{entry}");
             assert_eq!(
                 entry["delegated_workers"][0]["lease"]["expired"],
                 json!(true),

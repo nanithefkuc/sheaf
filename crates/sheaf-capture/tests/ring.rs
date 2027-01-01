@@ -383,6 +383,37 @@ fn foreign_files_are_never_touched() {
 }
 
 #[test]
+fn coalesced_images_survive_failed_flush_and_do_not_resurrect_evictions() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut opts = ring_opts(2, 2);
+    opts.volatile_coalesce_ms = 60_000;
+    let mut ring = ring_in(dir.path(), opts);
+    let a = Path::new("a");
+    let b = Path::new("b");
+    for path in [a, b] {
+        ring.insert(path, b"0").unwrap();
+        ring.insert(path, b"1").unwrap();
+    }
+    let ring_dir = dir.path().join("ring");
+    let moved = dir.path().join("moved");
+    fs::rename(&ring_dir, &moved).unwrap();
+    fs::write(&ring_dir, b"not a directory").unwrap();
+    assert!(ring.flush_all().is_err());
+    fs::remove_file(&ring_dir).unwrap();
+    fs::rename(moved, &ring_dir).unwrap();
+    assert_eq!(ring.flush_all().unwrap(), 2);
+    assert_eq!(ring.get(a).unwrap().unwrap(), b"1");
+    assert_eq!(ring.get(b).unwrap().unwrap(), b"1");
+
+    ring.insert(a, b"2").unwrap();
+    sleep_few_ms();
+    ring.insert(Path::new("c"), b"33").unwrap();
+    assert!(!ring.contains(a));
+    assert_eq!(ring.flush_all().unwrap(), 0);
+    assert_eq!(ring.get(Path::new("c")).unwrap().unwrap(), b"33");
+}
+
+#[test]
 fn identical_inserts_dedup_get_avoids_disk_rewrite_and_coalesce_batches_updates() {
     let dir = tempfile::TempDir::new().unwrap();
     let mut opts = ring_opts(4096, 1024);

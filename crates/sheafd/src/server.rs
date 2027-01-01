@@ -119,8 +119,7 @@ pub fn validate_subscribe_params(params: &SubscribeParams) -> Result<(), String>
 /// Canonicalizes an existing root path or lexically normalizes a non-existent path
 /// so `SubscribeParams.roots` matches emitted `StreamEvent.root` values reliably.
 pub(crate) fn normalize_root_path(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let resolved = std::fs::canonicalize(trimmed).unwrap_or_else(|_| lexical_clean_path(trimmed));
+    let resolved = std::fs::canonicalize(raw).unwrap_or_else(|_| lexical_clean_path(raw));
     #[cfg(windows)]
     {
         let s = resolved.to_string_lossy();

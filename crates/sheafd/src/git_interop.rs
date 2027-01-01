@@ -1592,50 +1592,127 @@ fn reconstruct_commit_frame_state(
     Ok((state, frame.end_lsn))
 }
 
-fn git_check_ignored_paths(
-    repo_root: &Path,
+/// Materializes only the `.gitignore` rule files of `state`'s projected tree
+/// into a scratch directory, so `git check-ignore` evaluates the ignore rules
+/// the synthesized commit will carry instead of the live worktree's (which may
+/// hold uncommitted rule edits from unselected Chapters).
+fn materialize_ignore_rules_scratch(
+    store: &Store,
+    state: &TimelineState,
+) -> Result<ScratchVerifyGuard, String> {
+    let scratch_path = next_volatile_path(store.sheaf_dir(), "ignore-rules")?;
+    fs::create_dir(&scratch_path)
+        .map_err(|err| format!("create scratch dir {}: {err}", scratch_path.display()))?;
+    let guard = ScratchVerifyGuard { path: scratch_path };
+
+    let timeline = store.timeline();
+    let paths = timeline
+        .dir_log()
+        .path_state(&state.dir)
+        .map_err(|err| format!("ignore-rule scratch path_state failed: {err}"))?;
+    for (fid, entry) in paths.iter() {
+        if entry.entry == EntryKind::Dir {
+            continue;
+        }
+        let rel = entry.path.as_str();
+        if rel != ".gitignore" && !rel.ends_with("/.gitignore") {
+            continue;
+        }
+        let mask = state.masks.get(&fid).cloned().unwrap_or_default();
+        if mask.is_empty() {
+            continue;
+        }
+        let resolved = timeline
+            .resolve_mask(fid, &mask, store.blobs())
+            .map_err(|err| format!("resolve ignore rules {rel:?}: {err}"))?;
+        let dst = join_rel_path(guard.path(), &entry.path);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("create scratch parent {}: {err}", parent.display()))?;
+        }
+        // Git does not follow symlinked .gitignore files.
+        if resolved.kind != ContentKind::Symlink {
+            fs::write(&dst, &resolved.bytes)
+                .map_err(|err| format!("write scratch {}: {err}", dst.display()))?;
+        }
+    }
+    Ok(guard)
+}
+
+/// Feeds `candidates` to `git check-ignore --no-index -z --stdin` rooted at
+/// `work_tree` (holding the projected rule files); `gitdir` supplies Git's
+/// external excludes (`.git/info/exclude`, `core.excludesFile`).
+///
+/// Stdin is fed from a dedicated thread while stdout is drained concurrently,
+/// so candidate lists larger than the pipe buffers cannot deadlock the
+/// synchronous daemon event loop. Stdin write failures are propagated.
+fn run_git_check_ignore(
+    work_tree: &Path,
+    gitdir: &Path,
     candidates: &[String],
 ) -> Result<BTreeSet<String>, String> {
-    if candidates.is_empty() {
-        return Ok(BTreeSet::new());
-    }
     let mut child = Command::new("git")
         .arg("-C")
-        .arg(repo_root)
+        .arg(work_tree)
+        .arg("--git-dir")
+        .arg(gitdir)
+        .arg("--work-tree")
+        .arg(work_tree)
         .args(["check-ignore", "--no-index", "-z", "--stdin"])
+        .env_remove("GIT_INDEX_FILE")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|err| format!("failed to spawn git check-ignore: {err}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        for path in candidates {
-            let _ = stdin.write_all(path.as_bytes());
-            let _ = stdin.write_all(&[0u8]);
-        }
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|err| format!("git check-ignore failed: {err}"))?;
-    match out.status.code() {
-        Some(0) => {
-            let mut ignored = BTreeSet::new();
-            for chunk in out.stdout.split(|&b| b == 0) {
-                if chunk.is_empty() {
-                    continue;
-                }
-                let s = String::from_utf8_lossy(chunk).replace('\\', "/");
-                ignored.insert(s);
+
+    let stdin = child.stdin.take().expect("piped stdin");
+    let (output, written) = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || -> std::io::Result<()> {
+            let mut input = std::io::BufWriter::new(stdin);
+            for path in candidates {
+                input.write_all(path.as_bytes())?;
+                input.write_all(&[0])?;
             }
-            Ok(ignored)
-        }
-        // Exit 1 means none of the candidate paths matched ignore rules.
-        Some(1) => Ok(BTreeSet::new()),
-        _ => {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            Err(format!("git check-ignore failed: {}", stderr.trim()))
-        }
+            input.flush()
+        });
+        // Drain stdout and stderr concurrently, even when both pipes fill.
+        (child.wait_with_output(), writer.join())
+    });
+    let output = output.map_err(|e| format!("git check-ignore failed: {e}"))?;
+    if !matches!(output.status.code(), Some(0 | 1)) {
+        return Err(format!("git check-ignore failed: {}", String::from_utf8_lossy(&output.stderr).trim()));
     }
+    written.map_err(|_| "git check-ignore input writer panicked")?
+        .map_err(|e| format!("write git check-ignore input: {e}"))?;
+    // Both input and output are NUL-delimited Git paths. A backslash is
+    // a literal filename byte on POSIX, not a separator.
+    let paths = std::str::from_utf8(&output.stdout).map_err(|e| e.to_string())?;
+    Ok(paths.split_terminator('\0').map(str::to_owned).collect())
+}
+
+/// Evaluates Git's ignore rules for repo-relative `candidates` against the
+/// `.gitignore` files contained in `state`'s projected tree plus Git's
+/// external excludes. The live working tree — its uncommitted rule edits and
+/// `.sheaf/ignore` overrides — is never consulted, so the result describes
+/// what Git will do with the synthesized commit rather than what the checkout
+/// currently looks like.
+fn git_ignored_paths_in_state(
+    repo_root: &Path,
+    gitdir: &Path,
+    store: &Store,
+    state: &TimelineState,
+    candidates: &[String],
+) -> Result<BTreeSet<String>, String> {
+    if candidates.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let mut gitdir = gitdir.to_path_buf();
+    if !gitdir.is_absolute() {
+        gitdir = repo_root.join(&gitdir);
+    }
+    let scratch = materialize_ignore_rules_scratch(store, state)?;
+    run_git_check_ignore(scratch.path(), &gitdir, candidates)
 }
 
 fn verify_state_matches_git_head(
@@ -1669,9 +1746,10 @@ fn verify_state_matches_git_head(
         expected_files.insert(entry.path.as_str().to_owned(), (mode, resolved.bytes));
     }
 
-    // Batch-check only mismatched paths against Git's own ignore rules
-    // (`.gitignore`, nested `.gitignore`, `commondir/info/exclude`, `core.excludesFile`),
-    // ignoring `.sheaf/ignore` overrides.
+    // Batch-check only mismatched paths against Git's own ignore rules as the
+    // projected baseline carries them — its `.gitignore` files plus Git's
+    // external excludes — never the live worktree's rule files or
+    // `.sheaf/ignore` overrides.
     let mut mismatch_candidates: Vec<String> = Vec::new();
     for path in expected_files.keys() {
         if !head_tree.contains_key(path) {
@@ -1683,7 +1761,11 @@ fn verify_state_matches_git_head(
             mismatch_candidates.push(path.clone());
         }
     }
-    let ignored_mismatches = git_check_ignored_paths(repo_root, &mismatch_candidates)?;
+    let gitdir = locate_gitdir(repo_root)
+        .ok_or_else(|| "repository is not a Git repository".to_owned())?
+        .gitdir;
+    let ignored_mismatches =
+        git_ignored_paths_in_state(repo_root, &gitdir, store, state, &mismatch_candidates)?;
 
     for (path, (exp_mode, exp_bytes)) in &expected_files {
         let Some(git_entry) = head_tree.get(path) else {
@@ -2002,7 +2084,10 @@ struct PlannedCommitStep {
     chapters: Vec<Chapter>,
     from_lsn: Lsn,
     to_lsn: Lsn,
-    commit_state: TimelineState,
+    /// Git-visible projection of the commit state: Sheaf's local commit state
+    /// minus untracked files its own ignore rules exclude. Drives the verify
+    /// hook so it validates exactly the tree Git will build.
+    git_state: TimelineState,
     committed_sheets: Vec<SheetId>,
     committed_off_sheets: Vec<SheetId>,
     committed_dirops: Vec<DirOpId>,
@@ -2016,30 +2101,12 @@ struct PlannedCommitStep {
     external_refs: Vec<String>,
 }
 
-fn states_equal(a: &TimelineState, b: &TimelineState) -> bool {
-    if a.dir != b.dir {
-        return false;
-    }
-    let a_non_empty: BTreeMap<FileId, &Mask> = a
-        .masks
-        .iter()
-        .filter(|(_, m)| !m.is_empty())
-        .map(|(&f, m)| (f, m))
-        .collect();
-    let b_non_empty: BTreeMap<FileId, &Mask> = b
-        .masks
-        .iter()
-        .filter(|(_, m)| !m.is_empty())
-        .map(|(&f, m)| (f, m))
-        .collect();
-    a_non_empty == b_non_empty
-}
-
 fn validate_step_hazards_and_diff(
     store: &Store,
     prev: &TimelineState,
     commit: &TimelineState,
     live: &TimelineState,
+    git_tracked: &BTreeSet<String>,
 ) -> Result<(Vec<String>, Vec<String>, Vec<MaterializedFileUpdate>), String> {
     let timeline = store.timeline();
 
@@ -2204,7 +2271,7 @@ fn validate_step_hazards_and_diff(
     let mut updated_files: Vec<MaterializedFileUpdate> = Vec::new();
 
     for path in prev_file_map.keys() {
-        if !commit_file_map.contains_key(path) {
+        if git_tracked.contains(path) && !commit_file_map.contains_key(path) {
             removed_paths.push(path.clone());
             changed_set.insert(path.clone());
         }
@@ -2219,7 +2286,12 @@ fn validate_step_hazards_and_diff(
         let needs_update = match prev_file_map.get(path) {
             None => true,
             Some((prev_fid, prev_mask)) => {
-                if prev_fid == fid && prev_mask == commit_mask {
+                if !git_tracked.contains(path) {
+                    // Git does not track this path yet (e.g. its ignore rule
+                    // was removed by this commit): stage it even when Sheaf's
+                    // mask is unchanged, or it would never reach HEAD.
+                    true
+                } else if prev_fid == fid && prev_mask == commit_mask {
                     false
                 } else if prev_mask.is_empty() {
                     true
@@ -2863,10 +2935,12 @@ pub fn run_sheaf_commit_chapters(
                 }
                 let has_group_msg = opts.chapter_groups.iter().any(|g| g.message.is_some());
                 if has_group_msg
-                    && (!parsed_args.messages.is_empty() || parsed_args.message_file.is_some())
+                    && (!parsed_args.messages.is_empty()
+                        || parsed_args.message_file.is_some()
+                        || parsed_args.uses_external_msg_source)
                 {
                     return Err(
-                        "per-group `message` cannot be combined with top-level `-m`/`-F` in git_args"
+                        "per-group `message` cannot be combined with top-level `-m`/`-F` or external message sources (`-C`, `-c`, `--reuse-message`, `--reedit-message`, `--fixup`, `--squash`, `--template`) in git_args; the previewed group message would be silently ignored by the commit"
                             .to_owned(),
                     );
                 }
@@ -2961,51 +3035,45 @@ pub fn run_sheaf_commit_chapters(
     let mut running = anchor_state.clone();
     for (ds, group_msg) in &grouped_deltas {
         let prev_state = running.clone();
-        let mut committed_sheets = Vec::new();
-        let mut committed_off_sheets = Vec::new();
-        let mut committed_dirops = Vec::new();
-        let mut committed_off_dirops = Vec::new();
         let mut per_chapter_sheets = BTreeMap::new();
         let mut group_chapters = Vec::with_capacity(ds.len());
         for delta in ds {
             apply_chapter_delta(store.timeline(), &mut running, delta)?;
-            committed_sheets.extend(delta.on_sheets.iter().copied());
-            committed_off_sheets.extend(delta.off_sheets.iter().copied());
-            committed_dirops.extend(delta.on_dirops.iter().copied());
-            committed_off_dirops.extend(delta.off_dirops.iter().copied());
             per_chapter_sheets.insert(delta.chapter.id, delta.on_sheets.clone());
             group_chapters.push(delta.chapter.clone());
         }
-        committed_sheets.sort_unstable();
-        committed_sheets.dedup();
-        committed_off_sheets.sort_unstable();
-        committed_off_sheets.dedup();
-        committed_dirops.sort_unstable();
-        committed_dirops.dedup();
-        committed_off_dirops.sort_unstable();
-        committed_off_dirops.dedup();
 
         let commit_state = running.clone();
-        let (mut changed_files, mut removed_paths, mut updated_files) =
-            validate_step_hazards_and_diff(store, &prev_state, &commit_state, &live_state)?;
+        let (mut changed_files, removed_paths, mut updated_files) =
+            validate_step_hazards_and_diff(
+                store,
+                &prev_state,
+                &commit_state,
+                &live_state,
+                &git_tracked,
+            )?;
 
         // Never force-stage or report gitignored local-only files that are not
         // already tracked in Git (`head_tree` / prior synthesized commits).
+        // Evaluate the ignore rules the synthesized commit itself carries — its
+        // projected `.gitignore` files plus Git's external excludes — never the
+        // live worktree's rule files, so an unselected Chapter's rule edit
+        // cannot change what this commit stages or drops.
         let mut untracked_candidates: Vec<String> = Vec::new();
         for u in &updated_files {
             if !git_tracked.contains(&u.path) {
                 untracked_candidates.push(u.path.clone());
             }
         }
-        for p in &removed_paths {
-            if !git_tracked.contains(p) {
-                untracked_candidates.push(p.clone());
-            }
-        }
-        let ignored_untracked = git_check_ignored_paths(&repo_root, &untracked_candidates)?;
+        let ignored_untracked = git_ignored_paths_in_state(
+            &repo_root,
+            &paths.gitdir,
+            store,
+            &commit_state,
+            &untracked_candidates,
+        )?;
         if !ignored_untracked.is_empty() {
             updated_files.retain(|u| !ignored_untracked.contains(&u.path));
-            removed_paths.retain(|p| !ignored_untracked.contains(p));
             changed_files.retain(|p| !ignored_untracked.contains(p));
         }
         for p in &removed_paths {
@@ -3013,6 +3081,57 @@ pub fn run_sheaf_commit_chapters(
         }
         for u in &updated_files {
             git_tracked.insert(u.path.clone());
+        }
+
+        // Persist the NET mask/dir transitions between the group's starting
+        // and ending states. A group may contain an edit together with its
+        // undo and redo; per-chapter raw lists would then record the same
+        // Sheet on both sides, and CommitFrame replay (all additions before
+        // all removals) would reconstruct a stale mask that fails the next
+        // commit's HEAD drift verification.
+        let mut committed_sheets = Vec::new();
+        let mut committed_off_sheets = Vec::new();
+        let mut touched_files: BTreeSet<&FileId> = prev_state.masks.keys().collect();
+        touched_files.extend(commit_state.masks.keys());
+        for fid in touched_files {
+            let empty = Mask::new();
+            let before = prev_state.masks.get(fid).unwrap_or(&empty);
+            let after = commit_state.masks.get(fid).unwrap_or(&empty);
+            if before == after {
+                continue;
+            }
+            committed_sheets.extend(after.difference(before).iter());
+            committed_off_sheets.extend(before.difference(after).iter());
+        }
+        let committed_dirops: Vec<DirOpId> = commit_state
+            .dir
+            .difference(&prev_state.dir)
+            .iter()
+            .collect();
+        let committed_off_dirops: Vec<DirOpId> = prev_state
+            .dir
+            .difference(&commit_state.dir)
+            .iter()
+            .collect();
+
+        // Git-visible projection of this commit: Sheaf's local commit state
+        // minus untracked files the commit's own ignore rules exclude. The
+        // verify hook must validate exactly the tree Git will build — a hook
+        // requiring a gitignored generated file has to fail.
+        let mut git_state = commit_state;
+        if !ignored_untracked.is_empty() {
+            let commit_paths = store
+                .timeline()
+                .dir_log()
+                .path_state(&git_state.dir)
+                .map_err(|err| format!("commit path state invalid: {err}"))?;
+            for (fid, entry) in commit_paths.iter() {
+                if entry.entry != EntryKind::Dir
+                    && ignored_untracked.contains(entry.path.as_str())
+                {
+                    git_state.masks.remove(&fid);
+                }
+            }
         }
 
         if changed_files.is_empty() && !parsed_args.allow_empty {
@@ -3041,7 +3160,7 @@ pub fn run_sheaf_commit_chapters(
             chapters: group_chapters,
             from_lsn,
             to_lsn,
-            commit_state,
+            git_state,
             committed_sheets,
             committed_off_sheets,
             committed_dirops,
@@ -3096,17 +3215,11 @@ pub fn run_sheaf_commit_chapters(
     if !parsed_args.no_verify && !verify_cfg.command.trim().is_empty() {
         let cmd = verify_cfg.command.trim();
         for step in &steps {
-            let vres = if states_equal(&step.commit_state, &live_state) {
-                crate::view_mgr::run_verify_hook(&repo_root, &repo_root, cmd, verify_cfg.timeout_s)?
-            } else {
-                let scratch = materialize_scratch_commit_tree(store, &step.commit_state)?;
-                crate::view_mgr::run_verify_hook(
-                    scratch.path(),
-                    &repo_root,
-                    cmd,
-                    verify_cfg.timeout_s,
-                )?
-            };
+            // Even equal Sheaf masks say nothing about untracked files on disk.
+            let scratch = materialize_scratch_commit_tree(store, &step.git_state)?;
+            let vres = crate::view_mgr::run_verify_hook(
+                scratch.path(), &repo_root, cmd, verify_cfg.timeout_s,
+            )?;
             if !vres.passed {
                 let detail = if vres.stderr.trim().is_empty() {
                     vres.stdout.trim()
@@ -3427,6 +3540,16 @@ mod tests {
     use std::sync::Arc;
     use sheaf_store::fs::RealFs;
     use tempfile::TempDir;
+
+    #[test]
+    fn check_ignore_drains_results_larger_than_the_pipe_buffers() {
+        let dir = TempDir::new().unwrap();
+        run_git(dir.path(), &["init", "-b", "main"]);
+        fs::write(dir.path().join(".gitignore"), "gen/**\n").unwrap();
+        let candidates: Vec<_> = (0..5000).map(|i| format!("gen/generated-file-{i:06}.data")).collect();
+        let ignored = run_git_check_ignore(dir.path(), &dir.path().join(".git"), &candidates).unwrap();
+        assert_eq!(ignored, candidates.into_iter().collect());
+    }
 
     #[test]
     fn classifies_git_reflog_messages() {

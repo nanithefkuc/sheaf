@@ -10,7 +10,12 @@
 //! * Phase 1 (recall): extracts required intra-line case-folded trigrams from
 //!   the regex AST (or literal string) and intersects Roaring bitmaps to get
 //!   candidate FileIds. Lagging/dirty files or trigram-free queries fall back
-//!   to scanning, guaranteeing zero false negatives.
+//!   to scanning, guaranteeing zero false negatives. Historical recall stays
+//!   complete by scanning files with edits that can form new trigrams
+//!   across insertion boundaries rather than replaying history at startup;
+//!   whole images can use the historical postings directly. In addition,
+//!   case-insensitive queries union in files with non-ASCII content because
+//!   Unicode simple case folding can disagree with `to_lowercase`.
 //! * Phase 2 (exact verification): projects candidate files, runs `regex`,
 //!   excludes conflict-Sheet lines unless `--include-conflicts`, and annotates
 //!   matches as `[LIVE]`, `[UNDONE · ch:"…" · s_<id>]`,
@@ -26,10 +31,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sheaf_core::blob::{BlobHash, BlobSource, hash_bytes};
 use sheaf_core::dirop::{DirOpKind, RelPath};
-use sheaf_core::ids::{FileId, Lsn, SheetId, ViewId};
+use sheaf_core::ids::{FileId, Lsn, SheetId, TxnId, ViewId};
 use sheaf_core::mask::Mask;
 use sheaf_core::sheet::{ContentKind, PosOp, SheetFlags, SheetPayload};
 use sheaf_core::timeline::Timeline;
+use sheaf_core::txn::TxnPlan;
 use sheaf_store::record::Record;
 use sheaf_store::wal::WalRecord;
 
@@ -76,11 +82,35 @@ pub struct GrepMatch {
     pub lsn: Option<Lsn>,
 }
 
+/// Wire-format tag of [`TrigramIndex`]. Bump whenever posting semantics or
+/// fields change so stale persisted indexes are rejected and rebuilt cold.
+pub const TRIGRAM_INDEX_SCHEMA: u16 = 2;
+
 /// Persistent / in-memory trigram index (derived state, I4).
+///
+/// Field order is the postcard wire order; `schema` must stay first so
+/// [`TrigramIndex::load`] can cheaply reject foreign or stale layouts.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TrigramIndex {
+    pub schema: u16,
     pub generation_id: u64,
     pub indexed_lsn: Lsn,
+    /// Highest WAL frame LSN reflected in these postings, tracked
+    /// independently of `indexed_lsn`: metadata batches (historical
+    /// `ViewSpawn` spawns and their seed transitions) append WAL records
+    /// without advancing the timeline state LSN, so a state-LSN-only
+    /// progress check would skip them and leave a new View unindexed until
+    /// an unrelated transaction commits.
+    pub wal_cursor: Lsn,
+    /// Files whose indexed content contains any non-ASCII byte. Unicode
+    /// simple case folding (the regex engine's `-i` semantics) can disagree
+    /// with the index's `to_lowercase` folding for such content (long s vs
+    /// s, Greek final sigma, ...), so case-insensitive ASCII queries always
+    /// scan these files instead of trusting the postings.
+    pub non_ascii_files: BTreeSet<FileId>,
+    /// Delta edits can form trigrams not present in any one inserted run.
+    /// Always verify these files when searching historical projections.
+    pub hist_scanned: BTreeSet<FileId>,
     /// Per-View live postings: trigram -> FileIds.
     pub live: BTreeMap<ViewId, BTreeMap<u32, RoaringBitmap>>,
     /// Per-(View, FileId) set of currently indexed live trigrams for fast delta updates.
@@ -95,16 +125,24 @@ impl TrigramIndex {
     /// Creates an empty index bound to `generation_id`.
     pub fn new(generation_id: u64) -> Self {
         TrigramIndex {
+            schema: TRIGRAM_INDEX_SCHEMA,
             generation_id,
             ..Self::default()
         }
     }
 
-    /// Loads a persisted index if it exists, decodes cleanly, and matches `generation_id`.
+    /// Loads a persisted index if it exists, decodes cleanly, matches the
+    /// wire schema, and matches `generation_id`.
     pub fn load(path: &Path, generation_id: u64) -> Option<Self> {
         let bytes = std::fs::read(path).ok()?;
+        // Cheap first-field rejection before any deep decode: `schema` is the
+        // leading varint, so a foreign layout (including indexes persisted by
+        // older posting semantics) is dropped without trusting its bytes.
+        if bytes.first() != Some(&(TRIGRAM_INDEX_SCHEMA as u8)) {
+            return None;
+        }
         let index: TrigramIndex = postcard::from_bytes(&bytes).ok()?;
-        if index.generation_id != generation_id {
+        if index.schema != TRIGRAM_INDEX_SCHEMA || index.generation_id != generation_id {
             return None;
         }
         Some(index)
@@ -134,11 +172,21 @@ impl TrigramIndex {
         self.live_file_trigrams.retain(|&(v, _), _| v != view);
     }
 
-    /// Builds or incrementally refreshes the index up to `timeline.last_lsn()`.
+    /// Builds or incrementally refreshes the index against `timeline` and the
+    /// WAL stream.
     ///
-    /// When `indexed_lsn > 0`, only WAL records newer than `indexed_lsn` are
-    /// inspected to re-index changed `(view, file)` pairs (falling back to a
-    /// full rebuild on generation mismatch, compaction, or re-genesis).
+    /// Two progress markers are maintained independently:
+    /// * `indexed_lsn` follows the timeline state LSN (the last committed
+    ///   Sheet/transaction/DirOp the projections are complete for).
+    /// * `wal_cursor` follows the WAL frame stream. Metadata batches
+    ///   (historical `ViewSpawn` and its seed transitions) append frames
+    ///   without advancing the state LSN, so both must agree before the index
+    ///   is considered current.
+    ///
+    /// When warm (`indexed_lsn > 0`), only frames newer than `wal_cursor` are
+    /// inspected to re-index changed `(view, file)` pairs, falling back to a
+    /// full rebuild on generation mismatch, compaction, re-genesis, or a WAL
+    /// tail that no longer addresses the cursor.
     pub fn sync(
         &mut self,
         generation_id: u64,
@@ -147,88 +195,194 @@ impl TrigramIndex {
         blobs: &dyn BlobSource,
     ) {
         let target_lsn = timeline.last_lsn();
-        if self.generation_id != generation_id || self.indexed_lsn > target_lsn {
-            *self = TrigramIndex::new(generation_id);
-        }
+        self.reset_if_stale(generation_id, target_lsn, records);
+        let wal_tail = records.last().map(|r| r.lsn).unwrap_or(0);
         if self.indexed_lsn == target_lsn
+            && self.wal_cursor >= wal_tail
             && (self.indexed_lsn > 0 || timeline.file_ids().next().is_none())
         {
             return;
         }
 
-        let can_incremental = self.indexed_lsn > 0
-            && records.last().is_some_and(|r| r.lsn >= target_lsn);
-        if can_incremental {
-            let start = records.partition_point(|r| r.lsn <= self.indexed_lsn);
-            let mut full_rebuild = false;
-            let mut dirty_pairs: BTreeSet<(ViewId, FileId)> = BTreeSet::new();
-            let mut dropped_views: BTreeSet<ViewId> = BTreeSet::new();
-            let mut new_sheets: Vec<&sheaf_core::sheet::Sheet> = Vec::new();
-            for entry in &records[start..] {
-                match &entry.record {
-                    Record::Compact { .. } | Record::Regenesis { .. } => {
-                        full_rebuild = true;
-                        break;
-                    }
-                    Record::Sheet(sheet) => {
-                        new_sheets.push(sheet);
-                        dirty_pairs.insert((0, sheet.file_id));
-                    }
-                    Record::MaskTransition { view, file, .. } => {
-                        dirty_pairs.insert((*view, *file));
-                    }
-                    Record::ViewSpawn { view, .. } => {
-                        dropped_views.remove(view);
-                        for file in timeline.file_ids() {
-                            dirty_pairs.insert((*view, file));
-                        }
-                    }
-                    Record::ViewDrop { view, .. } => {
-                        dropped_views.insert(*view);
-                    }
-                    _ => {}
-                }
-            }
-            if !full_rebuild {
-                for view in &dropped_views {
-                    self.drop_view(*view);
-                }
-                for sheet in new_sheets {
-                    self.index_sheet_inserted(sheet.file_id, sheet, blobs);
-                }
-                let active_views: BTreeSet<ViewId> = timeline.view_ids().collect();
-                for (view, file) in dirty_pairs {
-                    if dropped_views.contains(&view) || !active_views.contains(&view) {
-                        continue;
-                    }
-                    self.reindex_live_pair(timeline, view, file, blobs);
-                }
-                self.indexed_lsn = target_lsn;
-                return;
-            }
-            *self = TrigramIndex::new(generation_id);
+        if self.indexed_lsn > 0
+            && records.last().is_some_and(|r| r.lsn >= target_lsn)
+            && self.apply_wal_delta(timeline, records, blobs, target_lsn, true)
+        {
+            return;
         }
 
+        *self = TrigramIndex::new(generation_id);
         self.sync_full(generation_id, timeline, blobs);
+        self.wal_cursor = wal_tail;
+    }
+
+    /// Applies newly committed WAL frames to the postings without touching
+    /// `indexed_lsn`. Used by the daemon's chunked cold-build warm-up, which
+    /// stamps `indexed_lsn` only once every `(view, file)` pair is built; the
+    /// WAL cursor stays current in the meantime so that stamp is exact.
+    ///
+    /// Returns `false` when the delta contains a history rewrite
+    /// (`Compact`/`Regenesis`): the caller must drop its warm-up cursor
+    /// because a full rebuild has already stamped the index warm.
+    pub(crate) fn sync_wal_delta(
+        &mut self,
+        generation_id: u64,
+        timeline: &Timeline,
+        records: &[WalRecord],
+        blobs: &dyn BlobSource,
+    ) -> bool {
+        let target_lsn = timeline.last_lsn();
+        self.reset_if_stale(generation_id, target_lsn, records);
+        if self.indexed_lsn > 0 {
+            self.sync(generation_id, timeline, records, blobs);
+            return true;
+        }
+        if let Some(last) = records.last() {
+            if last.lsn <= self.wal_cursor {
+                return true;
+            }
+            if !self.apply_wal_delta(timeline, records, blobs, target_lsn, false) {
+                *self = TrigramIndex::new(generation_id);
+                self.sync_full(generation_id, timeline, blobs);
+                self.wal_cursor = last.lsn;
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Discards the index when it no longer addresses this stream: a
+    /// generation switch, a timeline that shrank below the state LSN (§3.8.4
+    /// rewrites), or a WAL tail that was rewritten below the cursor
+    /// (recovery rolled a pending intent back).
+    fn reset_if_stale(&mut self, generation_id: u64, target_lsn: Lsn, records: &[WalRecord]) {
+        let tail = records.last().map(|r| r.lsn).unwrap_or(0);
+        if self.generation_id != generation_id
+            || self.indexed_lsn > target_lsn
+            || self.wal_cursor > tail
+        {
+            *self = TrigramIndex::new(generation_id);
+        }
+    }
+
+    /// Scans WAL frames newer than `wal_cursor` and refreshes the postings.
+    ///
+    /// Mask changes of normal transactions live in the committed plan
+    /// (`TxnBegin` intent, applied by the timeline at `TxnCommit`), not in
+    /// standalone `MaskTransition` records — so committed plans contribute
+    /// their actual `(plan.view, file)` pairs, including undo/redo/rewind
+    /// plans whose Sheets predate the plan. A plan whose `TxnCommit` has not
+    /// been seen never contributes mask pairs, and the cursor advances only
+    /// to the last frame outside any open intent so a later replay of the
+    /// still-open transaction is never skipped.
+    ///
+    /// `stamp_lsn` marks the timeline state LSN as covered (the demand-path
+    /// sync stamps; the cold warm-up does not, it stamps on completion).
+    /// Returns `false` when a `Compact`/`Regenesis` rewrite requires a full
+    /// rebuild.
+    fn apply_wal_delta(
+        &mut self,
+        timeline: &Timeline,
+        records: &[WalRecord],
+        blobs: &dyn BlobSource,
+        target_lsn: Lsn,
+        stamp_lsn: bool,
+    ) -> bool {
+        let Some(last) = records.last() else {
+            return true;
+        };
+        if last.lsn <= self.wal_cursor {
+            return true;
+        }
+        let start = records.partition_point(|r| r.lsn <= self.wal_cursor);
+        let mut full_rebuild = false;
+        let mut pending: BTreeMap<TxnId, &TxnPlan> = BTreeMap::new();
+        let mut current_txn: Option<TxnId> = None;
+        // Highest frame LSN consumable without skipping a still-open intent.
+        let mut safe_lsn = self.wal_cursor;
+        let mut dirty_pairs: BTreeSet<(ViewId, FileId)> = BTreeSet::new();
+        let mut dropped_views: BTreeSet<ViewId> = BTreeSet::new();
+        let mut new_sheets: Vec<&sheaf_core::sheet::Sheet> = Vec::new();
+        for entry in &records[start..] {
+            match &entry.record {
+                Record::Compact { .. } | Record::Regenesis { .. } => {
+                    full_rebuild = true;
+                    break;
+                }
+                Record::TxnBegin(plan) => {
+                    pending.insert(plan.id, plan);
+                    current_txn = Some(plan.id);
+                }
+                Record::TxnCommit { txn, .. } => {
+                    // A recovered commit whose intent predates this cursor
+                    // cannot be indexed from the suffix alone.
+                    let Some(plan) = pending.remove(txn) else { return false };
+                    for file_plan in &plan.files {
+                        dirty_pairs.insert((plan.view, file_plan.file));
+                    }
+                    if current_txn == Some(*txn) {
+                        current_txn = None;
+                    }
+                }
+                Record::Sheet(sheet) => {
+                    new_sheets.push(sheet);
+                    let view = current_txn
+                        .and_then(|txn| pending.get(&txn))
+                        .map(|plan| plan.view)
+                        .unwrap_or(0);
+                    dirty_pairs.insert((view, sheet.file_id));
+                }
+                Record::MaskTransition { view, file, .. } => {
+                    dirty_pairs.insert((*view, *file));
+                }
+                Record::ViewSpawn { view, .. } => {
+                    dropped_views.remove(view);
+                    for file in timeline.file_ids() {
+                        dirty_pairs.insert((*view, file));
+                    }
+                }
+                Record::ViewDrop { view, .. } => {
+                    dropped_views.insert(*view);
+                }
+                _ => {}
+            }
+            if pending.is_empty() {
+                safe_lsn = entry.lsn;
+            }
+        }
+        if full_rebuild {
+            return false;
+        }
+        for view in &dropped_views {
+            self.drop_view(*view);
+        }
+        for sheet in new_sheets {
+            self.index_sheet_inserted(sheet.file_id, sheet, blobs);
+        }
+        let active_views: BTreeSet<ViewId> = timeline.view_ids().collect();
+        for (view, file) in dirty_pairs {
+            if dropped_views.contains(&view) || !active_views.contains(&view) {
+                continue;
+            }
+            self.reindex_live_pair(timeline, view, file, blobs);
+        }
+        if stamp_lsn {
+            self.indexed_lsn = target_lsn;
+        }
+        self.wal_cursor = safe_lsn;
+        true
     }
 
     fn sync_full(&mut self, generation_id: u64, timeline: &Timeline, blobs: &dyn BlobSource) {
         self.generation_id = generation_id;
         let views: Vec<ViewId> = timeline.view_ids().collect();
-        let files: Vec<FileId> = timeline.file_ids().collect();
-
-        for &view in &views {
-            for &file in &files {
-                let Some(dag) = timeline.file_dag(file) else {
-                    continue;
-                };
-                if view == 0 {
-                    for sheet in dag.iter() {
-                        if sheet.id > self.indexed_lsn {
-                            self.index_sheet_inserted(file, sheet, blobs);
-                        }
-                    }
+        for file in timeline.file_ids() {
+            if let Some(dag) = timeline.file_dag(file) {
+                for sheet in dag.iter() {
+                    self.index_sheet_inserted(file, sheet, blobs);
                 }
+            }
+            for &view in &views {
                 self.reindex_live_pair(timeline, view, file, blobs);
             }
         }
@@ -236,6 +390,10 @@ impl TrigramIndex {
     }
 
     /// Indexes one `(view, file)` live pair during chunked cold-build warm-up.
+    ///
+    /// The pair is processed against the current timeline, so the first
+    /// warm-up tick may claim the current WAL tail as `wal_cursor`; frames
+    /// appended later are caught up at the completion stamp.
     pub(crate) fn index_pair_for_warmup(
         &mut self,
         timeline: &Timeline,
@@ -271,6 +429,9 @@ impl TrigramIndex {
         }
         if let Ok(resolved) = timeline.resolve_mask(file, &mask, blobs) {
             if matches!(resolved.kind, ContentKind::Text | ContentKind::Symlink) {
+                if resolved.bytes.iter().any(|&byte| byte & 0x80 != 0) {
+                    self.non_ascii_files.insert(file);
+                }
                 let tris = extract_trigrams(&resolved.bytes);
                 self.update_live_file(view, file, &tris);
             } else {
@@ -313,8 +474,14 @@ impl TrigramIndex {
         let fid = file as u32;
         match &sheet.payload {
             SheetPayload::TextOps(ops) => {
+                if !sheet.parents.is_empty() || ops.len() > 1 {
+                    self.hist_scanned.insert(file);
+                }
                 for op in ops {
                     if let PosOp::Insert { bytes, .. } = op {
+                        if bytes.iter().any(|&byte| byte & 0x80 != 0) {
+                            self.non_ascii_files.insert(file);
+                        }
                         for tri in extract_trigrams(bytes) {
                             self.inserted.entry(tri).or_default().insert(fid);
                             self.ever.entry(tri).or_default().insert(fid);
@@ -328,6 +495,9 @@ impl TrigramIndex {
                 ..
             } => {
                 if let Ok(bytes) = blobs.blob(blob) {
+                    if bytes.iter().any(|&byte| byte & 0x80 != 0) {
+                        self.non_ascii_files.insert(file);
+                    }
                     for tri in extract_trigrams(bytes.as_ref()) {
                         self.inserted.entry(tri).or_default().insert(fid);
                         self.ever.entry(tri).or_default().insert(fid);
@@ -339,12 +509,20 @@ impl TrigramIndex {
     }
 
     /// Phase 1: returns candidate FileIds for `query` (or `None` to scan all).
+    ///
+    /// `fold_exact` is `false` for case-insensitive queries over ASCII
+    /// patterns: regex `-i` folds with Unicode *simple case folding*, which
+    /// can disagree with the index's `to_lowercase` folding (long s folds to
+    /// s, final sigma to sigma, ...) for files whose content contains
+    /// non-ASCII bytes. Such files are unioned in so Phase 2 still verifies
+    /// them; folding stays exact for pure-ASCII text on both sides.
     fn candidates(
         &self,
         expr: &TrigramExpr,
         view: ViewId,
         historical: bool,
         all_views: bool,
+        fold_exact: bool,
     ) -> Option<RoaringBitmap> {
         let eval_posting = |tri: u32| -> RoaringBitmap {
             let mut bm = RoaringBitmap::new();
@@ -368,7 +546,18 @@ impl TrigramIndex {
             }
             bm
         };
-        eval_trigram_expr(expr, &eval_posting)
+        let mut bm = eval_trigram_expr(expr, &eval_posting)?;
+        if !fold_exact {
+            for &file in &self.non_ascii_files {
+                bm.insert(file as u32);
+            }
+        }
+        if historical {
+            for &file in &self.hist_scanned {
+                bm.insert(file as u32);
+            }
+        }
+        Some(bm)
     }
 }
 
@@ -402,7 +591,15 @@ pub fn execute_grep(
         .build()
         .map_err(|err| format!("invalid grep regex: {err}"))?;
 
-    let trigram_expr = if query.fixed_strings {
+    // Unicode simple case folding (the regex engine's `-i` semantics) is not
+    // the same function as `to_lowercase`: long s folds to s, Greek final
+    // sigma to sigma, Kelvin sign to k. For non-ASCII patterns the postings
+    // cannot represent the folded query at all, so Phase 1 is bypassed; for
+    // ASCII patterns `candidates` unions in the affected files instead.
+    let fold_exact = !query.ignore_case;
+    let trigram_expr = if query.ignore_case && !query.pattern.is_ascii() {
+        TrigramExpr::Any
+    } else if query.fixed_strings {
         trigram_expr_from_literal(&query.pattern)
     } else {
         regex_syntax::Parser::new()
@@ -466,6 +663,7 @@ pub fn execute_grep(
         0,
         search_historical,
         query.all_views,
+        fold_exact,
     ) {
         Some(bm) if !is_lagging => bm.iter().map(u64::from).collect(),
         _ => timeline.file_ids().collect(),
@@ -1016,14 +1214,14 @@ mod tests {
         let mut idx = TrigramIndex::new(1);
         idx.update_live_file(0, 1, &extract_trigrams(b"foo something bar"));
         idx.update_live_file(0, 2, &extract_trigrams(b"foo only"));
-        let cand = idx.candidates(&expr, 0, false, false).unwrap();
+        let cand = idx.candidates(&expr, 0, false, false, true).unwrap();
         assert!(cand.contains(1));
         assert!(!cand.contains(2));
 
         let alt = regex_syntax::Parser::new().parse("(alpha|omega)").unwrap();
         let alt_expr = trigram_expr_from_hir(&alt);
         idx.update_live_file(0, 3, &extract_trigrams(b"omega value"));
-        let cand_alt = idx.candidates(&alt_expr, 0, false, false).unwrap();
+        let cand_alt = idx.candidates(&alt_expr, 0, false, false, true).unwrap();
         assert!(cand_alt.contains(3));
         assert!(!cand_alt.contains(2));
     }
@@ -1190,146 +1388,411 @@ mod tests {
         assert_eq!(unknown_res["count"], 0);
     }
 
-    #[test]
-    fn incremental_sync_and_post_sync_candidates_work_without_double_scan() {
-        use sheaf_core::blob::MemBlobs;
-        use sheaf_core::timeline::PlanCtx;
-        use sheaf_store::wal::WalRecord;
+    // -- real-Store WAL fixtures ------------------------------------------------
+    //
+    // These tests drive a real `Store` (real WAL frames: `TxnBegin` intents
+    // closed by `TxnCommit`, metadata batches, recovery-consistent tails) so
+    // the incremental scanner is exercised against the record shapes the
+    // daemon actually produces, not fabricated standalone transitions.
 
-        let mut blobs = MemBlobs::default();
-        let mut tl = Timeline::new();
-        let actor = tl.intern_actor("agent");
-        let a = RelPath::new("a.rs").unwrap();
-        let b = RelPath::new("b.rs").unwrap();
+    use std::sync::Arc;
 
-        let mut records = Vec::new();
-        for (rel, body) in [
-            (&a, b"fn alpha_token() {}\n".as_slice()),
-            (&b, b"fn beta_token() {}\n".as_slice()),
-        ] {
-            let p = {
-                let ctx = PlanCtx::new(tl.last_lsn() + 1).with_blobs(&blobs);
-                tl.plan_capture(0, rel, body, false, 0o644, actor, None, None, &ctx)
+    use sheaf_core::ids::ActorId;
+    use sheaf_core::timeline::Target;
+    use sheaf_store::fs::RealFs;
+    use sheaf_store::store::Store;
+
+    struct TestRepo {
+        dir: tempfile::TempDir,
+        store: Store,
+        actor: ActorId,
+    }
+
+    impl TestRepo {
+        fn open() -> Self {
+            let dir = tempfile::TempDir::new().unwrap();
+            let mut store = Store::init(Arc::new(RealFs), dir.path()).unwrap();
+            let actor = store.intern_actor("tester").unwrap();
+            TestRepo { dir, store, actor }
+        }
+
+        /// Captures `bytes` at `path` in `view` through a real transaction,
+        /// mirroring the writer's contract that the bytes are already on disk.
+        /// Returns the transaction's Lsn (the mask-history stamp).
+        fn capture(&mut self, view: ViewId, path: &str, bytes: &[u8]) -> TxnId {
+            std::fs::write(self.dir.path().join(path), bytes).unwrap();
+            let rel = RelPath::new(path).unwrap();
+            let planned = {
+                let ctx = self.store.plan_ctx();
+                self.store
+                    .timeline()
+                    .plan_capture(view, &rel, bytes, false, 0o644, self.actor, None, None, &ctx)
                     .unwrap()
             };
-            for (h, bytes) in &p.blobs {
-                blobs.0.insert(*h, bytes.clone());
-            }
-            for d in &p.dirops {
-                records.push(WalRecord {
-                    lsn: d.id,
-                    record: Record::DirOp(d.clone()),
-                });
-            }
-            for s in &p.sheets {
-                records.push(WalRecord {
-                    lsn: s.id,
-                    record: Record::Sheet(s.clone()),
-                });
-            }
-            let lsn = p.plan.id;
-            for fp in &p.plan.files {
-                records.push(WalRecord {
-                    lsn,
-                    record: Record::MaskTransition {
-                        view: 0,
-                        file: fp.file,
-                        on: fp.on.iter().copied().collect(),
-                        off: fp.off.iter().copied().collect(),
-                        txn: Some(lsn),
-                    },
-                });
-            }
-            tl.commit_planned(p, &blobs).unwrap();
+            self.store.commit(planned).unwrap().txn
         }
-        records.sort_by_key(|r| r.lsn);
 
-        let mut view_names = BTreeMap::new();
-        view_names.insert(0, "main".to_owned());
-        let mut idx = TrigramIndex::new(1);
+        fn undo(&mut self, sheets: &[SheetId]) -> TxnId {
+            let planned = {
+                let ctx = self.store.plan_ctx();
+                self.store
+                    .timeline()
+                    .plan_undo(0, &Target::Sheets(sheets.to_vec()), &ctx)
+                    .unwrap()
+            };
+            self.store.commit(planned).unwrap().txn
+        }
 
-        // Cold grep must sync and immediately return matching candidate in one pass.
-        let r1 = execute_grep(
-            Path::new("/repo"),
-            &tl,
-            &records,
-            &blobs,
-            &mut idx,
+        fn redo(&mut self, sheets: &[SheetId]) -> TxnId {
+            let planned = {
+                let ctx = self.store.plan_ctx();
+                self.store
+                    .timeline()
+                    .plan_redo(0, &Target::Sheets(sheets.to_vec()), &ctx)
+                    .unwrap()
+            };
+            self.store.commit(planned).unwrap().txn
+        }
+
+        /// Spawns `view` from View 0 through a real metadata batch, the same
+        /// WAL shape `view_mgr` publishes: `ViewSpawn` plus seed mask
+        /// transitions at `at_lsn` when the spawned state differs from the
+        /// current one (historical spawns).
+        fn spawn_view(&mut self, view: ViewId, name: &str, at_lsn: Lsn, historical: bool) {
+            let mut batch = vec![Record::ViewSpawn {
+                view,
+                name: name.to_owned(),
+                parent: 0,
+                at_lsn,
+                root: "/unused-view".to_owned(),
+            }];
+            if historical {
+                let seeds: Vec<(FileId, Mask, Mask)> = {
+                    let timeline = self.store.timeline();
+                    timeline
+                        .file_ids()
+                        .filter_map(|file| {
+                            let cur = timeline.mask(0, file).unwrap_or_default();
+                            let want = timeline.mask_at(0, file, at_lsn).unwrap_or_default();
+                            if cur != want {
+                                Some((file, want.difference(&cur), cur.difference(&want)))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect()
+                };
+                for (file, on, off) in seeds {
+                    if on.is_empty() && off.is_empty() {
+                        continue;
+                    }
+                    batch.push(Record::MaskTransition {
+                        view,
+                        file,
+                        on,
+                        off,
+                        txn: Some(at_lsn),
+                    });
+                }
+            }
+            self.store.publish_metadata_batch(&batch).unwrap();
+        }
+
+        fn run(&self, index: &mut TrigramIndex, query: GrepQuery) -> Value {
+            let mut view_names = BTreeMap::from([(0, "main".to_owned())]);
+            for entry in self.store.records() {
+                match &entry.record {
+                    Record::ViewSpawn { view, name, .. } => {
+                        view_names.insert(*view, name.clone());
+                    }
+                    Record::ViewDrop { view, .. } => {
+                        view_names.remove(view);
+                    }
+                    _ => {}
+                }
+            }
+            execute_grep(
+                self.dir.path(),
+                self.store.timeline(),
+                self.store.records(),
+                self.store.blobs(),
+                index,
+                self.store.generation().id,
+                &query,
+                &view_names,
+            )
+            .unwrap()
+        }
+    }
+
+    fn q(pattern: &str) -> GrepQuery {
+        GrepQuery {
+            pattern: pattern.to_owned(),
+            ..GrepQuery::default()
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn q_with(
+        pattern: &str,
+        ignore_case: bool,
+        fixed_strings: bool,
+        history: bool,
+        all_views: bool,
+    ) -> GrepQuery {
+        GrepQuery {
+            pattern: pattern.to_owned(),
+            ignore_case,
+            fixed_strings,
+            history,
+            all_views,
+            ..GrepQuery::default()
+        }
+    }
+
+    fn count(res: &Value) -> usize {
+        res["count"].as_u64().unwrap() as usize
+    }
+
+    fn file_of_path(repo: &TestRepo, path: &str) -> FileId {
+        repo.store
+            .timeline()
+            .path_state(0)
+            .unwrap()
+            .owner(&RelPath::new(path).unwrap())
+            .unwrap()
+    }
+
+    #[test]
+    fn incremental_sync_consumes_committed_undo_and_redo_plan_masks() {
+        let mut repo = TestRepo::open();
+        let mut index = TrigramIndex::new(repo.store.generation().id);
+
+        repo.capture(0, "notes.txt", b"apple pie\n");
+        assert_eq!(count(&repo.run(&mut index, q("apple"))), 1, "cold build");
+
+        repo.capture(0, "notes.txt", b"pear pie\n");
+        assert_eq!(count(&repo.run(&mut index, q("pear"))), 1);
+        assert_eq!(count(&repo.run(&mut index, q("apple"))), 0, "live narrowed");
+
+        // Undo the pear edit: the committed plan toggles masks only — no new
+        // Sheet is required — so only consumed plans restore the postings.
+        let file = file_of_path(&repo, "notes.txt");
+        // Sheet ids grow with capture order, so the pear edit is the max.
+        let pear_sheet = repo
+            .store
+            .timeline()
+            .file_dag(file)
+            .unwrap()
+            .iter()
+            .map(|sheet| sheet.id)
+            .max()
+            .unwrap();
+        repo.undo(&[pear_sheet]);
+        let res = repo.run(&mut index, q("apple"));
+        assert_eq!(
+            count(&res),
             1,
-            &GrepQuery {
-                pattern: "alpha_token".to_owned(),
-                ..GrepQuery::default()
-            },
-            &view_names,
-        )
-        .unwrap();
-        assert_eq!(r1["count"], 1);
-        let lsn_after_initial = idx.indexed_lsn;
-        assert_eq!(lsn_after_initial, tl.last_lsn());
+            "undo plan masks must restore apple postings: {res}"
+        );
+        assert_eq!(count(&repo.run(&mut index, q("pear"))), 0);
 
-        // Modify only b.rs; incremental sync should update b.rs while preserving a.rs.
-        let p3 = {
-            let ctx = PlanCtx::new(tl.last_lsn() + 1).with_blobs(&blobs);
-            tl.plan_capture(0, &b, b"fn gamma_token() {}\n", false, 0o644, actor, None, None, &ctx)
-                .unwrap()
+        repo.redo(&[pear_sheet]);
+        assert_eq!(count(&repo.run(&mut index, q("pear"))), 1, "redo restores");
+        assert_eq!(count(&repo.run(&mut index, q("apple"))), 0);
+
+        // The index stayed incremental: state and WAL progress both current.
+        assert_eq!(index.indexed_lsn, repo.store.timeline().last_lsn());
+        assert_eq!(
+            index.wal_cursor,
+            repo.store.records().last().unwrap().lsn
+        );
+    }
+
+    #[test]
+    fn historical_view_spawn_is_indexed_without_state_lsn_change() {
+        let mut repo = TestRepo::open();
+        let mut index = TrigramIndex::new(repo.store.generation().id);
+
+        let old_txn = repo.capture(0, "notes.txt", b"old_marker line\n");
+        repo.run(&mut index, q("old_marker")); // cold build -> warm
+        repo.capture(0, "notes.txt", b"new_marker line\n");
+        repo.run(&mut index, q("new_marker")); // warm sync
+
+        let indexed_before = index.indexed_lsn;
+        let last_lsn_before = repo.store.timeline().last_lsn();
+        repo.spawn_view(1, "old", old_txn, true);
+        assert_eq!(
+            repo.store.timeline().last_lsn(),
+            last_lsn_before,
+            "historical spawn must not advance the state LSN"
+        );
+
+        // An all-Views search immediately after the spawn must see the
+        // historical View with no further timeline-changing transaction.
+        let res = repo.run(&mut index, q_with("old_marker", false, false, false, true));
+        assert_eq!(
+            count(&res),
+            1,
+            "historical View content must be found right after spawn: {res}"
+        );
+        assert_eq!(res["matches"][0]["view"], 1);
+        assert_eq!(index.indexed_lsn, indexed_before, "state LSN unchanged");
+        assert_eq!(index.wal_cursor, repo.store.records().last().unwrap().lsn);
+
+        // Warmup-style bookkeeping agrees: no work remains.
+        assert!(index.indexed_lsn > 0);
+        assert!(index.wal_cursor >= repo.store.records().last().unwrap().lsn);
+    }
+
+    #[test]
+    fn historical_recall_covers_intermediate_projections_cold_and_warm() {
+        // Cold build after three edits: the middle projection "a+b" was never
+        // live at index time and its TextOps delta only inserted "+", so
+        // neither the live postings nor the isolated insert bytes contain the
+        // trigram.
+        let mut repo = TestRepo::open();
+        repo.capture(0, "delta.txt", b"line a-b\n");
+        repo.capture(0, "delta.txt", b"line a+b\n");
+        repo.capture(0, "delta.txt", b"line a-b\n");
+        let mut index = TrigramIndex::new(repo.store.generation().id);
+        let res = repo.run(&mut index, q_with("a+b", false, true, true, false));
+        assert_eq!(
+            count(&res),
+            1,
+            "cold historical recall must cover intermediate a+b: {res}"
+        );
+        assert_eq!(res["matches"][0]["status"], "overwritten");
+        assert!(res["matches"][0]["sheet"].as_u64().unwrap() > 0);
+
+        // Warm build with multiple changes between syncs.
+        let mut repo = TestRepo::open();
+        let mut index = TrigramIndex::new(repo.store.generation().id);
+        repo.capture(0, "warm.txt", b"row x-1\n");
+        repo.run(&mut index, q("row")); // warm
+        repo.capture(0, "warm.txt", b"row x+1\n");
+        repo.capture(0, "warm.txt", b"row x-1\n");
+        let res = repo.run(&mut index, q_with("x+1", false, true, true, false));
+        assert_eq!(
+            count(&res),
+            1,
+            "warm historical recall must cover x+1: {res}"
+        );
+    }
+
+    #[test]
+    fn case_insensitive_queries_recall_unicode_folded_content_cold_and_warm() {
+        // Warm: ASCII file first, non-ASCII (long s) second.
+        let mut repo = TestRepo::open();
+        let mut index = TrigramIndex::new(repo.store.generation().id);
+        repo.capture(0, "plain.md", b"plain sheaf here\n");
+        let res = repo.run(&mut index, q_with("sheaf", true, false, false, false));
+        assert_eq!(count(&res), 1, "warm ASCII file matches -i: {res}");
+
+        repo.capture(0, "long.md", "ſheaf needle\n".as_bytes());
+        let res = repo.run(&mut index, q_with("sheaf", true, false, false, false));
+        assert_eq!(
+            count(&res),
+            2,
+            "-i sheaf must recall ſheaf despite its missing folded trigram: {res}"
+        );
+
+        // Non-ASCII pattern: Phase 1 is bypassed entirely.
+        let res = repo.run(&mut index, q_with("ſheaf", true, false, false, false));
+        assert_eq!(count(&res), 2, "-i ſheaf recalls both spellings: {res}");
+
+        // Greek final sigma folds to plain sigma under -i but survives
+        // to_lowercase; the non-ASCII pattern bypasses narrowing entirely.
+        repo.capture(0, "sigma.md", "αβς δίσκος\n".as_bytes());
+        let res = repo.run(&mut index, q_with("αβσ δίσκος", true, false, false, false));
+        assert_eq!(count(&res), 1, "-i folds final sigma: {res}");
+
+        // Case-sensitive narrowing stays exact: only the ASCII file.
+        let res = repo.run(&mut index, q("sheaf"));
+        assert_eq!(count(&res), 1);
+        assert_eq!(res["matches"][0]["path"], "plain.md");
+
+        // Cold build with both files present from the start.
+        let mut repo = TestRepo::open();
+        let mut index = TrigramIndex::new(repo.store.generation().id);
+        repo.capture(0, "plain.md", b"plain sheaf here\n");
+        repo.capture(0, "long.md", "ſheaf needle\n".as_bytes());
+        let res = repo.run(&mut index, q_with("sheaf", true, false, false, false));
+        assert_eq!(count(&res), 2, "cold -i sheaf recalls both files: {res}");
+    }
+
+    #[test]
+    fn view_captured_sheets_index_their_own_view_and_historical_projections() {
+        let mut repo = TestRepo::open();
+        let mut index = TrigramIndex::new(repo.store.generation().id);
+        repo.capture(0, "base.txt", b"base text\n");
+        repo.run(&mut index, q("base")); // warm
+
+        // Spawn an overlay View at the current state (no seed transitions —
+        // the spawn batch still appends WAL frames without a state change).
+        repo.spawn_view(1, "overlay", repo.store.timeline().last_lsn(), false);
+
+        // Capture directly into the View: the committed plan carries
+        // plan.view = 1 for its file pairs.
+        repo.capture(1, "view.txt", b"alpha-beta\n");
+        let res = repo.run(&mut index, q_with("alpha-beta", false, false, false, true));
+        assert_eq!(count(&res), 1, "View-only live text found: {res}");
+        assert_eq!(res["matches"][0]["view"], 1);
+
+        // The View's TextOps edit inserts only "+"; the intermediate
+        // projection {S1,S2} = "alpha+beta" exists only as history.
+        repo.capture(1, "view.txt", b"alpha+beta\n");
+        let res = repo.run(&mut index, q_with("alpha+beta", false, true, false, true));
+        assert_eq!(count(&res), 1, "View live text found: {res}");
+        assert_eq!(res["matches"][0]["view"], 1);
+        assert_eq!(count(&repo.run(&mut index, q_with("alpha+beta", false, true, false, false))), 0, "main View unaffected");
+
+        // The View-created sheets are still recallable through --history in
+        // the main View, whose masks never contained them.
+        let res = repo.run(&mut index, q_with("alpha+beta", false, true, true, false));
+        assert_eq!(
+            count(&res),
+            1,
+            "historical recall of View-created projections: {res}"
+        );
+        assert_eq!(res["matches"][0]["status"], "undone");
+    }
+
+    #[test]
+    fn persisted_index_roundtrips_and_rejects_foreign_layouts() {
+        let mut index = TrigramIndex::new(7);
+        index.indexed_lsn = 42;
+        index.wal_cursor = 43;
+        index.update_live_file(0, 1, &extract_trigrams(b"hello world"));
+        index.non_ascii_files.insert(2);
+        index.hist_scanned.insert(3);
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("trigrams.idx");
+        index.save(&path).unwrap();
+        let loaded = TrigramIndex::load(&path, 7).unwrap();
+        assert_eq!(loaded.schema, TRIGRAM_INDEX_SCHEMA);
+        assert_eq!(loaded.indexed_lsn, 42);
+        assert_eq!(loaded.wal_cursor, 43);
+        assert_eq!(loaded.non_ascii_files, BTreeSet::from([2]));
+        assert_eq!(loaded.hist_scanned, BTreeSet::from([3]));
+        assert!(
+            loaded.live[&0].contains_key(&pack_trigram(b'h', b'e', b'l')),
+            "postings survive the roundtrip"
+        );
+
+        // A foreign layout (stale schema byte) is rejected cold, never
+        // trusted: postings semantics changed with the wire format.
+        let stale = TrigramIndex {
+            schema: 1,
+            generation_id: 7,
+            ..Default::default()
         };
-        for (h, bytes) in &p3.blobs {
-            blobs.0.insert(*h, bytes.clone());
-        }
-        for s in &p3.sheets {
-            records.push(WalRecord {
-                lsn: s.id,
-                record: Record::Sheet(s.clone()),
-            });
-        }
-        let lsn = p3.plan.id;
-        for fp in &p3.plan.files {
-            records.push(WalRecord {
-                lsn,
-                record: Record::MaskTransition {
-                    view: 0,
-                    file: fp.file,
-                    on: fp.on.iter().copied().collect(),
-                    off: fp.off.iter().copied().collect(),
-                    txn: Some(lsn),
-                },
-            });
-        }
-        tl.commit_planned(p3, &blobs).unwrap();
-        records.sort_by_key(|r| r.lsn);
+        stale.save(&path).unwrap();
+        assert!(TrigramIndex::load(&path, 7).is_none());
 
-        let r2 = execute_grep(
-            Path::new("/repo"),
-            &tl,
-            &records,
-            &blobs,
-            &mut idx,
-            1,
-            &GrepQuery {
-                pattern: "gamma_token".to_owned(),
-                ..GrepQuery::default()
-            },
-            &view_names,
-        )
-        .unwrap();
-        assert_eq!(r2["count"], 1);
-        assert_eq!(r2["matches"][0]["path"], "b.rs");
-        assert!(idx.indexed_lsn > lsn_after_initial);
-
-        let r3 = execute_grep(
-            Path::new("/repo"),
-            &tl,
-            &records,
-            &blobs,
-            &mut idx,
-            1,
-            &GrepQuery {
-                pattern: "beta_token".to_owned(),
-                ..GrepQuery::default()
-            },
-            &view_names,
-        )
-        .unwrap();
-        assert_eq!(r3["count"], 0);
+        // Generation mismatch is rejected too.
+        index.save(&path).unwrap();
+        assert!(TrigramIndex::load(&path, 8).is_none());
     }
 }

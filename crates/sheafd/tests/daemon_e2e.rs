@@ -3084,8 +3084,9 @@ fn reconcile_uniform_result_and_persistent_client_pipelining() {
 
         let mut cp = ChapterParams::new(&ch_label);
         cp.metadata = Some(BTreeMap::from([("round".into(), round.to_string())]));
-        let ch = client.chapter(&cp).unwrap();
-        assert_eq!(ch.chapter.label, ch_label);
+        let sheaf_protocol::ChapterResult::Stamp { chapter, .. } = client.chapter(&cp).unwrap()
+        else { panic!("expected a chapter stamp") };
+        assert_eq!(chapter.label, ch_label);
 
         let lg = client.log(&LogParams::default()).unwrap();
         assert!(

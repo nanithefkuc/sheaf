@@ -679,7 +679,8 @@ impl PersistentClient {
         let id = self.next_id;
         self.next_id = self.next_id.checked_add(1).unwrap_or(1);
         let request = Request::typed(id, method, params)?;
-        let response = self.call_raw(&request)?;
+        let response =
+            self.call_raw_with_timeout(&request, default_deadline_for_method(method))?;
         match response.into_typed::<R>()? {
             Ok(result) => Ok(result),
             Err(rpc) => Err(ClientError::Rpc(rpc)),
@@ -1287,7 +1288,7 @@ mod tests {
             }),
         );
         let decoded = ok_resp.decode_result::<ChapterResult>().unwrap().unwrap();
-        assert_eq!(decoded.chapter.label, "pre-edit");
+        assert!(matches!(&decoded, ChapterResult::Stamp { chapter, .. } if chapter.label == "pre-edit"));
         assert_eq!(ok_resp.into_typed::<ChapterResult>().unwrap().unwrap(), decoded);
 
         let err_resp = Response::err(
@@ -1461,15 +1462,15 @@ mod tests {
             .unwrap();
         assert_eq!(session.actor_id, 4);
 
-        let chapter = client
+        let ChapterResult::Stamp { chapter, .. } = client
             .chapter(&ChapterParams {
                 pinned: Some(true),
                 external_ref: Some("task-9".into()),
                 ..ChapterParams::new("milestone")
             })
-            .unwrap();
-        assert_eq!(chapter.chapter.lsn, 15);
-        assert_eq!(chapter.chapter.external_ref.as_deref(), Some("task-9"));
+            .unwrap() else { panic!("expected a stamp") };
+        assert_eq!(chapter.lsn, 15);
+        assert_eq!(chapter.external_ref.as_deref(), Some("task-9"));
 
         // Structured RPC error becomes ClientError::Rpc.
         let rpc_err = client.reconcile().unwrap_err();

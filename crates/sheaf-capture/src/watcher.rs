@@ -331,6 +331,7 @@ impl WatcherBackend {
         self.fast_queue_barrier(sink)?;
         self.classifier.refresh_dir_rules();
         self.reconcile_walk(sink)?;
+        self.ring.flush_all()?;
         self.full_reconcile = false;
         self.last_reconcile = Some(Instant::now());
         Ok(())
@@ -360,6 +361,7 @@ impl WatcherBackend {
             self.imported = true;
         }
         self.process_deadlines(sink, true)?;
+        self.ring.flush_all()?;
         Ok(())
     }
 
@@ -1216,71 +1218,58 @@ impl WatcherBackend {
             // store can coalesce their durability barrier via group commit.
             const MAX_WATCHER_BATCH_ITEMS: usize = 64;
             const MAX_WATCHER_BATCH_BYTES: u64 = 4 * 1024 * 1024;
-            let mut due_iter = due.into_iter().peekable();
+            let mut due_iter = due.into_iter();
             let mut upsert_batch: Vec<(PathBuf, Pending)> = Vec::new();
             let mut batch_bytes: u64 = 0;
 
             while let Some((rel, mut p)) = due_iter.next() {
-                match self.prepare_pending(&rel, &mut p) {
-                    Ok(false) => continue,
-                    Ok(true) => {}
-                    Err(e) => {
-                        if let Err(flush_err) = self.flush_upsert_batch(sink, &mut upsert_batch) {
-                            self.pending.entry(rel).or_default().push(p);
-                            for (rem_rel, rem_p) in due_iter {
-                                self.pending.entry(rem_rel).or_default().push(rem_p);
-                            }
-                            return Err(flush_err);
-                        }
-                        self.pending.entry(rel).or_default().push(p);
-                        for (rem_rel, rem_p) in due_iter {
-                            self.pending.entry(rem_rel).or_default().push(rem_p);
-                        }
-                        return Err(e);
-                    }
-                }
-                if let PendingKind::ReadyUpsert { ref bytes, .. } = p.kind {
-                    let sz = bytes.len() as u64;
-                    if !upsert_batch.is_empty()
-                        && (upsert_batch.len() >= MAX_WATCHER_BATCH_ITEMS
-                            || batch_bytes.saturating_add(sz) > MAX_WATCHER_BATCH_BYTES)
+                let result = (|| {
+                    // A retained image may be followed by a new observation
+                    // of the same path. Compare the latter to the acknowledged
+                    // image, not to stale state from before the failed batch.
+                    if matches!(p.kind, PendingKind::AwaitUpsert)
+                        && upsert_batch.iter().any(|(path, _)| *path == rel)
                     {
-                        if let Err(e) = self.flush_upsert_batch(sink, &mut upsert_batch) {
-                            self.pending.entry(rel).or_default().push(p);
-                            for (rem_rel, rem_p) in due_iter {
-                                self.pending.entry(rem_rel).or_default().push(rem_p);
-                            }
-                            return Err(e);
-                        }
+                        self.flush_upsert_batch(sink, &mut upsert_batch)?;
                         batch_bytes = 0;
                     }
-                    batch_bytes = batch_bytes.saturating_add(sz);
-                    upsert_batch.push((rel, p));
-                    continue;
-                }
-                // Non-upsert event (Mkdir, Remove, ReadyRing): flush any
-                // preceding upsert batch first to preserve strict order.
-                if !upsert_batch.is_empty() {
-                    if let Err(e) = self.flush_upsert_batch(sink, &mut upsert_batch) {
+                    match self.prepare_pending(&rel, &mut p) {
+                        Ok(false) => return Ok(false),
+                        Ok(true) => {}
+                        Err(e) => {
+                            self.flush_upsert_batch(sink, &mut upsert_batch)?;
+                            return Err(e);
+                        }
+                    }
+                    if let PendingKind::ReadyUpsert { bytes, .. } = &p.kind {
+                        let sz = bytes.len() as u64;
+                        if upsert_batch.len() >= MAX_WATCHER_BATCH_ITEMS
+                            || batch_bytes.saturating_add(sz) > MAX_WATCHER_BATCH_BYTES
+                        {
+                            self.flush_upsert_batch(sink, &mut upsert_batch)?;
+                            batch_bytes = 0;
+                        }
+                        batch_bytes = batch_bytes.saturating_add(sz);
+                        return Ok(true);
+                    }
+                    self.flush_upsert_batch(sink, &mut upsert_batch)?;
+                    batch_bytes = 0;
+                    self.emit_pending(sink, &rel, &p)?;
+                    Ok(false)
+                })();
+                match result {
+                    Ok(true) => upsert_batch.push((rel, p)),
+                    Ok(false) => {}
+                    Err(e) => {
                         self.pending.entry(rel).or_default().push(p);
                         for (rem_rel, rem_p) in due_iter {
                             self.pending.entry(rem_rel).or_default().push(rem_p);
                         }
                         return Err(e);
                     }
-                    batch_bytes = 0;
-                }
-                if let Err(e) = self.emit_pending(sink, &rel, &p) {
-                    self.pending.entry(rel).or_default().push(p);
-                    for (rem_rel, rem_p) in due_iter {
-                        self.pending.entry(rem_rel).or_default().push(rem_p);
-                    }
-                    return Err(e);
                 }
             }
-            if !upsert_batch.is_empty() {
-                self.flush_upsert_batch(sink, &mut upsert_batch)?;
-            }
+            self.flush_upsert_batch(sink, &mut upsert_batch)?;
             let due_moves: Vec<u32> = self
                 .pending_moves
                 .iter()
@@ -1913,13 +1902,13 @@ impl CaptureBackend for WatcherBackend {
             self.imported = true;
         }
         self.process_deadlines(sink, false)?;
-        let _ = self.ring.flush_all();
         if self.due_walk() {
             self.classifier.refresh_dir_rules();
             self.reconcile_walk(sink)?;
             self.full_reconcile = false;
             self.last_reconcile = Some(Instant::now());
         }
+        self.ring.flush_all()?;
         Ok(())
     }
 
@@ -1936,7 +1925,7 @@ impl CaptureBackend for WatcherBackend {
                 self.imported = true;
             }
             self.process_deadlines(sink, false)?;
-            let _ = self.ring.flush_coalesced();
+            self.ring.flush_coalesced()?;
             if self.due_walk() {
                 self.classifier.refresh_dir_rules();
                 self.reconcile_walk(sink)?;
@@ -2056,6 +2045,25 @@ mod tests {
                 .any(|e| matches!(e, CaptureEvent::Upsert { path, bytes, .. } if path == Path::new("untouched.log") && bytes == b"LOG")),
             "subsequent mutation_barrier runs full walk and catches untouched.log"
         );
+    }
+
+    #[test]
+    fn retry_then_revert_delivers_both_images_in_order() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("a.md");
+        fs::write(&path, b"original").unwrap();
+        let mut w = test_backend(dir.path(), 60_000);
+        w.reconcile(&mut TestSink::default()).unwrap();
+        fs::write(&path, b"edit").unwrap();
+        let mut sink = TestSink { fail_first: 1, ..Default::default() };
+        assert!(w.fast_queue_barrier(&mut sink).is_err());
+        fs::write(&path, b"original").unwrap();
+        w.fast_queue_barrier(&mut sink).unwrap();
+        let images: Vec<_> = sink.events.iter().filter_map(|e| match e {
+            CaptureEvent::Upsert { bytes, .. } => Some(bytes.as_slice()),
+            _ => None,
+        }).collect();
+        assert_eq!(images, [b"edit".as_slice(), b"original".as_slice()]);
     }
 
     #[test]

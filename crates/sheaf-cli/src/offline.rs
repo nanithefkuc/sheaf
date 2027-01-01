@@ -20,11 +20,11 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use sheaf_capture::ring::RecoveryRing;
-use sheaf_core::content::Resolved;
 use sheaf_core::dirop::{DirOpKind, RelPath};
 use sheaf_core::ids::{FileId, Lsn};
 use sheaf_core::metadata::{AnnotationInfo, AnnotationTarget};
 use sheaf_core::sheet::SheetFlags;
+use sheaf_core::timeline::TimelineError;
 use sheaf_store::fs::RealFs;
 use sheaf_store::store::{ReadOnlyStore, Store};
 use sheafd::lock::WriterLock;
@@ -33,14 +33,10 @@ use sheafd::views;
 
 use crate::error::CliError;
 
-/// Bounded report limits, mirroring the daemon's report bounds.
+/// Bounded report limits, mirroring the daemon's report bounds. The range
+/// `diff` bounds themselves are shared with the daemon (`sheafd::views`).
 const DEFAULT_LOG_LIMIT: usize = 200;
 const MAX_LOG_LIMIT: usize = 10_000;
-const MAX_DIFF_FILES: usize = 2_000;
-const MAX_DIFF_TEXT_BYTES: i64 = 256 * 1024;
-const MAX_DIFF_UNIFIED_BYTES: i64 = 512 * 1024;
-const MAX_DIFF_TOTAL_BYTES: usize = 768 * 1024;
-const MAX_OMITTED_DIFF_PATHS: usize = 200;
 
 /// Serve one read-only method from the store's read-only facade.
 pub fn serve(root: &Path, method: &str, params: &Value) -> Result<Value, CliError> {
@@ -720,124 +716,32 @@ fn diff(store: &ReadOnlyStore, root: &Path, params: &Value) -> Result<Value, Cli
                 .map_err(|err| CliError::new("invalid_params", format!("invalid diff path: {err}")))?,
         ),
     };
-    let include_unchanged = params
-        .get("include_unchanged")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let include_content = params
-        .get("include_content")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let paths = timeline
-        .path_state(0)
-        .map_err(|err| CliError::new("store", format!("path state unavailable: {err}")))?;
-    let mut files = Vec::new();
-    let mut omitted_paths = Vec::new();
-    let mut omitted_count: usize = 0;
-    let mut text_budget: i64 = if include_content {
-        MAX_DIFF_TEXT_BYTES
-    } else {
-        0
-    };
-    let mut diff_budget: i64 = MAX_DIFF_UNIFIED_BYTES;
-    let mut total_bytes: usize = 0;
-    let mut truncated = false;
-    for file in timeline.file_ids() {
-        let path_str = paths.path_of(file).map(|path| path.as_str());
-        if let Some(filter) = &filter {
-            let under = paths.path_of(file).is_some_and(|path| path.starts_with(filter));
-            if !under {
-                continue;
-            }
-        }
-        if !include_unchanged {
-            let from_mask = timeline.mask_at(0, file, from).unwrap_or_default();
-            let to_mask = timeline.mask_at(0, file, to).unwrap_or_default();
-            if from_mask == to_mask {
-                continue;
-            }
-        }
-        let before = project_at(store, file, from)?;
-        let after = project_at(store, file, to)?;
-        if before.is_none() && after.is_none() {
-            continue;
-        }
-        let changed = before != after;
-        if !changed && !include_unchanged {
-            continue;
-        }
-        if files.len() >= MAX_DIFF_FILES || total_bytes >= MAX_DIFF_TOTAL_BYTES {
-            truncated = true;
-            omitted_count += 1;
-            if omitted_paths.len() < MAX_OMITTED_DIFF_PATHS {
-                omitted_paths.push(path_str.map(|p| json!(p)).unwrap_or(Value::Null));
-            }
-            continue;
-        }
-        let unified = if changed {
-            views::unified_diff(
-                path_str.unwrap_or("<unlinked>"),
-                before.as_ref(),
-                after.as_ref(),
-                &mut diff_budget,
-            )
-        } else {
-            None
-        };
-        let entry = json!({
-            "path": path_str.map(|p| json!(p)).unwrap_or(Value::Null),
-            "file_id": file,
-            "changed": changed,
-            "before": if include_content {
-                views::image_json(before.as_ref(), &mut text_budget)
-            } else {
-                Value::Null
-            },
-            "after": if include_content {
-                views::image_json(after.as_ref(), &mut text_budget)
-            } else {
-                Value::Null
-            },
-            "unified_diff": unified,
-        });
-        total_bytes += serde_json::to_vec(&entry).map(|v| v.len()).unwrap_or(0);
-        files.push(entry);
-    }
-    let mut out = json!({
-        "root": sheafd::error::root_json(root),
-        "from": from,
-        "to": to,
-        "files": files,
-        "truncated": truncated,
-    });
-    if truncated {
-        out["omitted_count"] = json!(omitted_count);
-        out["omitted_paths"] = json!(omitted_paths);
-    }
+    let mut out = views::range_diff(
+        timeline, store.blobs(), from, to, filter.as_ref(),
+        params.get("include_unchanged").and_then(Value::as_bool),
+        params.get("include_content").and_then(Value::as_bool).unwrap_or(true),
+    ).map_err(offline_diff_resolution_error)?;
+    out["root"] = sheafd::error::root_json(root);
     Ok(out)
 }
 
-/// The projection of `file` at `lsn` (empty mask -> absent), exactly as the
-/// daemon's diff reports it.
-fn project_at(
-    store: &ReadOnlyStore,
-    file: FileId,
-    lsn: Lsn,
-) -> Result<Option<Resolved>, CliError> {
-    let timeline = store.timeline();
-    let mask = timeline
-        .mask_at(0, file, lsn)
-        .map_err(|err| CliError::new("store", format!("mask history unavailable: {err}")))?;
-    if mask.is_empty() {
-        return Ok(None);
+/// Maps a shared range-`diff` resolution failure onto the CLI error shape,
+/// mirroring the daemon's `expired_reference` code for references removed
+/// by retention.
+fn offline_diff_resolution_error(err: views::RangeDiffError) -> CliError {
+    match err {
+        views::RangeDiffError::History(err) => {
+            let code = if matches!(err, TimelineError::ExpiredReference { .. }) {
+                "expired_reference"
+            } else {
+                "store"
+            };
+            CliError::new(code, format!("mask history unavailable: {err}"))
+        }
+        views::RangeDiffError::Projection(err) => {
+            CliError::new("store", format!("projection failed: {err}"))
+        }
     }
-    if timeline.file_dag(file).is_none() {
-        return Ok(None);
-    }
-    let resolved = timeline
-        .resolve_mask(file, &mask, store.blobs())
-        .map_err(|err| CliError::new("store", format!("projection failed: {err}")))?;
-    Ok(Some(resolved))
 }
 
 // ---------------------------------------------------------------------------

@@ -497,6 +497,22 @@ struct StoreHealthSnapshot {
     poll_backing_off: bool,
 }
 
+/// Durable commits recorded in the WAL beyond a caller-supplied record cursor,
+/// used to fold the startup recovery commits that [`Store::open`] performs
+/// during [`Runtime::ensure_store_loaded`] into a reconcile result whose own
+/// accounting only starts after the load.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RecoveryCommitSummary {
+    /// Durable `last_lsn` observed before the store was (re)opened.
+    pub lsn_before: u64,
+    /// Number of durable transactions appended (`TxnCommit` records).
+    pub commits: u64,
+    /// Committed sheet ids in WAL order.
+    pub committed_sheets: Vec<u64>,
+    /// Confirmed OpGroup ids in WAL order.
+    pub committed_op_groups: Vec<u64>,
+}
+
 #[derive(Default)]
 struct ProbeCaptureSink {
     triggered: bool,
@@ -919,9 +935,50 @@ impl Runtime {
         }
     }
 
-    /// Number of retained uncommitted capture events (safe on loaded and armed stores).
+    /// Number of retained uncommitted capture events plus unsettled watcher
+    /// work (safe on loaded and armed stores). Mirrors the `reconcile`
+    /// result's `pending_events` accounting so LSN snapshots cannot report a
+    /// settled-looking store while the watcher still holds pending work.
     pub fn pending_events_count(&self) -> usize {
-        self.pending.len()
+        self.pending.len() + self.watcher_pending_count()
+    }
+
+    /// Number of durable WAL records: the live length while the store is
+    /// loaded, otherwise the summary length cached at the last unload
+    /// (`ArmedWatch`). Safe on loaded and armed stores.
+    pub(crate) fn wal_record_count(&self) -> usize {
+        match &self.store {
+            Some(store) => store.records().len(),
+            None => self.cached_summary_wal_len,
+        }
+    }
+
+    /// Summarizes the durable commits recorded in the WAL beyond
+    /// `records_before_len`, together with the pre-load `lsn_before` supplied
+    /// by the caller. Returns `None` when the store is not loaded or no
+    /// records were appended beyond the cursor.
+    pub(crate) fn committed_summary_since(
+        &self,
+        records_before_len: usize,
+        lsn_before: u64,
+    ) -> Option<RecoveryCommitSummary> {
+        let records = self.store.as_ref()?.records();
+        if records.len() <= records_before_len {
+            return None;
+        }
+        let mut summary = RecoveryCommitSummary {
+            lsn_before,
+            ..RecoveryCommitSummary::default()
+        };
+        for entry in &records[records_before_len..] {
+            match &entry.record {
+                Record::Sheet(sheet) => summary.committed_sheets.push(sheet.id),
+                Record::OpGroup { group, .. } => summary.committed_op_groups.push(*group),
+                Record::TxnCommit { .. } => summary.commits += 1,
+                _ => {}
+            }
+        }
+        Some(summary)
     }
 
     /// Total number of dirty editor buffer paths currently registered.
@@ -1030,7 +1087,7 @@ impl Runtime {
     }
 
     pub(crate) fn git_poll_interval(&self) -> Duration {
-        if self.is_git_idle() {
+        if self.is_git_idle() && !self.has_active_attribution_lease() {
             GIT_POLL_IDLE
         } else {
             GIT_POLL_ACTIVE
@@ -1059,98 +1116,118 @@ impl Runtime {
     }
 
     /// Advances trigram indexing during idle ticks without blocking the control loop:
-    /// - If the index is already warm (`indexed_lsn > 0`) and lags the WAL, runs an
-    ///   incremental O(delta) sync and marks it dirty.
+    /// - If the index is already warm (`indexed_lsn > 0`) and lags either the
+    ///   timeline state LSN or the WAL cursor (metadata batches such as
+    ///   historical ViewSpawn), runs an incremental O(delta) sync and marks it
+    ///   dirty.
     /// - If cold (`indexed_lsn == 0`) with existing WAL records, builds at most
     ///   [`TRIGRAM_WARMUP_BATCH`] pairs per tick and persists once complete.
+    ///   The cold build claims the current WAL tail up front (pairs resolve
+    ///   postings from the live timeline, which already reflects it) and
+    ///   catches up later frames at the completion stamp, so a historical
+    ///   spawn mid-warm-up is never skipped.
     pub(crate) fn step_trigram_warmup(&mut self) {
-        let Some(ref store) = self.store else {
+        let Some(store) = self.store.as_ref() else {
             return;
         };
         let gen_id = store.generation().id;
-        let target_lsn = store.timeline().last_lsn();
-        if self.trigram_index.generation_id != gen_id || self.trigram_index.indexed_lsn > target_lsn
+        let timeline = store.timeline();
+        let target_lsn = timeline.last_lsn();
+        let wal_tail = store.records().last().map(|r| r.lsn).unwrap_or(0);
+        if self.trigram_index.generation_id != gen_id
+            || self.trigram_index.indexed_lsn > target_lsn
+            || self.trigram_index.wal_cursor > wal_tail
         {
             self.trigram_index = crate::grep::TrigramIndex::new(gen_id);
             self.trigram_dirty = false;
             self.trigram_warmup_cursor = None;
         }
-        if self.trigram_index.indexed_lsn > 0 {
-            if self.trigram_index.indexed_lsn < target_lsn {
-                self.trigram_index.sync(
-                    gen_id,
-                    store.timeline(),
-                    store.records(),
-                    store.blobs(),
-                );
-                self.trigram_dirty = true;
+        if self.trigram_warmup_cursor.is_none() && self.trigram_index.indexed_lsn == 0 {
+            if store.records().is_empty() {
+                return;
             }
-            return;
-        }
-        if store.records().is_empty() {
-            return;
-        }
-        if self.trigram_warmup_cursor.is_none() {
             let mut pairs = Vec::new();
-            for view in store.timeline().view_ids() {
-                for file in store.timeline().file_ids() {
+            for view in timeline.view_ids() {
+                for file in timeline.file_ids() {
                     pairs.push((view, file));
                 }
             }
             if pairs.is_empty() {
                 self.trigram_index.indexed_lsn = target_lsn;
+                self.trigram_index.wal_cursor = wal_tail;
                 self.trigram_dirty = true;
                 self.save_trigram_index_if_dirty();
                 return;
             }
+            // Claim the WAL tail now: the pairs below resolve every posting
+            // from the live timeline, which already includes every committed
+            // frame up to this position.
+            self.trigram_index.wal_cursor = wal_tail;
             self.trigram_warmup_cursor = Some((gen_id, target_lsn, pairs, 0));
         }
-        let finished = if let Some((cur_gen, cur_target, ref pairs, ref mut next_idx)) =
-            self.trigram_warmup_cursor
+        // Catch up frames appended since the claim (committed plans, new
+        // Sheets, and metadata batches) while the pair build is in flight.
+        if self.trigram_index.wal_cursor < wal_tail {
+            if !self
+                .trigram_index
+                .sync_wal_delta(gen_id, timeline, store.records(), store.blobs())
+            {
+                // A history rewrite triggered a full rebuild; the index is
+                // warm and the pair cursor is moot.
+                self.trigram_dirty = true;
+                self.trigram_warmup_cursor = None;
+                self.save_trigram_index_if_dirty();
+                return;
+            }
+            self.trigram_dirty = true;
+        }
+        if self.trigram_index.indexed_lsn > 0 {
+            // Warm (e.g. a demand-path sync rebuilt the index while pairs
+            // were in flight): the pair cursor is moot.
+            self.trigram_warmup_cursor = None;
+            return;
+        }
+        let finished = if let Some((cur_gen, _, pairs, next_idx)) = &mut self.trigram_warmup_cursor
         {
-            if cur_gen != gen_id {
+            if *cur_gen != gen_id {
                 self.trigram_warmup_cursor = None;
                 return;
             }
             let end = (*next_idx + TRIGRAM_WARMUP_BATCH).min(pairs.len());
             for &(view, file) in &pairs[*next_idx..end] {
                 self.trigram_index
-                    .index_pair_for_warmup(store.timeline(), view, file, store.blobs());
+                    .index_pair_for_warmup(timeline, view, file, store.blobs());
             }
             *next_idx = end;
-            if *next_idx >= pairs.len() {
-                self.trigram_index.indexed_lsn = cur_target;
-                self.trigram_dirty = true;
-                true
-            } else {
-                false
-            }
+            *next_idx >= pairs.len()
         } else {
             false
         };
+        if finished || self.trigram_warmup_cursor.is_some() {
+            // Pairs were processed this tick (or the build just completed).
+            self.trigram_dirty = true;
+        }
         if finished {
             self.trigram_warmup_cursor = None;
-            if self.trigram_index.indexed_lsn < target_lsn {
-                self.trigram_index.sync(
-                    gen_id,
-                    store.timeline(),
-                    store.records(),
-                    store.blobs(),
-                );
-            }
+            // Stamp against the CURRENT timeline state: pairs reflect it as
+            // of their processing, and the delta above kept the WAL cursor
+            // current, so one final O(delta-since-claim) catch-up suffices.
+            self.trigram_index.indexed_lsn = timeline.last_lsn();
+            self.trigram_index.sync(gen_id, timeline, store.records(), store.blobs());
             self.save_trigram_index_if_dirty();
         }
     }
 
     pub(crate) fn has_trigram_work(&self) -> bool {
-        let Some(ref store) = self.store else {
+        let Some(store) = self.store.as_ref() else {
             return false;
         };
         if self.trigram_warmup_cursor.is_some() {
             return true;
         }
-        self.trigram_index.indexed_lsn > 0
-            && self.trigram_index.indexed_lsn < store.timeline().last_lsn()
+        let wal_tail = store.records().last().map(|r| r.lsn).unwrap_or(0);
+        self.trigram_index.indexed_lsn != store.timeline().last_lsn()
+            || self.trigram_index.wal_cursor != wal_tail
     }
 
     fn note_opgroup_activity(&mut self) {
@@ -1164,6 +1241,7 @@ impl Runtime {
         if self.store.is_some() {
             return Ok(());
         }
+        let before_load = self.cached_summary_wal_len;
         let store = Store::open(self.store_fs.clone(), self.root.clone())
             .map_err(|err| DaemonError::Store(err.to_string()))?;
         let gen_id = store.generation().id;
@@ -1178,6 +1256,8 @@ impl Runtime {
         self.trigram_warmup_cursor = None;
         self.cached_summary_wal_len = usize::MAX;
         self.refresh_cached_store_summary();
+        // Store::open itself may capture edits while waking an armed root.
+        self.emit_wal_events_since_opt(Some(before_load));
         Ok(())
     }
 
@@ -1422,6 +1502,9 @@ impl Runtime {
     where
         F: FnOnce(&mut WatcherBackend, &mut CaptureBridge<'_>) -> io::Result<()>,
     {
+        if self.has_active_attribution_lease() {
+            self.poll_git_state();
+        }
         let git_idle = self.git.state_name() == "idle";
         if !git_idle {
             self.attribution_lease.note_downgrade(None, "git_active");
@@ -1906,6 +1989,11 @@ impl Runtime {
     /// Shutdown cleanup: unmount (lazy fallback), remove the marker and the
     /// socket, release the lock.
     pub fn finish(mut self) {
+        if let Some(ring) = self.watcher_ring_mut() {
+            if let Err(err) = ring.flush_all() {
+                tracing::error!(error = %err, "failed to flush volatile recovery ring at shutdown");
+            }
+        }
         #[cfg(target_os = "linux")]
         {
             // Ordinary shutdown: stop and reap ONLY the owned watchdog child

@@ -779,15 +779,26 @@ impl FuseState {
 
     /// Flush all queued and coalesced volatile ring entries outside the state mutex.
     pub(crate) fn flush_ring(state: &Mutex<FuseState>, force_all: bool) {
-        let (ring, items) = {
+        // Serialize taking the outbox with writing it: two drainers must
+        // not publish an older image after a newer one.
+        let gate = state_lock(state).delivery_gate.clone();
+        let _gate = gate.lock().unwrap_or_else(|e| e.into_inner());
+        let (ring, mut items) = {
             let mut st = state_lock(state);
             let items = std::mem::take(&mut st.ring_outbox);
             (st.ring.clone(), items)
         };
         let mut r = ring.lock().unwrap_or_else(|e| e.into_inner());
-        for (path, bytes) in items {
+        while let Some((path, bytes)) = items.pop_first() {
             if let Err(e) = r.insert(&path, &bytes) {
-                warn!(errno = e.raw_os_error(), "volatile ring insert failed");
+                warn!(errno = e.raw_os_error(), "volatile ring insert failed; retaining updates");
+                drop(r);
+                let mut st = state_lock(state);
+                st.ring_outbox.entry(path).or_insert(bytes);
+                for (path, bytes) in items {
+                    st.ring_outbox.entry(path).or_insert(bytes);
+                }
+                return;
             }
         }
         let flush_res = if force_all {
@@ -1671,11 +1682,6 @@ impl FuseState {
         }
     }
 
-    /// Take the head of the delivery FIFO (None when empty).
-    pub fn outbox_head(&mut self) -> Option<OutboxItem> {
-        self.outbox.pop_front()
-    }
-
     /// Take a bounded FIFO prefix of queued events for batched delivery.
     fn take_outbox_batch(&mut self, max_items: usize, max_bytes: u64) -> Vec<OutboxItem> {
         let mut batch = Vec::new();
@@ -1726,15 +1732,15 @@ impl FuseState {
             if items.is_empty() {
                 break;
             }
-            let events: Vec<CaptureEvent> = items.iter().map(|i| i.event.clone()).collect();
             let res = {
                 let mut s = sink.lock().unwrap_or_else(|e| e.into_inner());
-                if events.len() == 1 {
-                    match s.capture(events[0].clone()) {
+                if items.len() == 1 {
+                    match s.capture(items[0].event.clone()) {
                         Ok(()) => crate::BatchDeliveryResult::ok(1),
                         Err(e) => crate::BatchDeliveryResult::partial(0, e),
                     }
                 } else {
+                    let events: Vec<_> = items.iter().map(|i| i.event.clone()).collect();
                     s.capture_batch(&events)
                 }
             };

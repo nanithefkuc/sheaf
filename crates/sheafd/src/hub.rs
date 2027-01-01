@@ -362,6 +362,8 @@ impl HubRuntime {
                         }
                     }
                 }
+                // Include failed polls and the newly updated backoff state.
+                slot.runtime.maybe_emit_health_change();
             }
             let drained = slot.runtime.drain_stream_events();
             for ev in drained {
@@ -561,16 +563,20 @@ impl HubRuntime {
     }
 
     fn lookup_enrolled_key(&self, raw: &str) -> Option<PathBuf> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
+        // Only empty-input validation trims: whitespace is significant inside
+        // filesystem paths (Unix `repo` and `repo ` are sibling directories),
+        // so enrolled keys resolve from the verbatim request.
+        if raw.trim().is_empty() {
             return None;
         }
-        if let Ok(canon) = Path::new(trimmed).canonicalize() {
-            if self.roots.contains_key(&canon) {
-                return Some(canon);
-            }
+        if let Ok(canon) = Path::new(raw).canonicalize() {
+            return self.roots.contains_key(&canon).then_some(canon);
         }
-        let target_norm = normalize_root_path(trimmed);
+        // Lenient fallback for inputs that do not resolve verbatim (Windows
+        // case differences, un-normalized spellings). It only runs when the
+        // verbatim path did not resolve, so it cannot conflate two existing
+        // sibling roots.
+        let target_norm = normalize_root_path(raw);
         self.roots
             .keys()
             .find(|k| normalize_root_path(&k.display().to_string()) == target_norm)
@@ -655,46 +661,39 @@ impl HubRuntime {
         if params.root.trim().is_empty() {
             return Err(invalid_params("hub_enroll requires a non-empty `root`", None));
         }
-        let already = self.lookup_enrolled_key(&params.root);
-        let canonical = if let Some(existing) = already {
-            if let Some(slot) = self.roots.get_mut(&existing) {
-                slot.last_activity = Instant::now();
-            }
-            existing
+        // Whitespace is significant inside filesystem paths, so the enrollment
+        // key is resolved from the verbatim request; trimming is reserved for
+        // empty-input validation.
+        let canonical = Path::new(&params.root)
+            .canonicalize()
+            .map_err(|err| RpcError {
+                code: codes::NOT_ENROLLED.to_owned(),
+                message: format!("root {} is not accessible: {err}", params.root),
+                data: None,
+            })?;
+        if let Some(slot) = self.roots.get_mut(&canonical) {
+            slot.last_activity = Instant::now();
         } else {
-            let canon = Path::new(params.root.trim())
-                .canonicalize()
-                .map_err(|err| RpcError {
-                    code: codes::NOT_ENROLLED.to_owned(),
-                    message: format!("root {} is not accessible: {err}", params.root),
-                    data: None,
-                })?;
-            if let Some(slot) = self.roots.get_mut(&canon) {
-                slot.last_activity = Instant::now();
-                canon
-            } else {
-                sheaf_store::format::require_v2(&canon)
-                    .map_err(|err| daemon_error_to_rpc(DaemonError::format(&canon, err)))?;
-                let mut runtime = Runtime::startup_headless(canon.clone(), BackendChoice::Watcher)
-                    .map_err(daemon_error_to_rpc)?;
-                runtime.set_external_stream_active(self.hub_subscribed_hint);
-                let compat_server = match ControlServer::bind(&canon) {
-                    Ok(server) => server,
-                    Err(err) => {
-                        runtime.finish();
-                        return Err(daemon_error_to_rpc(err));
-                    }
-                };
-                let slot = EnrolledRoot {
-                    canonical_root: canon.clone(),
-                    runtime,
-                    compat_server,
-                    last_activity: Instant::now(),
-                };
-                self.roots.insert(canon.clone(), slot);
-                canon
-            }
-        };
+            sheaf_store::format::require_v2(&canonical)
+                .map_err(|err| daemon_error_to_rpc(DaemonError::format(&canonical, err)))?;
+            let mut runtime = Runtime::startup_headless(canonical.clone(), BackendChoice::Watcher)
+                .map_err(daemon_error_to_rpc)?;
+            runtime.set_external_stream_active(self.hub_subscribed_hint);
+            let compat_server = match ControlServer::bind(&canonical) {
+                Ok(server) => server,
+                Err(err) => {
+                    runtime.finish();
+                    return Err(daemon_error_to_rpc(err));
+                }
+            };
+            let slot = EnrolledRoot {
+                canonical_root: canonical.clone(),
+                runtime,
+                compat_server,
+                last_activity: Instant::now(),
+            };
+            self.roots.insert(canonical.clone(), slot);
+        }
 
         let slot = self.roots.get(&canonical).expect("enrolled root present");
         let state = if slot.runtime.is_store_loaded() {
@@ -1054,6 +1053,14 @@ impl HubRuntime {
         for key in keys {
             let slot = self.roots.get_mut(&key).expect("validated root key");
             let root_str = slot.root_str();
+            // `Store::open` runs startup recovery inside `ensure_store_loaded`:
+            // an edit observed while the store was armed is committed there,
+            // before the reconcile pass snapshots its own LSN and record
+            // cursor. Preserve the pre-load LSN and WAL cursor so recovery
+            // commits are accounted in the result and fanned out exactly once.
+            let was_armed = !slot.runtime.is_store_loaded();
+            let pre_load_lsn = slot.runtime.cached_last_lsn();
+            let pre_load_records = slot.runtime.wal_record_count();
             if let Err(err) = slot.runtime.ensure_store_loaded() {
                 roots.push(ReconcileBatchEntry {
                     root: root_str,
@@ -1062,6 +1069,12 @@ impl HubRuntime {
                 });
                 continue;
             }
+            let recovery = if was_armed {
+                slot.runtime
+                    .committed_summary_since(pre_load_records, pre_load_lsn)
+            } else {
+                None
+            };
             slot.last_activity = Instant::now();
             let rec_req = match Request::typed(req_id, "reconcile", &EmptyParams {}) {
                 Ok(r) => r,
@@ -1081,11 +1094,28 @@ impl HubRuntime {
             }
             match (resp.result, resp.error) {
                 (Some(val), None) => match serde_json::from_value::<ReconcileResult>(val) {
-                    Ok(rec) => roots.push(ReconcileBatchEntry {
-                        root: root_str,
-                        result: Some(rec),
-                        error: None,
-                    }),
+                    Ok(rec) => {
+                        let rec = match recovery {
+                            Some(summary) => {
+                                let mut rec = rec;
+                                rec.lsn_before = summary.lsn_before;
+                                rec.commits += summary.commits;
+                                let mut sheets = summary.committed_sheets;
+                                sheets.append(&mut rec.committed_sheets);
+                                rec.committed_sheets = sheets;
+                                let mut groups = summary.committed_op_groups;
+                                groups.append(&mut rec.committed_op_groups);
+                                rec.committed_op_groups = groups;
+                                rec
+                            }
+                            None => rec,
+                        };
+                        roots.push(ReconcileBatchEntry {
+                            root: root_str,
+                            result: Some(rec),
+                            error: None,
+                        })
+                    }
                     Err(err) => roots.push(ReconcileBatchEntry {
                         root: root_str,
                         result: None,
@@ -1369,9 +1399,7 @@ mod tests {
     use sheaf_protocol::{ClientError, PersistentClient, Subscriber};
     use tempfile::TempDir;
 
-    fn init_repo(files: &[(&str, &str)], settle_ms: u64) -> TempDir {
-        let dir = TempDir::new().unwrap();
-        let root = dir.path();
+    fn init_store_at(root: &Path, files: &[(&str, &str)], settle_ms: u64) {
         for (rel, content) in files {
             let path = root.join(rel);
             if let Some(parent) = path.parent() {
@@ -1390,7 +1418,54 @@ mod tests {
             format!("[capture]\nsettle_ms = {settle_ms}\nreconcile_interval_s = 3600\n"),
         )
         .unwrap();
+    }
+
+    fn init_repo(files: &[(&str, &str)], settle_ms: u64) -> TempDir {
+        let dir = TempDir::new().unwrap();
+        init_store_at(dir.path(), files, settle_ms);
         dir
+    }
+
+    /// Dispatches one hub request on a `HubRuntime` under direct test control
+    /// and returns its result payload (panics on an error response).
+    fn dispatch_hub_rpc(
+        hub: &mut HubRuntime,
+        sock: &Path,
+        id: u64,
+        method: &str,
+        params: Value,
+    ) -> Value {
+        let req = Request {
+            version: PROTOCOL_VERSION,
+            id,
+            method: method.to_owned(),
+            params,
+        };
+        let mut fanout = Vec::new();
+        let resp = hub.dispatch_hub_request(&req, 1, sock, &mut fanout);
+        assert!(resp.error.is_none(), "{resp:?}");
+        resp.result.expect("ok response carries a result")
+    }
+
+    fn dispatch_lsn_snapshot(
+        hub: &mut HubRuntime,
+        sock: &Path,
+        id: u64,
+        roots: Option<Vec<String>>,
+    ) -> LsnSnapshotResult {
+        let val = dispatch_hub_rpc(hub, sock, id, "lsn_snapshot", json!({ "roots": roots }));
+        serde_json::from_value(val).unwrap()
+    }
+
+    fn dispatch_reconcile_batch(
+        hub: &mut HubRuntime,
+        sock: &Path,
+        id: u64,
+        roots: Option<Vec<String>>,
+    ) -> ReconcileBatchResult {
+        let val =
+            dispatch_hub_rpc(hub, sock, id, "reconcile_batch", json!({ "roots": roots }));
+        serde_json::from_value(val).unwrap()
     }
 
     struct HubHandle {
@@ -1562,8 +1637,10 @@ mod tests {
             .unwrap();
         assert!(compat_status.enrolled);
         assert_eq!(compat_status.backend, "watcher");
-        let ch_a = compat_a.chapter(&ChapterParams::new("compat-cp")).unwrap();
-        assert_eq!(ch_a.chapter.label, "compat-cp");
+        let sheaf_protocol::ChapterResult::Stamp { chapter, .. } =
+            compat_a.chapter(&ChapterParams::new("compat-cp")).unwrap()
+        else { panic!("expected a stamp") };
+        assert_eq!(chapter.label, "compat-cp");
 
         let compat_up_err = compat_a
             .call_method::<_, Value>("up", &EmptyParams {})
@@ -1949,18 +2026,18 @@ mod tests {
             .unwrap();
 
         // Stamp chapters and capture edits on both enrolled roots.
-        let chap_a: sheaf_protocol::dto::ChapterResult = client
+        let sheaf_protocol::ChapterResult::Stamp { chapter: chap_a, .. } = client
             .call_method(
                 "chapter",
                 &json!({ "root": repo_a.path().display().to_string(), "label": "work-a" }),
             )
-            .unwrap();
-        let chap_b: sheaf_protocol::dto::ChapterResult = client
+            .unwrap() else { panic!("expected a stamp") };
+        let sheaf_protocol::ChapterResult::Stamp { chapter: chap_b, .. } = client
             .call_method(
                 "chapter",
                 &json!({ "root": repo_b.path().display().to_string(), "label": "work-b" }),
             )
-            .unwrap();
+            .unwrap() else { panic!("expected a stamp") };
         std::fs::write(repo_a.path().join("a.txt"), "v2\n").unwrap();
         std::fs::write(repo_b.path().join("b.txt"), "v2\n").unwrap();
         let rec_a: sheaf_protocol::dto::ReconcileResult = client
@@ -1980,16 +2057,16 @@ mod tests {
         // so assert each root advanced past its stamped chapter LSN rather than
         // requiring `reconcile` itself to have been the committing pass.
         assert!(
-            rec_a.last_lsn > chap_a.chapter.lsn,
+            rec_a.last_lsn > chap_a.lsn,
             "expected repo_a LSN ({}) to advance past work-a chapter ({})",
             rec_a.last_lsn,
-            chap_a.chapter.lsn
+            chap_a.lsn
         );
         assert!(
-            rec_b.last_lsn > chap_b.chapter.lsn,
+            rec_b.last_lsn > chap_b.lsn,
             "expected repo_b LSN ({}) to advance past work-b chapter ({})",
             rec_b.last_lsn,
-            chap_b.chapter.lsn
+            chap_b.lsn
         );
         let lsn_a_before = rec_a.last_lsn;
         let lsn_b_before = rec_b.last_lsn;
@@ -2221,6 +2298,17 @@ mod tests {
             let slot = hub.roots.get_mut(&key).unwrap();
             slot.runtime.stats_mut().commit_uncertain = true;
         }
+        // The test owns the hub reactor: pump it during the handshake.
+        let socket = hub_dir.path().join("hub-backoff.sock");
+        let subscriber = std::thread::spawn(move || {
+            PersistentClient::connect_path(&socket).unwrap()
+                .subscribe(&SubscribeParams::default()).unwrap().1
+        });
+        while !subscriber.is_finished() {
+            hub.step().unwrap();
+            std::thread::yield_now();
+        }
+        let mut sub = subscriber.join().unwrap();
 
         std::fs::write(repo.path().join("a.txt"), "v2
 ").unwrap();
@@ -2239,6 +2327,26 @@ mod tests {
             deferred_after_first, 1,
             "first failing capture should record one deferred attempt"
         );
+
+        // Degradation: the failed poll returns before the maintenance pass's
+        // internal health check, so the hub must evaluate the health snapshot
+        // itself after updating the retry state and fan the transition out to
+        // the hub subscriber.
+        let degraded = collect_events_until(&mut sub, Duration::from_secs(2), |evs| {
+            evs.iter().any(|e| {
+                e.event == "store_health_changed"
+                    && e.data["poll_backing_off"] == json!(true)
+            })
+        });
+        assert!(
+            degraded.iter().any(|e| {
+                e.event == "store_health_changed"
+                    && e.data["poll_backing_off"] == json!(true)
+                    && e.data["previous_poll_backing_off"] == json!(false)
+            }),
+            "failed capture poll should notify the subscriber: {degraded:?}"
+        );
+
         assert!(
             hub.roots
                 .get(&key)
@@ -2282,6 +2390,38 @@ mod tests {
             "second backoff should exceed initial 50 ms (got {rem:?})"
         );
 
+        // Recovery: clear the latch, let the doubled backoff expire, and step.
+        // The poll now succeeds, commits the retained capture, resets the
+        // backoff, and the hub must emit the recovery transition.
+        hub.roots
+            .get_mut(&key)
+            .unwrap()
+            .runtime
+            .stats_mut()
+            .commit_uncertain = false;
+        std::thread::sleep(rem + Duration::from_millis(40));
+        hub.step().unwrap();
+        let recovered = collect_events_until(&mut sub, Duration::from_secs(2), |evs| {
+            evs.iter().any(|e| {
+                e.event == "store_health_changed"
+                    && e.data["poll_backing_off"] == json!(false)
+            })
+                && evs.iter().any(|e| e.event == "sheet")
+        });
+        assert!(
+            recovered.iter().any(|e| {
+                e.event == "store_health_changed"
+                    && e.data["poll_backing_off"] == json!(false)
+                    && e.data["previous_poll_backing_off"] == json!(true)
+            }),
+            "recovered poll should notify the subscriber: {recovered:?}"
+        );
+        assert!(
+            recovered.iter().any(|e| e.event == "sheet"),
+            "recovered poll should commit the retained capture: {recovered:?}"
+        );
+
+        drop(sub);
         hub.finish();
     }
 
@@ -2358,6 +2498,11 @@ mod tests {
         }
 
         // reconcile_batch loads armed repo_a, reconciles both roots, and fans out events.
+        // The a1 edit lands while repo_a is armed: the `Store::open` recovery
+        // inside `ensure_store_loaded` commits it BEFORE the reconcile pass
+        // snapshots its own LSN and record cursor, so the batch result must
+        // preserve the pre-load LSN and fold the recovery commit in.
+        let lsn_a_armed = hub.roots.get(&key_a).unwrap().runtime.cached_last_lsn();
         std::fs::write(repo_a.path().join("a.txt"), "a1\n").unwrap();
         std::fs::write(repo_b.path().join("b.txt"), "b1\n").unwrap();
         hub.roots.get_mut(&key_a).unwrap().runtime.external_stream_active = true;
@@ -2381,6 +2526,180 @@ mod tests {
         assert!(hub.roots.get(&key_a).unwrap().runtime.is_store_loaded());
         assert!(hub.roots.get(&key_a).unwrap().last_activity > old_ts);
         assert!(!fanout.is_empty(), "expected reconcile_batch event fanout");
+
+        let rec_a = rec_batch
+            .roots
+            .iter()
+            .find(|r| r.root == key_a.display().to_string())
+            .unwrap()
+            .result
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            rec_a.lsn_before, lsn_a_armed,
+            "armed root must report its pre-load LSN as lsn_before: {rec_a:?}"
+        );
+        assert!(
+            rec_a.commits >= 1 && !rec_a.committed_sheets.is_empty(),
+            "Store::open recovery commit must be counted in the result: {rec_a:?}"
+        );
+        assert!(rec_a.last_lsn > lsn_a_armed);
+        let sheet_id = rec_a.committed_sheets[0];
+        let sheet_events = fanout
+            .iter()
+            .filter(|(root, ev)| {
+                *root == key_a
+                    && ev.event == "sheet"
+                    && ev.data["sheet_id"] == json!(sheet_id)
+            })
+            .count();
+        assert_eq!(
+            sheet_events, 1,
+            "recovery sheet must be fanned out exactly once: {fanout:?}"
+        );
+
+        hub.finish();
+    }
+
+    #[test]
+    fn hub_lsn_snapshot_counts_unsettled_watcher_work() {
+        let hub_dir = TempDir::new().unwrap();
+        // Long settle window: the observed save stays unsettled in the watcher
+        // across the explicit poll, exactly like a live settle window.
+        let repo = init_repo(&[("a.txt", "v0\n")], 800);
+        let sock = hub_dir.path().join("hub-pending.sock");
+        let mut hub = HubRuntime::startup(HubConfig {
+            socket_path: sock.clone(),
+            initial_roots: vec![repo.path().to_path_buf()],
+            idle_unload_s: 60,
+        })
+        .unwrap();
+        let key = repo.path().canonicalize().unwrap();
+        let key_str = key.display().to_string();
+
+        let (lsn0, pending0) = {
+            let snap = dispatch_lsn_snapshot(&mut hub, &sock, 1, Some(vec![key_str.clone()]));
+            (snap.roots[0].last_lsn, snap.roots[0].pending_events)
+        };
+        assert_eq!(pending0, 0, "idle store must report no pending events");
+
+        std::fs::write(repo.path().join("a.txt"), "v1\n").unwrap();
+        // One poll inside the settle window: the watcher now holds unsettled
+        // work even though nothing was committed yet.
+        hub.roots
+            .get_mut(&key)
+            .unwrap()
+            .runtime
+            .poll_capture_and_maintenance(Duration::ZERO)
+            .unwrap();
+        let (lsn1, pending1) = {
+            let snap = dispatch_lsn_snapshot(&mut hub, &sock, 2, Some(vec![key_str.clone()]));
+            (snap.roots[0].last_lsn, snap.roots[0].pending_events)
+        };
+        assert_eq!(
+            lsn1, lsn0,
+            "unsettled watcher work must not advance the durable LSN"
+        );
+        assert!(
+            pending1 > 0,
+            "snapshot must account for unsettled watcher work (got {pending1})"
+        );
+
+        // Reconciliation drains the watcher and commits; the snapshot settles.
+        let batch = dispatch_reconcile_batch(&mut hub, &sock, 3, Some(vec![key_str.clone()]));
+        assert!(batch.roots.iter().all(|r| r.error.is_none() && r.result.is_some()));
+        let (lsn2, pending2) = {
+            let snap = dispatch_lsn_snapshot(&mut hub, &sock, 4, Some(vec![key_str.clone()]));
+            (snap.roots[0].last_lsn, snap.roots[0].pending_events)
+        };
+        assert_eq!(pending2, 0, "reconciliation must settle the watcher work");
+        assert!(lsn2 > lsn0);
+
+        hub.finish();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn hub_batch_roots_resolve_sibling_whitespace_paths() {
+        let parent = TempDir::new().unwrap();
+        let repo_plain = parent.path().join("repo");
+        let repo_space = parent.path().join("repo ");
+        std::fs::create_dir_all(&repo_plain).unwrap();
+        std::fs::create_dir_all(&repo_space).unwrap();
+        init_store_at(&repo_plain, &[("a.txt", "v0\n")], 5);
+        init_store_at(&repo_space, &[("a.txt", "v0\n")], 5);
+
+        let hub_dir = TempDir::new().unwrap();
+        let sock = hub_dir.path().join("hub-sibling.sock");
+        let mut hub = HubRuntime::startup(HubConfig {
+            socket_path: sock.clone(),
+            initial_roots: vec![repo_plain.clone(), repo_space.clone()],
+            idle_unload_s: 60,
+        })
+        .unwrap();
+
+        let key_plain = repo_plain.canonicalize().unwrap();
+        let key_space = repo_space.canonicalize().unwrap();
+        assert_ne!(key_plain, key_space, "siblings must enroll distinctly");
+        let plain_str = key_plain.display().to_string();
+        let space_str = key_space.display().to_string();
+
+        // lsn_snapshot: both siblings resolve exactly, in request order.
+        let snap = dispatch_lsn_snapshot(
+            &mut hub,
+            &sock,
+            1,
+            Some(vec![plain_str.clone(), space_str.clone()]),
+        );
+        assert_eq!(snap.roots.len(), 2);
+        assert_eq!(snap.roots[0].root, plain_str);
+        assert_eq!(snap.roots[1].root, space_str);
+        let lsn_plain0 = snap.roots[0].last_lsn;
+        let lsn_space0 = snap.roots[1].last_lsn;
+
+        // reconcile_batch targeting only the trailing-space sibling must
+        // reconcile THAT store, not its whitespace-less neighbor.
+        std::fs::write(repo_space.join("a.txt"), "v1-space\n").unwrap();
+        let batch_space =
+            dispatch_reconcile_batch(&mut hub, &sock, 2, Some(vec![space_str.clone()]));
+        assert_eq!(batch_space.roots.len(), 1);
+        let entry_space = &batch_space.roots[0];
+        assert!(entry_space.error.is_none(), "{entry_space:?}");
+        let rec_space = entry_space.result.as_ref().unwrap();
+        assert_eq!(rec_space.root, space_str);
+        assert_eq!(entry_space.root, space_str);
+        assert!(
+            rec_space.commits >= 1 && !rec_space.committed_sheets.is_empty(),
+            "the space-suffixed sibling's edit must be captured: {rec_space:?}"
+        );
+        assert!(rec_space.last_lsn > lsn_space0);
+
+        // The unrequested plain sibling stays untouched at its own LSN.
+        let snap_plain = dispatch_lsn_snapshot(&mut hub, &sock, 3, Some(vec![plain_str.clone()]));
+        assert_eq!(snap_plain.roots[0].root, plain_str);
+        assert_eq!(snap_plain.roots[0].last_lsn, lsn_plain0);
+
+        // Distinct edits in both siblings reconcile in one batch without the
+        // resolver collapsing them into a duplicate root error.
+        std::fs::write(repo_plain.join("a.txt"), "v1-plain\n").unwrap();
+        std::fs::write(repo_space.join("a.txt"), "v2-space\n").unwrap();
+        let batch_both = dispatch_reconcile_batch(
+            &mut hub,
+            &sock,
+            4,
+            Some(vec![plain_str.clone(), space_str.clone()]),
+        );
+        assert_eq!(batch_both.roots.len(), 2);
+        assert_eq!(batch_both.roots[0].root, plain_str);
+        assert_eq!(batch_both.roots[1].root, space_str);
+        assert!(batch_both.roots.iter().all(|r| r.error.is_none() && r.result.is_some()));
+        for entry in &batch_both.roots {
+            let rec = entry.result.as_ref().unwrap();
+            assert!(
+                rec.commits >= 1 && !rec.committed_sheets.is_empty(),
+                "each sibling must capture its own edit: {rec:?}"
+            );
+        }
 
         hub.finish();
     }

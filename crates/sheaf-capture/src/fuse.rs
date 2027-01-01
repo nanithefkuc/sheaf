@@ -278,7 +278,9 @@ impl MountHandle {
             }
             st.run_settle_pass()?;
         }
-        FuseState::drain(&self.state)
+        FuseState::drain(&self.state)?;
+        FuseState::flush_ring(&self.state, true);
+        Ok(())
     }
 
     /// Synchronous backing-tree reconciliation through the retained
@@ -302,6 +304,7 @@ impl MountHandle {
             st.run_deadline_pass()?;
         }
         FuseState::drain(&self.state)?;
+        FuseState::flush_ring(&self.state, true);
         FuseState::flush_invalidations(&self.state);
         Ok(())
     }
@@ -382,6 +385,7 @@ impl ReconcileControl {
                 st.run_deadline_pass()?;
             }
             FuseState::drain(&state)?;
+            FuseState::flush_ring(&state, true);
             FuseState::flush_invalidations(&state);
             Ok(())
         });

@@ -388,6 +388,22 @@ where
         });
     }
 
+    // An OverlayFS lower cannot be changed under a live upper. Refuse
+    // before switching generations rather than retaining a plaintext copy.
+    if ro.timeline().view_ids().any(|view| {
+        ro.timeline().view_annotation(view)
+            .and_then(|ann| ann.metadata.get("backing"))
+            .is_some_and(|backing| backing == "overlayfs")
+    }) {
+        return Err("restore and finalize active OverlayFS Views before purging".to_owned());
+    }
+    let lowers = sheaf.join("derived").join("lower-snapshots");
+    if let Err(err) = std::fs::remove_dir_all(&lowers) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!("remove derived lower snapshots before purge: {err}"));
+        }
+    }
+
     // 4. Build fresh generation gen-<new_id> (§8.3).
     let actor_records = actors::load(&*fs, &sheaf).map_err(|err| format!("load actors: {err}"))?;
     let receipts = ReceiptLog::open(fs.clone(), &sheaf)

@@ -25,13 +25,12 @@ use serde_json::{json, Value};
 #[cfg(target_os = "linux")]
 use sheaf_capture::ring::RecoveryRing;
 use sheaf_core::chapter::{ActorScope, SessionKey};
-use sheaf_core::content::Resolved;
 use sheaf_core::dirop::{DirOpKind, RelPath};
 use sheaf_core::ids::{FileId, Lsn};
 use sheaf_core::mask::Mask;
 use sheaf_core::metadata::{AnnotationInfo, AnnotationTarget};
 use sheaf_core::sheet::{ContentKind, SheetFlags};
-use sheaf_core::timeline::Target;
+use sheaf_core::timeline::{Target, TimelineError};
 use sheaf_protocol::dto::*;
 use sheaf_protocol::{Request, Response, codes};
 use sheaf_store::exec::ExecReport;
@@ -105,16 +104,6 @@ fn parse_log_kinds(
 const DEFAULT_LOG_LIMIT: usize = 200;
 /// Hard bound on `log` entries per response.
 const MAX_LOG_LIMIT: usize = 10_000;
-/// Hard bound on `diff` files per response.
-const MAX_DIFF_FILES: usize = 2_000;
-/// Total inline projection text across one range `diff` response.
-const MAX_DIFF_TEXT_BYTES: usize = 256 * 1024;
-/// Total unified diff bytes across one range `diff` response.
-const MAX_DIFF_UNIFIED_BYTES: usize = 512 * 1024;
-/// Cap on cumulative serialized `files[]` bytes in a range `diff` response.
-const MAX_DIFF_TOTAL_BYTES: usize = 768 * 1024;
-/// Maximum omitted changed paths listed when a range `diff` truncates.
-const MAX_OMITTED_DIFF_PATHS: usize = 200;
 /// Single-sheet `diff` budget (generous since only one file is returned).
 const MAX_SHEET_DIFF_TEXT_BYTES: usize = 4 * 1024 * 1024;
 
@@ -705,105 +694,28 @@ impl Runtime {
             ),
             None => None,
         };
-        let include_unchanged = params.include_unchanged.unwrap_or(false);
-        let include_content = params.include_content.unwrap_or(true);
-        let from_paths = timeline
-            .path_state_at(0, from)
-            .map_err(|err| internal(format!("path state unavailable: {err}")))?;
-        let to_paths = timeline
-            .path_state_at(0, to)
-            .map_err(|err| internal(format!("path state unavailable: {err}")))?;
-        let mut files = Vec::new();
-        let mut omitted_paths = Vec::new();
-        let mut omitted_count: usize = 0;
-        let mut text_budget: i64 = if include_content {
-            MAX_DIFF_TEXT_BYTES as i64
-        } else {
-            0
-        };
-        let mut diff_budget: i64 = MAX_DIFF_UNIFIED_BYTES as i64;
-        let mut total_bytes: usize = 0;
-        let mut truncated = false;
-        for file in timeline.file_ids() {
-            let from_path = from_paths.path_of(file);
-            let to_path = to_paths.path_of(file);
-            let display = to_path.or(from_path);
-            let path_str = display.map(|path| path.as_str());
-            if let Some(filter) = &filter {
-                let under = display.is_some_and(|path| path.starts_with(filter));
-                if !under {
-                    continue;
-                }
-            }
-            if !include_unchanged && from_path == to_path {
-                let from_mask = timeline.mask_at(0, file, from).unwrap_or_default();
-                let to_mask = timeline.mask_at(0, file, to).unwrap_or_default();
-                if from_mask == to_mask {
-                    continue;
-                }
-            }
-            let before = if from_path.is_none() {
-                None
-            } else {
-                self.project_at(file, from)?
-            };
-            let after = if to_path.is_none() {
-                None
-            } else {
-                self.project_at(file, to)?
-            };
-            if before.is_none() && after.is_none() {
-                continue;
-            }
-            let changed = before != after || from_path != to_path;
-            if !changed && !include_unchanged {
-                continue;
-            }
-            if files.len() >= MAX_DIFF_FILES || total_bytes >= MAX_DIFF_TOTAL_BYTES {
-                truncated = true;
-                omitted_count += 1;
-                if omitted_paths.len() < MAX_OMITTED_DIFF_PATHS {
-                    omitted_paths.push(path_str.map(|p| json!(p)).unwrap_or(Value::Null));
-                }
-                continue;
-            }
-            let unified = if changed {
-                let display_path = path_str.unwrap_or("<unlinked>");
-                views::unified_diff(display_path, before.as_ref(), after.as_ref(), &mut diff_budget)
-            } else {
-                None
-            };
-            let entry = json!({
-                "path": path_str.map(|p| json!(p)).unwrap_or(Value::Null),
-                "file_id": file,
-                "changed": changed,
-                "before": if include_content {
-                    views::image_json(before.as_ref(), &mut text_budget)
-                } else {
-                    Value::Null
-                },
-                "after": if include_content {
-                    views::image_json(after.as_ref(), &mut text_budget)
-                } else {
-                    Value::Null
-                },
-                "unified_diff": unified,
-            });
-            total_bytes += serde_json::to_vec(&entry).map(|v| v.len()).unwrap_or(0);
-            files.push(entry);
-        }
-        let mut out = json!({
-            "root": root_json(self.root()),
-            "from": from,
-            "to": to,
-            "files": files,
-            "truncated": truncated,
-        });
-        if truncated {
-            out["omitted_count"] = json!(omitted_count);
-            out["omitted_paths"] = json!(omitted_paths);
-        }
+        let mut out = views::range_diff(
+            timeline, self.store().blobs(), from, to, filter.as_ref(),
+            params.include_unchanged, params.include_content.unwrap_or(true),
+        ).map_err(Self::diff_resolution_error)?;
+        out["root"] = root_json(self.root());
         Ok(out)
+    }
+
+    /// Maps a shared range-`diff` resolution failure onto the RPC error
+    /// shape: expired historical references report `expired_reference`
+    /// instead of silently aliasing to empty projections.
+    fn diff_resolution_error(err: views::RangeDiffError) -> sheaf_protocol::RpcError {
+        match err {
+            views::RangeDiffError::History(err) => {
+                let mut rpc = internal(format!("mask history unavailable: {err}"));
+                if matches!(err, TimelineError::ExpiredReference { .. }) {
+                    rpc.code = codes::EXPIRED_REFERENCE.to_owned();
+                }
+                rpc
+            }
+            views::RangeDiffError::Projection(err) => internal(format!("projection failed: {err}")),
+        }
     }
 
     /// Projects the exact before (`sheet.parents`) and after (`sheet.parents ∪ {sheet_id}`)
@@ -872,32 +784,6 @@ impl Runtime {
             }],
             "truncated": false,
         }))
-    }
-
-    /// The projection of `file` at `lsn` (empty mask -> absent).
-    fn project_at(
-        &self,
-        file: FileId,
-        lsn: Lsn,
-    ) -> Result<Option<Resolved>, sheaf_protocol::RpcError> {
-        let timeline = self.store().timeline();
-        let mask = timeline
-            .mask_at(0, file, lsn)
-            .map_err(|err| internal(format!("mask history unavailable: {err}")))?;
-        if mask.is_empty() {
-            return Ok(None);
-        }
-        if timeline.file_dag(file).is_none() {
-            return Ok(None);
-        }
-        let resolved = timeline
-            .resolve_mask(file, &mask, self.store().blobs())
-            .map_err(|err| sheaf_protocol::RpcError {
-                code: codes::INTERNAL.to_owned(),
-                message: format!("projection failed: {err}"),
-                data: None,
-            })?;
-        Ok(Some(resolved))
     }
 
     // -- doctor ---------------------------------------------------------------
@@ -1916,7 +1802,7 @@ impl Runtime {
         let view_names = self.view_name_map();
         let gen_id = self.store().generation().id;
         let root = self.root().to_path_buf();
-        let prev_lsn = self.trigram_index.indexed_lsn;
+        let prev_cursor = self.trigram_index.wal_cursor;
         let mut index = std::mem::take(&mut self.trigram_index);
         let result = crate::grep::execute_grep(
             &root,
@@ -1929,7 +1815,7 @@ impl Runtime {
             &view_names,
         );
         self.clear_trigram_warmup_cursor();
-        if index.indexed_lsn != prev_lsn {
+        if index.wal_cursor != prev_cursor {
             let idx_path = self.trigram_index_path();
             if index.save(&idx_path).is_ok() {
                 self.trigram_dirty = false;
@@ -2049,6 +1935,14 @@ impl Runtime {
         conn_id: Option<u64>,
     ) -> Result<Value, sheaf_protocol::RpcError> {
         let params: ViewParams = parse_params(params)?;
+        if params.dry_run == Some(true)
+            && matches!(params.action.as_str(), "discard" | "restore" | "promote" | "drop")
+        {
+            return Err(invalid_params(
+                format!("view {} does not support dry_run", params.action),
+                None,
+            ));
+        }
         let resolved_actor =
             self.resolve_caller_actor(params.caller_actor.as_deref(), params.session.as_deref());
         let caller_actor = resolved_actor
@@ -2275,106 +2169,35 @@ impl Runtime {
                             None,
                         ));
                     }
-                    if self.view_leases.get_worker(name, worker_id).is_none() {
-                        let ann = self.store().timeline().view_annotation(meta.id);
-                        let persisted_ttl = ann.and_then(|a| {
-                            a.metadata
-                                .get(&format!("worker_lease.{worker_id}.ttl_s"))
-                                .and_then(|s| s.parse::<u64>().ok())
-                        });
-                        let persisted_lease_id = ann.and_then(|a| {
-                            a.metadata
-                                .get(&format!("worker_lease.{worker_id}.lease_id"))
-                                .filter(|s| !s.trim().is_empty())
-                                .cloned()
-                        });
-                        let persisted_grace = ann.and_then(|a| {
-                            a.metadata
-                                .get(&format!("worker_lease.{worker_id}.disconnect_grace_s"))
-                                .and_then(|s| s.parse::<u64>().ok())
-                        });
-                        let has_lease_args = params.bind_connection.is_some()
-                            || params.lease_id.is_some()
-                            || params.lease_ttl_s.is_some();
-                        if persisted_ttl.is_none() && !has_lease_args {
+                    // Active persisted leases are seeded at startup/reload.
+                    // A detached worker must not inherit a prior incarnation's lease.
+                    let previous = self.view_leases.get_worker(name, worker_id);
+                    if previous.is_none() {
+                        if params.bind_connection.is_none() && params.lease_id.is_none()
+                            && params.lease_ttl_s.is_none()
+                        {
                             return Err(invalid_params(
-                                format!(
-                                    "worker {worker_id:?} on view {name:?} has no active lease; pass `lease_ttl_s` to attach one"
-                                ),
+                                format!("worker {worker_id:?} on view {name:?} has no active lease; pass `lease_ttl_s` to attach one"),
                                 None,
                             ));
                         }
-                        if let Some(pttl) = persisted_ttl {
-                            let p_lid = persisted_lease_id
-                                .unwrap_or_else(|| format!("wlease-{}-{worker_id}", meta.view_uid));
-                            let p_ttl = Duration::from_secs(pttl);
-                            let p_grace = Duration::from_secs(persisted_grace.unwrap_or(0));
-                            let expires_at = now
-                                .checked_add(p_ttl)
-                                .unwrap_or_else(|| now + Duration::from_secs(10 * 365 * 86_400));
-                            self.view_leases.register_worker(crate::view_mgr::LeaseEntry {
-                                lease_id: p_lid,
-                                view_name: meta.name.clone(),
-                                worker_id: Some(worker_id.to_owned()),
-                                ttl: p_ttl,
-                                expires_at,
-                                conn_id: None,
-                                disconnect_grace: p_grace,
-                                disconnected_at: None,
-                            });
-                        } else {
-                            if ttl_override.is_none() {
-                                ttl_override = Some(Duration::from_secs(300));
-                            }
-                            if grace_override.is_none() {
-                                grace_override =
-                                    Some(Duration::from_secs(persisted_grace.unwrap_or(10)));
-                            }
-                            if effective_lease_id.is_none() {
-                                effective_lease_id = Some(persisted_lease_id.unwrap_or_else(
-                                    || format!("wlease-{}-{worker_id}", meta.view_uid),
-                                ));
-                            }
-                        }
+                        ttl_override.get_or_insert(Duration::from_secs(300));
+                        grace_override.get_or_insert(Duration::from_secs(10));
+                        effective_lease_id.get_or_insert_with(|| format!("wlease-{}-{worker_id}", meta.view_uid));
                     }
-                    let renew_conn = if params.bind_connection == Some(true) {
-                        conn_id
-                    } else {
-                        None
-                    };
                     let entry = self.view_leases.renew_worker(
-                        name,
-                        worker_id,
-                        effective_lease_id.as_deref(),
-                        ttl_override,
-                        params.bind_connection,
-                        renew_conn,
-                        grace_override,
-                        now,
+                        name, worker_id, effective_lease_id.as_deref(), ttl_override,
+                        params.bind_connection, conn_id, grace_override, now,
                     )?;
-                    if params.lease_ttl_s.is_some()
-                        || params.disconnect_grace_s.is_some()
-                        || params.lease_id.is_some()
+                    if previous.is_none_or(|old| old.ttl != entry.ttl
+                        || old.disconnect_grace != entry.disconnect_grace)
                     {
-                        let mut updates = std::collections::BTreeMap::new();
-                        updates.insert(
-                            format!("worker_lease.{worker_id}.lease_id"),
-                            entry.lease_id.clone(),
-                        );
-                        updates.insert(
-                            format!("worker_lease.{worker_id}.ttl_s"),
-                            entry.ttl.as_secs().to_string(),
-                        );
-                        updates.insert(
-                            format!("worker_lease.{worker_id}.disconnect_grace_s"),
-                            entry.disconnect_grace.as_secs().to_string(),
-                        );
-                        let _ = crate::view_mgr::persist_view_annotation_updates(
-                            self.store_mut(),
-                            meta.id,
-                            updates,
-                        );
+                        self.store_mut().publish_metadata(crate::view_mgr::worker_lease_record(
+                            meta.id, worker_id, Some(&entry),
+                        )).map_err(|e| internal(format!("persist worker lease: {e}")))?;
                     }
+                    let lease_id = entry.lease_id.clone();
+                    self.view_leases.register_worker(entry);
                     let insp = self
                         .view_leases
                         .inspect_worker(name, worker_id, now)
@@ -2384,7 +2207,7 @@ impl Runtime {
                         "action": "renew_lease",
                         "name": meta.name,
                         "worker_id": worker_id,
-                        "lease_id": entry.lease_id,
+                        "lease_id": lease_id,
                         "lease": insp.to_json(),
                     }));
                 }
@@ -2502,19 +2325,8 @@ impl Runtime {
                         return Err(invalid_params("lease_id must not be empty", None));
                     }
                 }
-                let updated = crate::view_mgr::attach_worker(
-                    self.store_mut(),
-                    &meta,
-                    worker_id,
-                    params.worker_session.clone(),
-                    params.worker_actor.clone(),
-                    params.worker_pid,
-                    params.role.clone(),
-                )
-                .map_err(|msg| invalid_params(msg, None))?;
                 let now_mono = Instant::now();
-                let mut registered_lease_id = None;
-                if params.lease_id.is_some()
+                let worker_lease = if params.lease_id.is_some()
                     || params.lease_ttl_s.is_some()
                     || params.bind_connection == Some(true)
                 {
@@ -2534,8 +2346,8 @@ impl Runtime {
                     let expires_at = now_mono
                         .checked_add(ttl)
                         .unwrap_or_else(|| now_mono + Duration::from_secs(10 * 365 * 86_400));
-                    self.view_leases.register_worker(crate::view_mgr::LeaseEntry {
-                        lease_id: lease_id.clone(),
+                    Some(crate::view_mgr::LeaseEntry {
+                        lease_id,
                         view_name: meta.name.clone(),
                         worker_id: Some(worker_id.to_owned()),
                         ttl,
@@ -2543,27 +2355,20 @@ impl Runtime {
                         conn_id: bound_conn,
                         disconnect_grace: grace,
                         disconnected_at: None,
-                    });
-                    let mut updates = std::collections::BTreeMap::new();
-                    updates.insert(
-                        format!("worker_lease.{worker_id}.lease_id"),
-                        lease_id.clone(),
-                    );
-                    updates.insert(
-                        format!("worker_lease.{worker_id}.ttl_s"),
-                        ttl_s.to_string(),
-                    );
-                    updates.insert(
-                        format!("worker_lease.{worker_id}.disconnect_grace_s"),
-                        grace_s.to_string(),
-                    );
-                    let _ = crate::view_mgr::persist_view_annotation_updates(
-                        self.store_mut(),
-                        meta.id,
-                        updates,
-                    );
-                    registered_lease_id = Some(lease_id);
-                }
+                    })
+                } else {
+                    None
+                };
+                let updated = crate::view_mgr::attach_worker(
+                    self.store_mut(), &meta, worker_id, params.worker_session,
+                    params.worker_actor, params.worker_pid, params.role, worker_lease.as_ref(),
+                )
+                .map_err(|msg| invalid_params(msg, None))?;
+                let registered_lease_id = worker_lease.map(|entry| {
+                    let id = entry.lease_id.clone();
+                    self.view_leases.register_worker(entry);
+                    id
+                });
                 let mut view_json = updated.to_json();
                 enrich_view_json(
                     self.store().timeline(),
@@ -2837,14 +2642,18 @@ impl Runtime {
                     .cloned()
                     .ok_or_else(|| invalid_params(format!("unknown view {name:?}"), None))?;
 
-                // Opt-in deferred capture policy (RAM Views only, default off):
-                // - Sheet/OpGroup selectors require explicit `promote` first if RAM edits exist.
-                // - Dry-run previews directly from RAM with ZERO WAL writes.
-                // - Real apply syncs only selected paths (or whole view) right before integration.
-                if meta.capture_policy == "deferred" {
-                    let has_sheet_selector = params.sheets.as_ref().is_some_and(|s| !s.is_empty())
-                        || params.op_groups.as_ref().is_some_and(|g| !g.is_empty());
-                    if has_sheet_selector {
+                let req = crate::view_mgr::SelectiveApplyRequest {
+                    paths: params.paths,
+                    sheets: params.sheets,
+                    op_groups: params.op_groups,
+                    hunks: params.hunks,
+                    plan_token: params.plan_token,
+                };
+                let force = params.force.unwrap_or(false);
+                let deferred = meta.capture_policy == "deferred";
+                let mut filters = Vec::new();
+                if deferred {
+                    if req.sheets.is_some() || req.op_groups.is_some() {
                         let insp = crate::view_mgr::inspect_view_disk_state(self.store(), &meta);
                         if !insp.pending_capture_paths.is_empty() {
                             return Err(invalid_params(
@@ -2856,65 +2665,44 @@ impl Runtime {
                             ));
                         }
                     }
-                    let path_filters: Vec<RelPath> = params
-                        .paths
-                        .as_deref()
-                        .unwrap_or(&[])
-                        .iter()
-                        .map(|p| {
-                            RelPath::new(p)
-                                .map_err(|err| invalid_params(format!("invalid path {p:?}: {err}"), None))
-                        })
-                        .collect::<Result<_, _>>()?;
-                    if dry_run && params.hunks.as_ref().is_none_or(|h| h.is_empty()) {
-                        let preview = crate::view_mgr::preview_deferred_view_apply(
-                            self.store(),
-                            &meta,
-                            &path_filters,
-                            &self.dirty_buffers,
-                        )
-                        .map_err(|msg| internal(msg))?;
-                        return Ok(preview);
+                    for path in req.paths.iter().flatten() {
+                        filters.push(RelPath::from_prefix_filter(path)
+                            .map_err(|e| invalid_params(format!("invalid path {path:?}: {e}"), None))?);
                     }
-                    let filter_slice = (!path_filters.is_empty()).then_some(path_filters.as_slice());
-                    crate::view_mgr::sync_view_filtered(
-                        self.store_mut(),
-                        &meta,
-                        &caller_actor,
-                        filter_slice,
-                    )
-                    .map_err(|msg| internal(msg))?;
-                } else {
-                    // Normal mode: sync any edited files in the View directory into its View timeline first.
-                    crate::view_mgr::sync_view(self.store_mut(), &meta, &caller_actor)
-                        .map_err(|msg| internal(msg))?;
+                    for hunk in req.hunks.iter().flatten() {
+                        let (path, _) = hunk.rsplit_once("#h")
+                            .ok_or_else(|| invalid_params(format!("invalid hunk {hunk:?}"), None))?;
+                        filters.push(RelPath::new(path)
+                            .map_err(|e| invalid_params(format!("invalid hunk path: {e}"), None))?);
+                    }
                 }
-
-                let req = crate::view_mgr::SelectiveApplyRequest {
-                    paths: params.paths.clone(),
-                    sheets: params.sheets.clone(),
-                    op_groups: params.op_groups.clone(),
-                    hunks: params.hunks.clone(),
-                    plan_token: params.plan_token.clone(),
-                };
-                let force = params.force.unwrap_or(false);
-                if !dry_run {
-                    if let Some(va) = meta.effective_actor() {
-                        let _ = self.store_mut().intern_actor(va);
-                    }
+                let filter = (!filters.is_empty()).then_some(filters.as_slice());
+                // Reject stale or invalid selections before recording any RAM
+                // edits. Re-plan after durable sync to catch concurrent writes.
+                if deferred && !dry_run && (req.plan_token.is_some() || req.paths.is_some()
+                    || req.hunks.is_some() || req.sheets.is_some() || req.op_groups.is_some())
+                {
+                    let mut preview = crate::view_mgr::ViewProjection::new(self.store());
+                    preview.preview_sync(&meta, &caller_actor, filter).map_err(internal)?;
+                    crate::view_mgr::prepare_view_apply(
+                        &preview, &meta, &req, &caller_actor, false, force,
+                    )?;
+                }
+                if !deferred || !dry_run {
+                    crate::view_mgr::sync_view_filtered(self.store_mut(), &meta, &caller_actor, filter)
+                        .map_err(internal)?;
+                }
+                let mut source = crate::view_mgr::ViewProjection::new(self.store());
+                if deferred && dry_run {
+                    source.preview_sync(&meta, &caller_actor, filter).map_err(internal)?;
                 }
                 let prepared = crate::view_mgr::prepare_view_apply(
-                    self.store(),
-                    &meta,
-                    &req,
-                    &caller_actor,
-                    dry_run,
-                    force,
+                    &source, &meta, &req, &caller_actor, dry_run, force,
                 )?;
 
                 let enforce = params.enforce_agent_policy.unwrap_or(false);
                 let auth_summary = auth::check_plan_authorization_with_extra_sheets(
-                    self.store().timeline(),
+                    &source.timeline,
                     &prepared.planned,
                     &prepared.source_sheet_ids,
                     Some(caller_actor.as_str()),
@@ -2934,7 +2722,7 @@ impl Runtime {
                 let mut verify_json = Value::Null;
                 if run_verify && !verify_cfg.command.trim().is_empty() {
                     let scratch = crate::view_mgr::materialize_integrated_scratch(
-                        self.store(),
+                        &source,
                         &prepared.planned,
                     )
                     .map_err(|msg| internal(msg))?;
@@ -2962,10 +2750,14 @@ impl Runtime {
                 if dry_run {
                     let mut preview = auth::dry_run_plan_json(
                         self.root(),
-                        self.store().timeline(),
+                        &source.timeline,
                         &prepared.planned,
                         &auth_summary.actors_involved,
                     );
+                    if deferred {
+                        preview["transient"] = json!(true);
+                        preview["capture_policy"] = json!(meta.capture_policy);
+                    }
                     let affected: Vec<&RelPath> = prepared
                         .planned
                         .plan
@@ -3001,8 +2793,8 @@ impl Runtime {
                             ),
                             data: Some(json!({ "stale_plan": true, "drift_side": "source" })),
                         })?;
-                    crate::view_mgr::sync_view(self.store_mut(), &cur_meta, &caller_actor)
-                        .map_err(|msg| internal(msg))?;
+                    crate::view_mgr::sync_view_filtered(self.store_mut(), &cur_meta, &caller_actor, filter)
+                        .map_err(internal)?;
                     crate::view_mgr::verify_prepared_apply_fresh(
                         self.store(),
                         &cur_meta,
@@ -3018,7 +2810,7 @@ impl Runtime {
                     "view has no changes to apply",
                     true,
                 )?;
-                if resp["applied"] == json!(true) && !applied_new_dirops.is_empty() {
+                if resp["txn"].is_u64() && !applied_new_dirops.is_empty() {
                     let mut md = std::collections::BTreeMap::new();
                     md.insert(
                         "actor".to_owned(),
@@ -3026,7 +2818,7 @@ impl Runtime {
                             .unwrap_or(&caller_actor)
                             .to_owned(),
                     );
-                    let _ = self.store_mut().publish_metadata(
+                    self.store_mut().publish_metadata(
                         sheaf_store::record::Record::Annotation(
                             sheaf_core::metadata::AnnotationRecord {
                                 target: AnnotationTarget::DirOps(applied_new_dirops),
@@ -3034,7 +2826,7 @@ impl Runtime {
                                 metadata: md,
                             },
                         ),
-                    );
+                    ).map_err(|err| internal(format!("view applied but DirOp attribution failed: {err}")))?;
                 }
                 let post_disk = crate::view_mgr::inspect_view_disk_state(self.store(), &meta);
                 let mut latest_meta = meta.clone();
@@ -4592,11 +4384,12 @@ mod tests {
                 "metadata": { "agent": "tester" }
             }),
         );
-        let ch_res: ChapterResult = ch_ok.into_typed().unwrap().unwrap();
-        assert_eq!(ch_res.chapter.lsn, rec.lsn_before);
-        assert_eq!(ch_res.chapter.external_ref.as_deref(), Some("gh:org/repo#10"));
+        let ChapterResult::Stamp { chapter, .. } = ch_ok.into_typed().unwrap().unwrap()
+        else { panic!("expected a stamp") };
+        assert_eq!(chapter.lsn, rec.lsn_before);
+        assert_eq!(chapter.external_ref.as_deref(), Some("gh:org/repo#10"));
         assert_eq!(
-            ch_res.chapter.metadata.get("agent").map(String::as_str),
+            chapter.metadata.get("agent").map(String::as_str),
             Some("tester")
         );
 
@@ -4640,7 +4433,7 @@ mod tests {
         let has_chap = log_res
             .entries
             .iter()
-            .any(|e| e["kind"] == "chapter" && e["id"] == ch_res.chapter.id);
+            .any(|e| e["kind"] == "chapter" && e["id"] == chapter.id);
         let has_sheet1 = log_res.entries.iter().any(|e| {
             e["kind"] == "sheet"
                 && e["lsn"] == first_edit_sheet
@@ -4749,6 +4542,83 @@ mod tests {
         assert!(rew_ok.error.is_none(), "{rew_ok:?}");
         assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "v1\n");
 
+        rt.finish();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn deferred_apply_previews_are_read_only_and_verified_selection_stays_filtered() {
+        let dir = init_test_repo();
+        let ram = TempDir::new_in("/dev/shm").unwrap();
+        if !crate::view_mgr::is_tmpfs_path(ram.path()).unwrap() {
+            return;
+        }
+        std::fs::write(dir.path().join(".sheaf/config.toml"), format!(
+            "[views]\nbacking='tmpfs'\ncapture='deferred'\nroot='{}/{{view}}'\n\
+             [verify]\ncommand='grep -q updated a.txt && test ! -f scratch.txt'\non_fail='revert'\n",
+            ram.path().display()
+        )).unwrap();
+        let mut rt = Runtime::startup(dir.path().to_path_buf(), BackendChoice::Watcher).unwrap();
+        let spawned = call_rt(&mut rt, None, "view", json!({"action":"spawn","name":"ram"}));
+        let root = std::path::Path::new(spawned.result.as_ref().unwrap()["view"]["root"].as_str().unwrap());
+        std::fs::write(root.join("a.txt"), "updated\n").unwrap();
+        std::fs::write(root.join("scratch.txt"), "unselected\n").unwrap();
+        std::fs::write(dir.path().join("main-only.txt"), "main\n").unwrap();
+        assert!(call_rt(&mut rt, None, "reconcile", json!({})).error.is_none());
+        let before = rt.store().next_lsn();
+        for action in ["discard", "drop", "promote", "restore"] {
+            let resp = call_rt(&mut rt, None, "view", json!({"action":action,"name":"ram","dry_run":true}));
+            assert_eq!(resp.error.unwrap().code, codes::INVALID_PARAMS);
+        }
+        let diff = call_rt(&mut rt, None, "view", json!({"action":"diff","name":"ram"})).result.unwrap();
+        let files = diff["files"].as_array().unwrap();
+        assert!(!files.iter().any(|f| f["path"] == "main-only.txt"));
+        let hunk = &files.iter().find(|f| f["path"] == "a.txt").unwrap()["hunks"][0]["id"];
+        let mut apply = json!({"action":"apply","name":"ram","dry_run":true,"hunks":[hunk]});
+        let preview = call_rt(&mut rt, None, "view", apply.clone()).result.unwrap();
+        assert_eq!(preview["verify"]["passed"], true);
+        assert_eq!(preview["excluded_edits"][0]["path"], "scratch.txt");
+        assert_eq!(rt.store().next_lsn(), before);
+        apply["dry_run"] = json!(false);
+        apply["plan_token"] = preview["plan_token"].clone();
+        std::fs::write(root.join("a.txt"), "drift\n").unwrap();
+        assert!(call_rt(&mut rt, None, "view", apply.clone()).error.is_some());
+        assert_eq!(rt.store().next_lsn(), before);
+        std::fs::write(root.join("a.txt"), "updated\n").unwrap();
+        let applied = call_rt(&mut rt, None, "view", apply);
+        assert!(applied.error.is_none(), "{applied:?}");
+        assert_eq!(std::fs::read(dir.path().join("a.txt")).unwrap(), b"updated\n");
+        assert_eq!(std::fs::read(root.join("scratch.txt")).unwrap(), b"unselected\n");
+        assert!(!dir.path().join("scratch.txt").exists());
+        let meta = crate::view_mgr::active_views(rt.store().records()).remove("ram").unwrap();
+        let disk = crate::view_mgr::inspect_view_disk_state(rt.store(), &meta);
+        assert_eq!(disk.pending_capture_paths, ["scratch.txt"]);
+        rt.finish();
+    }
+
+    #[test]
+    fn worker_lease_rebinds_and_detach_survives_reload() {
+        let dir = init_test_repo();
+        let mut rt = Runtime::startup(dir.path().to_path_buf(), BackendChoice::Watcher).unwrap();
+        let spawn = json!({"action":"spawn","name":"v","no_git_worktree":true});
+        assert!(call_rt(&mut rt, None, "view", spawn).error.is_none());
+        let mut worker = json!({"action":"attach_worker","name":"v","worker_id":"w",
+            "lease_ttl_s":60,"bind_connection":true,"disconnect_grace_s":0});
+        assert!(call_rt(&mut rt, Some(1), "view", worker.clone()).error.is_none());
+        rt.view_leases.on_connection_closed(1, Instant::now());
+        worker = json!({"action":"renew_lease","name":"v","worker_id":"w"});
+        assert!(call_rt(&mut rt, Some(2), "view", worker.clone()).error.is_none());
+        rt.view_leases.on_connection_closed(2, Instant::now());
+        assert!(rt.view_leases.inspect_worker("v", "w", Instant::now()).unwrap().expired);
+        worker["action"] = json!("detach_worker");
+        assert!(call_rt(&mut rt, None, "view", worker.clone()).error.is_none());
+        rt.finish();
+        let mut rt = Runtime::startup(dir.path().to_path_buf(), BackendChoice::Watcher).unwrap();
+        assert!(rt.view_leases.get_worker("v", "w").is_none());
+        worker["action"] = json!("attach_worker");
+        assert!(call_rt(&mut rt, None, "view", worker.clone()).error.is_none());
+        worker["action"] = json!("renew_lease");
+        assert_eq!(call_rt(&mut rt, None, "view", worker).error.unwrap().code, codes::INVALID_PARAMS);
         rt.finish();
     }
 
@@ -4910,6 +4780,63 @@ mod tests {
         .unwrap();
         drop(store);
         dir
+    }
+
+    #[test]
+    fn linked_restore_publishes_valid_worktree_and_captured_contents() {
+        let dir = init_git_test_repo();
+        let mut rt = Runtime::startup(dir.path().to_path_buf(), BackendChoice::Watcher).unwrap();
+        let spawned: ViewActionResult = call_rt(&mut rt, None, "view", json!({
+            "action":"spawn", "name":"linked", "no_git_worktree":false
+        })).into_typed().unwrap().unwrap();
+        let root = std::path::PathBuf::from(spawned.view.unwrap()["root"].as_str().unwrap());
+        assert!(root.join(".git").is_file());
+        std::fs::remove_dir_all(&root).unwrap();
+        let restored = call_rt(&mut rt, None, "view", json!({"action":"restore", "name":"linked"}));
+        assert!(restored.error.is_none(), "{restored:?}");
+        assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"v1\n");
+        let top = git_cmd(&root, &["rev-parse", "--show-toplevel"]);
+        assert_eq!(std::path::Path::new(String::from_utf8_lossy(&top.stdout).trim()), root);
+        let dropped = call_rt(&mut rt, None, "view", json!({"action":"drop", "name":"linked"}));
+        assert!(dropped.error.is_none(), "{dropped:?}");
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn watcher_does_not_attribute_writes_during_a_new_git_lock_to_a_lease() {
+        let dir = init_git_test_repo();
+        let mut rt = Runtime::startup(dir.path().to_path_buf(), BackendChoice::Watcher).unwrap();
+        let lease: AttributionLeaseResult = call_rt(&mut rt, Some(10), "attribution_lease", json!({
+            "action":"begin", "actor":"agent/leased", "session":"s", "bind_connection":true
+        })).into_typed().unwrap().unwrap();
+        assert!(lease.trusted);
+        std::fs::write(dir.path().join(".git/index.lock"), "").unwrap();
+        let start = rt.store().records().len();
+        std::fs::write(dir.path().join("a.txt"), "new contents\n").unwrap();
+        rt.fast_queue_barrier().unwrap();
+        let sheet = rt.store().records()[start..].iter().find_map(|entry| match &entry.record {
+            sheaf_store::record::Record::Sheet(sheet) => Some(sheet),
+            _ => None,
+        }).expect("the watcher captured the edit");
+        let tl = rt.store().timeline();
+        assert_eq!(tl.actors().name(tl.sheet_effective_actor(sheet)), Some("unknown"));
+    }
+
+    #[test]
+    fn purge_removes_unreferenced_lower_images_but_not_on_preview() {
+        let dir = init_test_repo();
+        std::fs::write(dir.path().join("a.txt"), "secret-1234\n").unwrap();
+        let mut rt = Runtime::startup(dir.path().to_path_buf(), BackendChoice::Watcher).unwrap();
+        let lower = dir.path().join(".sheaf/derived/lower-snapshots/old");
+        std::fs::create_dir_all(&lower).unwrap();
+        std::fs::write(lower.join("a.txt"), "secret-1234\n").unwrap();
+        for preview in [true, false] {
+            let result = call_rt(&mut rt, None, "purge", json!({
+                "pattern":"secret-1234", "live":true, "dry_run":preview
+            }));
+            assert!(result.error.is_none(), "{result:?}");
+            assert_eq!(lower.exists(), preview);
+        }
     }
 
     #[test]
@@ -5584,6 +5511,276 @@ mod tests {
         drop(subscriber);
         drop(rpc_client);
         handle.join().unwrap();
+    }
+
+    // -- range diff ------------------------------------------------------------
+
+    /// The highest sheet Lsn in the log: the end of the import batch, so
+    /// every fixture file is present at that ref regardless of whether the
+    /// import committed one or several transactions.
+    fn import_end_lsn(rt: &mut Runtime) -> u64 {
+        let resp = call_rt(rt, None, "log", json!({}));
+        assert!(resp.error.is_none(), "{resp:?}");
+        let log = resp.result.clone().unwrap();
+        log["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry["kind"] == json!("sheet"))
+            .filter_map(|entry| entry["lsn"].as_u64())
+            .max()
+            .expect("import sheets")
+    }
+
+    fn diff_ok(rt: &mut Runtime, params: Value) -> Value {
+        let resp = call_rt(rt, None, "diff", params);
+        assert!(resp.error.is_none(), "{resp:?}");
+        resp.result.clone().unwrap()
+    }
+
+    #[test]
+    fn diff_equal_refs_serves_point_snapshot_without_include_unchanged() {
+        let dir = init_test_repo();
+        let mut rt = Runtime::startup(dir.path().to_path_buf(), BackendChoice::Watcher).unwrap();
+        let import_end = import_end_lsn(&mut rt);
+
+        // The VS Code snapshot provider and the Neovim snapshot viewer both
+        // issue exactly this request — path-specific, equal refs, no
+        // include_unchanged — when opening grep/history results. The
+        // point-in-time snapshot contract must hold.
+        let diff = diff_ok(
+            &mut rt,
+            json!({ "path": "a.txt", "from": import_end, "to": import_end }),
+        );
+        let files = diff["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1, "equal-ref diff must serve the snapshot: {diff}");
+        assert_eq!(files[0]["path"], json!("a.txt"));
+        assert_eq!(files[0]["changed"], json!(false));
+        assert_eq!(files[0]["before"]["text"], json!("v1\n"));
+        assert_eq!(files[0]["after"]["text"], json!("v1\n"));
+        assert_eq!(files[0]["unified_diff"], Value::Null);
+
+        let diff = diff_ok(&mut rt, json!({ "from": import_end, "to": import_end }));
+        assert_eq!(diff["files"], json!([]), "unfiltered equal refs have no changes");
+        let diff = diff_ok(&mut rt, json!({
+            "path":"a.txt", "from":import_end, "to":import_end, "include_unchanged":false
+        }));
+        assert_eq!(diff["files"], json!([]));
+    }
+
+    #[test]
+    fn diff_reports_renames_on_both_endpoint_paths() {
+        let dir = init_test_repo();
+        let mut rt = Runtime::startup(dir.path().to_path_buf(), BackendChoice::Watcher).unwrap();
+        let import_end = import_end_lsn(&mut rt);
+
+        // A pure rename changes only the directory mask.
+        std::fs::rename(dir.path().join("a.txt"), dir.path().join("moved.txt")).unwrap();
+        let rec_resp = call_rt(&mut rt, None, "reconcile", json!({}));
+        assert!(rec_resp.error.is_none(), "{rec_resp:?}");
+
+        // The old endpoint path must still match the renamed file ...
+        let diff = diff_ok(&mut rt, json!({ "path": "a.txt", "from": import_end }));
+        let files = diff["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1, "old-path filter must match a renamed file: {diff}");
+        assert_eq!(files[0]["path"], json!("moved.txt"));
+        assert_eq!(files[0]["changed"], json!(true));
+        assert_eq!(files[0]["before"]["text"], json!("v1\n"));
+        assert_eq!(files[0]["after"]["text"], json!("v1\n"));
+        assert_eq!(files[0]["unified_diff"], Value::Null);
+
+        // ... and the new endpoint path must match as well.
+        let diff = diff_ok(&mut rt, json!({ "path": "moved.txt", "from": import_end }));
+        assert_eq!(diff["files"].as_array().unwrap().len(), 1, "{diff}");
+    }
+
+    #[test]
+    fn diff_reports_deletions_with_historical_path() {
+        let dir = init_test_repo();
+        let mut rt = Runtime::startup(dir.path().to_path_buf(), BackendChoice::Watcher).unwrap();
+        let import_end = import_end_lsn(&mut rt);
+
+        // A pure unlink changes only the directory mask.
+        std::fs::remove_file(dir.path().join("b.txt")).unwrap();
+        let rec_resp = call_rt(&mut rt, None, "reconcile", json!({}));
+        assert!(rec_resp.error.is_none(), "{rec_resp:?}");
+
+        let diff = diff_ok(&mut rt, json!({ "path": "b.txt", "from": import_end }));
+        let files = diff["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1, "deleted file must stay visible: {diff}");
+        assert_eq!(files[0]["path"], json!("b.txt"));
+        assert_eq!(files[0]["changed"], json!(true));
+        assert_eq!(files[0]["before"]["text"], json!("b1\n"));
+        assert_eq!(files[0]["after"], Value::Null);
+        let unified = files[0]["unified_diff"].as_str().expect("deletion diff");
+        assert!(unified.contains("+++ /dev/null"), "{unified}");
+    }
+
+    #[test]
+    fn diff_enforces_serialized_budget_prospectively() {
+        let dir = init_test_repo();
+        let mut rt = Runtime::startup(dir.path().to_path_buf(), BackendChoice::Watcher).unwrap();
+
+        // Raw unified diff under the 512 KiB bound, JSON-escaped entry over
+        // the 768 KiB cap: the entry must be omitted with truncation
+        // reported, never appended past the advertised bound.
+        let big = "\"".repeat(400 * 1024);
+        std::fs::write(dir.path().join("big.txt"), &big).unwrap();
+        let rec_resp = call_rt(&mut rt, None, "reconcile", json!({}));
+        assert!(rec_resp.error.is_none(), "{rec_resp:?}");
+
+        let diff = diff_ok(&mut rt, json!({}));
+        let files = diff["files"].as_array().unwrap();
+        assert_eq!(files.len(), 2, "only the small entries fit: {diff}");
+        assert_eq!(diff["truncated"], json!(true));
+        assert_eq!(diff["omitted_count"], json!(1));
+        let omitted: Vec<&str> = diff["omitted_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|path| path.as_str())
+            .collect();
+        assert_eq!(omitted, ["big.txt"], "{diff}");
+    }
+
+    #[test]
+    fn diff_omits_entry_crossing_serialized_budget() {
+        let dir = init_test_repo();
+        let mut rt = Runtime::startup(dir.path().to_path_buf(), BackendChoice::Watcher).unwrap();
+
+        // The first escaped payload fits under the 768 KiB cap; the final
+        // entry crosses it and must be dropped instead of overshooting.
+        let big1 = "\"".repeat(300 * 1024);
+        std::fs::write(dir.path().join("big1.txt"), &big1).unwrap();
+        let rec_resp = call_rt(&mut rt, None, "reconcile", json!({}));
+        assert!(rec_resp.error.is_none(), "{rec_resp:?}");
+        let big2 = "\"".repeat(100 * 1024);
+        std::fs::write(dir.path().join("big2.txt"), &big2).unwrap();
+        let rec_resp = call_rt(&mut rt, None, "reconcile", json!({}));
+        assert!(rec_resp.error.is_none(), "{rec_resp:?}");
+
+        let diff = diff_ok(&mut rt, json!({}));
+        let files = diff["files"].as_array().unwrap();
+        let paths: Vec<&str> = files
+            .iter()
+            .filter_map(|entry| entry["path"].as_str())
+            .collect();
+        assert!(paths.contains(&"big1.txt"), "{diff}");
+        assert!(!paths.contains(&"big2.txt"), "{diff}");
+        assert_eq!(diff["truncated"], json!(true));
+        assert_eq!(diff["omitted_count"], json!(1));
+        let omitted: Vec<&str> = diff["omitted_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|path| path.as_str())
+            .collect();
+        assert_eq!(omitted, ["big2.txt"], "{diff}");
+    }
+
+    #[test]
+    fn diff_reports_per_file_text_and_diff_omissions() {
+        let dir = init_test_repo();
+        let mut rt = Runtime::startup(dir.path().to_path_buf(), BackendChoice::Watcher).unwrap();
+
+        // Raw unified diff above the 512 KiB budget, text above the 64 KiB
+        // inline bound: the entry itself fits, so it must be included with
+        // explicit omission reasons instead of silent empty content.
+        let wide = "x".repeat(600 * 1024);
+        std::fs::write(dir.path().join("wide.txt"), &wide).unwrap();
+        let rec_resp = call_rt(&mut rt, None, "reconcile", json!({}));
+        assert!(rec_resp.error.is_none(), "{rec_resp:?}");
+
+        let diff = diff_ok(&mut rt, json!({}));
+        let files = diff["files"].as_array().unwrap();
+        let wide = files
+            .iter()
+            .find(|entry| entry["path"].as_str() == Some("wide.txt"))
+            .expect("wide.txt entry");
+        assert_eq!(wide["unified_diff"], Value::Null);
+        assert_eq!(wide["diff_omitted"], json!(true));
+        assert_eq!(wide["text_omitted"]["after"], json!("inline_limit"));
+        assert!(wide["after"].get("text").is_none(), "{wide:?}");
+        assert_eq!(diff["truncated"], json!(true));
+    }
+
+    #[test]
+    fn diff_reports_text_budget_exhaustion_per_file() {
+        let dir = init_test_repo();
+        let mut rt = Runtime::startup(dir.path().to_path_buf(), BackendChoice::Watcher).unwrap();
+
+        // Six 45 KiB text files exhaust the 256 KiB cumulative text
+        // allowance on the last one, which must be reported instead of
+        // rendering as an empty side.
+        for i in 1..=6 {
+            let name = format!("fill{i}.txt");
+            let content = "a".repeat(45 * 1024);
+            std::fs::write(dir.path().join(&name), &content).unwrap();
+            let rec_resp = call_rt(&mut rt, None, "reconcile", json!({}));
+            assert!(rec_resp.error.is_none(), "{rec_resp:?}");
+        }
+
+        let diff = diff_ok(&mut rt, json!({}));
+        let files = diff["files"].as_array().unwrap();
+        assert_eq!(diff["truncated"], json!(true), "{diff}");
+        for i in 1..=5 {
+            let fill = files
+                .iter()
+                .find(|entry| entry["path"].as_str() == Some(format!("fill{i}.txt").as_str()))
+                .expect("fill entry");
+            assert_eq!(
+                fill["after"]["text"].as_str().map(str::len),
+                Some(45 * 1024),
+                "fill{i} text must inline: {fill:?}"
+            );
+        }
+        let fill6 = files
+            .iter()
+            .find(|entry| entry["path"].as_str() == Some("fill6.txt"))
+            .expect("fill6 entry");
+        assert_eq!(fill6["text_omitted"]["after"], json!("budget"));
+        assert!(fill6["after"].get("text").is_none(), "{fill6:?}");
+        assert_eq!(fill6["after"]["kind"], json!("text"));
+    }
+
+    #[test]
+    fn diff_surfaces_expired_history_after_retention() {
+        let dir = init_test_repo();
+        let mut rt = Runtime::startup(dir.path().to_path_buf(), BackendChoice::Watcher).unwrap();
+
+        std::fs::write(dir.path().join("a.txt"), "v2\n").unwrap();
+        let rec_resp = call_rt(&mut rt, None, "reconcile", json!({}));
+        assert!(rec_resp.error.is_none(), "{rec_resp:?}");
+        let log_resp = call_rt(&mut rt, None, "log", json!({}));
+        assert!(log_resp.error.is_none(), "{log_resp:?}");
+        let log = log_resp.result.clone().unwrap();
+        let lsns: Vec<u64> = log["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry["kind"] == json!("sheet") && entry["path"] == json!("a.txt"))
+            .filter_map(|entry| entry["lsn"].as_u64())
+            .collect();
+        let (&import_lsn, &v2_lsn) = (lsns.iter().min().unwrap(), lsns.iter().max().unwrap());
+        assert!(v2_lsn > import_lsn, "a.txt history: {lsns:?}");
+
+        // The horizon is exclusive. Advance it past both a.txt edits so
+        // the import mask names only part of the rewritten range.
+        std::fs::write(dir.path().join("b.txt"), "b2\n").unwrap();
+        let rec = call_rt(&mut rt, None, "reconcile", json!({}));
+        assert!(rec.error.is_none(), "{rec:?}");
+        let gc_resp = call_rt(&mut rt, None, "gc", json!({ "horizon_days": 0 }));
+        assert!(gc_resp.error.is_none(), "{gc_resp:?}");
+        let gc = gc_resp.result.clone().unwrap();
+        assert!(gc["regeneses_applied"].as_u64().unwrap_or(0) >= 1, "{gc}");
+
+        // A single expired endpoint must refuse the entire range.
+        let resp = call_rt(&mut rt, None, "diff", json!({ "from": import_lsn, "to": v2_lsn }));
+        let err = resp
+            .error
+            .as_ref()
+            .unwrap_or_else(|| panic!("expired diff must error, got {resp:?}"));
+        assert_eq!(err.code, codes::EXPIRED_REFERENCE, "{err:?}");
     }
 }
 

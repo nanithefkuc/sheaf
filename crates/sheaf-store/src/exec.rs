@@ -178,6 +178,10 @@ impl Executor {
         self.wal.is_poisoned()
     }
 
+    pub(crate) fn poison_wal(&mut self) {
+        self.wal.poison();
+    }
+
     /// Appends a single-frame non-materializing capture transaction into the
     /// WAL **without** calling `wal.sync()` yet (for group commit). Returns
     /// `Ok(None)` when the plan is ineligible or exceeds `max_batch_bytes`
